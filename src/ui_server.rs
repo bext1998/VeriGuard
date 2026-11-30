@@ -716,9 +716,14 @@ fn generate_session_token(addr: SocketAddr) -> String {
     hasher.update(addr.to_string().as_bytes());
     let stack_probe: usize = 0;
     hasher.update((&stack_probe as *const usize as usize).to_le_bytes());
-    if let Ok(extra) = fs::read("/dev/urandom").map(|v| v.into_iter().take(32).collect::<Vec<_>>())
-    {
-        hasher.update(&extra);
+    // `/dev/urandom` is an infinite character device: it never reaches EOF, so
+    // `fs::read` would grow the buffer until the process is OOM-killed. Read
+    // exactly 32 bytes instead (and stay quiet on platforms without the node).
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let mut extra = [0u8; 32];
+        if f.read_exact(&mut extra).is_ok() {
+            hasher.update(extra);
+        }
     }
     hex::encode(hasher.finalize())
 }
