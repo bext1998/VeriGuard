@@ -213,10 +213,20 @@ mod tests {
             Some("alice")
         );
 
-        // Out-of-project key normalization is case-insensitive on Windows.
+        // Out-of-project key normalization: separators always, letter case only
+        // on case-insensitive Windows file systems (POSIX paths are distinct).
         let k1 = baseline_key("", "C:/Users/x/.claude/CLAUDE.md");
-        let k2 = baseline_key("", "c:\\users\\x\\.claude\\CLAUDE.md");
-        assert_eq!(k1, k2);
+        let k2 = baseline_key("", "C:\\Users\\x\\.claude\\CLAUDE.md");
+        assert_eq!(
+            k1, k2,
+            "separator normalization must be platform independent"
+        );
+        let k3 = baseline_key("", "c:\\users\\x\\.claude\\CLAUDE.md");
+        if cfg!(windows) {
+            assert_eq!(k1, k3, "Windows keys are case-insensitive");
+        } else {
+            assert_ne!(k1, k3, "POSIX keys stay case-sensitive");
+        }
         assert_eq!(baseline_key("a/b.txt", "ignored"), "rel:a/b.txt");
 
         let _ = fs::remove_dir_all(&base);
