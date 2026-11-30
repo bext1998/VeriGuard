@@ -1,5 +1,5 @@
 {
-  "description": "VeriGuard v1.0.0 lifecycle hooks for Claude Code (fail-closed exit code 2)",
+  "description": "VeriGuard v0.0.1 lifecycle hooks for Claude Code (fail-closed exit code 2)",
   "hooks": {
     "SessionStart": [
       {
@@ -27,11 +27,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "veriguard post-ml-lint",
+            "command": "veriguard post-tool",
             "timeout": 15
           }
         ]

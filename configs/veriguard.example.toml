@@ -1,4 +1,4 @@
-# VeriGuard v1.0.0 Policy Configuration Template
+# VeriGuard v0.0.1 Policy Configuration Template
 # Copy this file to `veriguard.toml` in your project root and customize as needed.
 #
 # CRITICAL INVARIANT:
@@ -50,6 +50,52 @@ allow_paths = [
   "~/.codex/memories/**",
   "~/.gemini/config/memory/**",
 ]
+
+[protection]
+# Tiered protection (new in v1.1; coexists with [immutable]).
+#
+# Tiers:
+#   locked   - writes blocked (optionally releasable via a single-shot grant)
+#   confirm  - writes blocked until the user approves a single-shot grant
+#   audit    - writes permitted and recorded in the audit log
+#   delegated - handled by the project's own guard; VeriGuard does not double-block
+#
+# The mandatory trust-boundary floor (~/.claude/**, ~/.codex/**, .codex/hooks.json,
+# .git/hooks/**, veriguard.toml) is always locked and cannot be lowered.
+
+# Whether locked paths may be released via an explicit single-shot approval.
+# "disabled" seals locked paths completely (no approval is possible).
+locked_grant_mode = "allowed"
+
+# How long an approved single-shot grant stays valid (seconds, 30..=86400).
+# When a protected write is blocked, a pending request is recorded and shown in
+# `veriguard ui` (「保護與放行」 tab); approving it releases exactly that one
+# modification, and the new content is committed as the baseline afterwards.
+grant_ttl_secs = 900
+
+# Default tier for paths not covered by any rule.
+#   none  - no protection, no audit noise (the pre-edit vault snapshot still applies)
+#   audit - unlisted writes are permitted and recorded
+#default_tier = "none"
+
+[[protection.rules]]
+paths = ["RESEARCH_CONTRACT.md", "golden/**"]
+tier = "locked"
+# Per-rule opt-out from single-shot approvals (defaults to locked_grant_mode).
+# allow_single_grant = false
+note = "research contract & golden baselines: sealed by default"
+
+[[protection.rules]]
+paths = ["AGENTS.md", "CLAUDE.md", ".claude/settings.json"]
+tier = "confirm"
+note = "spec & config files: require human confirmation per change"
+
+[[protection.delegated]]
+# Paths already guarded by the project's own checks; VeriGuard skips them
+# (audited as delegated_skip) instead of double-blocking.
+paths = ["data/tier1_snapshot.json"]
+guard = "scripts/check_tier1.py (size+mtime+sha256)"
+note = "project self-lock owns this file"
 
 [bash_guard]
 # Block destructive Git operations (`git push --force`, `git reset --hard`,

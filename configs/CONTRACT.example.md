@@ -1,3 +1,4 @@
+<!-- VeriGuard v0.0.1 Research Contract Template -->
 # Research Integrity Contract (`RESEARCH_CONTRACT.md`)
 
 > Copy this template to `RESEARCH_CONTRACT.md` in your repository root and commit it.

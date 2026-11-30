@@ -1,6 +1,6 @@
 {
   "name": "@local/veriguard-dsh",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "private": true,
   "type": "module",
   "description": "VeriGuard's fail-closed guardrails, vault, ML linter, and intent audit for DeepSeek Harness sessions; activates in projects with a veriguard.toml.",

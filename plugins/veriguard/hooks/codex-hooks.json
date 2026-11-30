@@ -1,5 +1,5 @@
 {
-  "description": "VeriGuard v1.0.0 lifecycle hooks for OpenAI Codex CLI (fail-closed exit code 2)",
+  "description": "VeriGuard v0.0.1 lifecycle hooks for OpenAI Codex CLI (fail-closed exit code 2)",
   "hooks": {
     "SessionStart": [
       {
@@ -26,11 +26,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "apply_patch|edit_file|write_file|Edit|Write|MultiEdit",
+        "matcher": "Bash|shell|shell_command|exec_command|apply_patch|edit_file|write_file|Edit|Write|MultiEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "veriguard post-ml-lint",
+            "command": "veriguard post-tool",
             "timeout": 15
           }
         ]
