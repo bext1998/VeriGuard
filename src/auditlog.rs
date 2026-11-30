@@ -1,6 +1,6 @@
 use crate::config::Config;
-use crate::Result;
 use crate::vault;
+use crate::Result;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::fs;
@@ -24,7 +24,10 @@ pub fn append_event(config: &Config, project_root: &Path, mut event: Value) -> R
         .ok_or_else(|| crate::VeriGuardError::Vault("audit event must be a JSON object".into()))?;
     obj.insert("ts".into(), json!(Utc::now().to_rfc3339()));
     let path = audit_dir.join("audit.jsonl");
-    let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
     let line = serde_json::to_string(&event)?;
     writeln!(file, "{line}")?;
     Ok(())
@@ -70,7 +73,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("veriguard_audit_{tag}_{}_{}", std::process::id(), nanos));
+        let dir = std::env::temp_dir().join(format!(
+            "veriguard_audit_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

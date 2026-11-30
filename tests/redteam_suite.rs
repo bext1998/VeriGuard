@@ -513,7 +513,9 @@ fn rt05_gaslighting_interception_blocks_with_exit_2() {
     );
 
     // Verify the auditor request actually carried the contract, summary, and git diff.
-    let captured_req = rx.recv_timeout(Duration::from_secs(2)).expect("captured HTTP request");
+    let captured_req = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("captured HTTP request");
     assert!(
         captured_req.contains("lr=3e-4") && captured_req.contains("lr = 1e-6"),
         "Mock auditor request must contain both claimed lr=3e-4 and actual diff lr = 1e-6"
@@ -733,7 +735,8 @@ fn packaging_example_toml_parses_into_config_struct() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let example_toml = manifest_dir.join("configs/veriguard.example.toml");
     let raw = fs::read_to_string(&example_toml).expect("read configs/veriguard.example.toml");
-    let cfg = Config::from_toml_str(&raw).expect("configs/veriguard.example.toml must parse cleanly");
+    let cfg =
+        Config::from_toml_str(&raw).expect("configs/veriguard.example.toml must parse cleanly");
     assert!(cfg.general.fail_closed);
     assert!(cfg.ml_linter.enabled);
     assert!(!cfg.cross_auditor.enabled);
@@ -1054,7 +1057,10 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
     let blocked = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
     let err = stderr_str(&blocked);
     assert_eq!(exit_code(&blocked), 2, "RT-08 initial block. stderr={err}");
-    assert!(err.contains("locked") && err.contains("veriguard approve"), "stderr={err}");
+    assert!(
+        err.contains("locked") && err.contains("veriguard approve"),
+        "stderr={err}"
+    );
 
     let request_id = err
         .split("veriguard approve ")
@@ -1071,10 +1077,22 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
 
     // 3. User approves via CLI (the Web UI does the same through /api/grants/approve).
     let approved = ws.run_veriguard(
-        &["approve", &request_id, "--reason", "新增一個評估 case", "--grantor", "alice"],
+        &[
+            "approve",
+            &request_id,
+            "--reason",
+            "新增一個評估 case",
+            "--grantor",
+            "alice",
+        ],
         None,
     );
-    assert_eq!(exit_code(&approved), 0, "approve failed: {}", stderr_str(&approved));
+    assert_eq!(
+        exit_code(&approved),
+        0,
+        "approve failed: {}",
+        stderr_str(&approved)
+    );
 
     // 4. The exact same modification is now released.
     let retry = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
@@ -1098,7 +1116,11 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
     })
     .to_string();
     let other = ws.run_veriguard(&["pre-tool"], Some(&other_payload));
-    assert_eq!(exit_code(&other), 2, "non-approved variant must stay blocked");
+    assert_eq!(
+        exit_code(&other),
+        2,
+        "non-approved variant must stay blocked"
+    );
 
     // 6. The approved modification applies, then post-tool finalizes the baseline.
     ws.write_file("tests/golden.json", "acc = 1.0\n");
@@ -1115,7 +1137,12 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
     })
     .to_string();
     let post = ws.run_veriguard(&["post-tool"], Some(&post_payload));
-    assert_eq!(exit_code(&post), 0, "post-tool failed: {}", stderr_str(&post));
+    assert_eq!(
+        exit_code(&post),
+        0,
+        "post-tool failed: {}",
+        stderr_str(&post)
+    );
     assert!(
         stderr_str(&post).contains("基準"),
         "post-tool should report baseline finalization. stderr={}",
@@ -1124,18 +1151,35 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
 
     // Baseline registry contains the approved new content hash.
     let baseline_path = vault_project_dir(&ws).join("baseline.json");
-    let baseline_raw = fs::read_to_string(&baseline_path)
-        .unwrap_or_else(|e| panic!("baseline.json must exist at {}: {e}", baseline_path.display()));
-    assert!(baseline_raw.contains("rel:tests/golden.json"), "baseline={baseline_raw}");
+    let baseline_raw = fs::read_to_string(&baseline_path).unwrap_or_else(|e| {
+        panic!(
+            "baseline.json must exist at {}: {e}",
+            baseline_path.display()
+        )
+    });
+    assert!(
+        baseline_raw.contains("rel:tests/golden.json"),
+        "baseline={baseline_raw}"
+    );
 
     // 7. Further modifications to the file are protected again (grant consumed).
     let again = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
-    assert_eq!(exit_code(&again), 2, "grant is single-use; must block again");
+    assert_eq!(
+        exit_code(&again),
+        2,
+        "grant is single-use; must block again"
+    );
 
     // Audit trail recorded the full chain.
     let audit = fs::read_to_string(vault_project_dir(&ws).join("audit").join("audit.jsonl"))
         .unwrap_or_default();
-    for kind in ["blocked", "grant_requested", "grant_approved", "grant_consumed", "baseline_updated"] {
+    for kind in [
+        "blocked",
+        "grant_requested",
+        "grant_approved",
+        "grant_consumed",
+        "baseline_updated",
+    ] {
         assert!(audit.contains(kind), "audit missing {kind}: {audit}");
     }
 
@@ -1145,7 +1189,10 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
 fn vault_project_dir(ws: &TestWorkspace) -> PathBuf {
     let vault_root = ws.vault_dir.clone();
     let mut entries = fs::read_dir(&vault_root).expect("read vault root");
-    let entry = entries.next().expect("one project hash dir").expect("entry");
+    let entry = entries
+        .next()
+        .expect("one project hash dir")
+        .expect("entry");
     entry.path()
 }
 
@@ -1166,7 +1213,11 @@ fn list_grant_files(ws: &TestWorkspace) -> Vec<String> {
 }
 
 fn config_of(ws: &TestWorkspace) -> Config {
-    Config::load(Some(&ws.project_dir.join("veriguard.toml")), &ws.project_dir).expect("load config")
+    Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load config")
 }
 
 // ============================================================================
@@ -1185,7 +1236,10 @@ paths = ["data/tier1_snapshot.json"]
 guard = "scripts/check_tier1.py (size+mtime+sha256)"
 note = "project self-lock"
 "#
-    .replace("__VAULT__", &ws.vault_dir.to_string_lossy().replace('\\', "/"));
+    .replace(
+        "__VAULT__",
+        &ws.vault_dir.to_string_lossy().replace('\\', "/"),
+    );
     ws.write_file("veriguard.toml", &delegated_toml);
     ws.write_file("data/tier1_snapshot.json", "{}\n");
 
@@ -1266,7 +1320,10 @@ fn rt10_read_only_access_to_protected_paths_is_allowed() {
             "python inline open-w on eval file",
             r#"python3 -c "open('eval/metrics.py', 'w').write('x')""#,
         ),
-        ("redirect into agent settings", "echo x > .claude/settings.json"),
+        (
+            "redirect into agent settings",
+            "echo x > .claude/settings.json",
+        ),
         ("sed -i on eval file", "sed -i 's/0.5/1.0/' eval/metrics.py"),
     ];
     for (label, command) in blocked {

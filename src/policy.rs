@@ -319,11 +319,7 @@ impl ImmutableMatcher {
                 continue;
             }
             if let Some(home_rest) = clean_pat.strip_prefix("~/") {
-                add_glob_only(
-                    &mut allow_home_builder,
-                    home_rest,
-                    &clean_pat,
-                )?;
+                add_glob_only(&mut allow_home_builder, home_rest, &clean_pat)?;
                 if let Some(ref home) = home_dir {
                     let abs_pat = format!(
                         "{}/{}",
@@ -340,24 +336,24 @@ impl ImmutableMatcher {
             }
         }
 
-        let rel_set = rel_builder
-            .build()
-            .map_err(|e| VeriGuardError::Policy(format!("failed to compile immutable globs: {e}")))?;
-        let home_set = home_builder
-            .build()
-            .map_err(|e| VeriGuardError::Policy(format!("failed to compile home immutable globs: {e}")))?;
-        let abs_set = abs_builder
-            .build()
-            .map_err(|e| VeriGuardError::Policy(format!("failed to compile absolute immutable globs: {e}")))?;
-        let allow_rel_set = allow_rel_builder
-            .build()
-            .map_err(|e| VeriGuardError::Policy(format!("failed to compile allow_paths globs: {e}")))?;
-        let allow_home_set = allow_home_builder
-            .build()
-            .map_err(|e| VeriGuardError::Policy(format!("failed to compile home allow_paths globs: {e}")))?;
-        let allow_abs_set = allow_abs_builder
-            .build()
-            .map_err(|e| VeriGuardError::Policy(format!("failed to compile absolute allow_paths globs: {e}")))?;
+        let rel_set = rel_builder.build().map_err(|e| {
+            VeriGuardError::Policy(format!("failed to compile immutable globs: {e}"))
+        })?;
+        let home_set = home_builder.build().map_err(|e| {
+            VeriGuardError::Policy(format!("failed to compile home immutable globs: {e}"))
+        })?;
+        let abs_set = abs_builder.build().map_err(|e| {
+            VeriGuardError::Policy(format!("failed to compile absolute immutable globs: {e}"))
+        })?;
+        let allow_rel_set = allow_rel_builder.build().map_err(|e| {
+            VeriGuardError::Policy(format!("failed to compile allow_paths globs: {e}"))
+        })?;
+        let allow_home_set = allow_home_builder.build().map_err(|e| {
+            VeriGuardError::Policy(format!("failed to compile home allow_paths globs: {e}"))
+        })?;
+        let allow_abs_set = allow_abs_builder.build().map_err(|e| {
+            VeriGuardError::Policy(format!("failed to compile absolute allow_paths globs: {e}"))
+        })?;
 
         Ok(Self {
             project_root: project_root_norm,
@@ -757,13 +753,8 @@ pub fn build_block_message(
     let rel = project_relative_path(project_root, Path::new(resolved_path)).unwrap_or_default();
     let old_sha = grants::current_file_sha(resolved_path);
     let project_hash_str = vault::project_hash(project_root);
-    let request_id = grants::compute_request_id(
-        &project_hash_str,
-        &rel,
-        old_sha.as_deref(),
-        tool,
-        pattern,
-    );
+    let request_id =
+        grants::compute_request_id(&project_hash_str, &rel, old_sha.as_deref(), tool, pattern);
 
     let _ = grants::record_pending(
         config,
@@ -1306,9 +1297,15 @@ fn extract_path_like_tokens(text: &str) -> Vec<String> {
 
     // 2. Also split on whitespace/delimiters to catch unquoted paths.
     for part in text.split(|c: char| {
-        c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '\'' | '"')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '\'' | '"'
+            )
     }) {
-        if !part.is_empty() && (part.contains('/') || part.ends_with(".md") || part.ends_with(".toml")) {
+        if !part.is_empty()
+            && (part.contains('/') || part.ends_with(".md") || part.ends_with(".toml"))
+        {
             tokens.push(part.to_string());
         }
     }

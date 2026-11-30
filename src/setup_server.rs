@@ -304,21 +304,14 @@ impl SetupServer {
     }
 
     fn api_status(&self) -> HttpResponse {
-        let state = self
-            .job
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let state = self.job.lock().map(|g| g.clone()).unwrap_or_default();
         json_ok(serde_json::to_value(state).unwrap_or_else(|_| json!({})))
     }
 
     fn api_pick_folder(&self, body: &[u8]) -> HttpResponse {
-        let req: PickFolderRequest = serde_json::from_slice(body).unwrap_or(PickFolderRequest {
-            title: None,
-        });
-        let title = req
-            .title
-            .unwrap_or_else(|| "選擇資料夾".to_string());
+        let req: PickFolderRequest =
+            serde_json::from_slice(body).unwrap_or(PickFolderRequest { title: None });
+        let title = req.title.unwrap_or_else(|| "選擇資料夾".to_string());
         match pick_folder_native(&title) {
             Ok(path) => json_ok(json!({ "ok": true, "path": path })),
             Err(err) => json_error(500, "Internal Server Error", &err),
@@ -404,10 +397,12 @@ impl SetupServer {
                 Err(_) => return json_error(500, "Internal Server Error", "無法讀取安裝狀態"),
             };
             (
-                guard
-                    .installed_bin
-                    .clone()
-                    .unwrap_or_else(|| default_install_dir().join(bin_filename()).display().to_string()),
+                guard.installed_bin.clone().unwrap_or_else(|| {
+                    default_install_dir()
+                        .join(bin_filename())
+                        .display()
+                        .to_string()
+                }),
                 guard.initialized_project.clone(),
             )
         };
@@ -471,7 +466,10 @@ fn run_install_pipeline(req: InstallRequest, job: Arc<Mutex<InstallJobState>>) {
     set_step("binary", "running");
     let install_dir = expand_tilde(req.install_dir.trim());
     if let Err(err) = fs::create_dir_all(&install_dir) {
-        fail("binary", format!("無法建立安裝目錄 {}：{err}", install_dir.display()));
+        fail(
+            "binary",
+            format!("無法建立安裝目錄 {}：{err}", install_dir.display()),
+        );
         return;
     }
     let dst_bin = install_dir.join(bin_filename());
@@ -578,7 +576,12 @@ fn run_install_pipeline(req: InstallRequest, job: Arc<Mutex<InstallJobState>>) {
     }
 
     // Step 5: Scaffold project files
-    if let Some(proj_raw) = req.project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(proj_raw) = req
+        .project_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         set_step("project", "running");
         let proj_dir = expand_tilde(proj_raw);
         match scaffold_project(&proj_dir, &log) {
@@ -615,29 +618,38 @@ fn install_veriguard_binary(
             "[setup] 使用內嵌的獨立執行檔（{} bytes）寫入目標位置…",
             bytes.len()
         ));
-        write_executable_bytes(dst_bin, bytes)
-            .map_err(|e| format!("寫入 {} 失敗（請確認目前沒有執行中的 veriguard.exe）：{e}", dst_bin.display()))?;
+        write_executable_bytes(dst_bin, bytes).map_err(|e| {
+            format!(
+                "寫入 {} 失敗（請確認目前沒有執行中的 veriguard.exe）：{e}",
+                dst_bin.display()
+            )
+        })?;
         return Ok(());
     }
 
     if let Some(src) = detect_sibling_binary() {
         log(format!("[setup] 複製同目錄執行檔：{}", src.display()));
-        fs::copy(&src, dst_bin)
-            .map_err(|e| format!("複製 {} 失敗：{e}", src.display()))?;
+        fs::copy(&src, dst_bin).map_err(|e| format!("複製 {} 失敗：{e}", src.display()))?;
         return Ok(());
     }
 
     if let Some(repo) = detect_repo_root() {
         let release_bin = repo.join("target").join("release").join(bin_filename());
         if release_bin.is_file() {
-            log(format!("[setup] 複製本機已建置的 release 執行檔：{}", release_bin.display()));
+            log(format!(
+                "[setup] 複製本機已建置的 release 執行檔：{}",
+                release_bin.display()
+            ));
             fs::copy(&release_bin, dst_bin)
                 .map_err(|e| format!("複製 {} 失敗：{e}", release_bin.display()))?;
             return Ok(());
         }
 
         if command_exists("cargo") {
-            log("[setup] 未找到預編執行檔，正在背景執行 `cargo build --release --bin veriguard`…".into());
+            log(
+                "[setup] 未找到預編執行檔，正在背景執行 `cargo build --release --bin veriguard`…"
+                    .into(),
+            );
             let out = hidden_command("cargo")
                 .args(["build", "--release", "--bin", "veriguard"])
                 .current_dir(&repo)
@@ -680,7 +692,8 @@ fn scaffold_project(project_dir: &Path, log: &dyn Fn(String)) -> std::result::Re
         // templates (eval/**, tests/**, ...) only survive when the target exists.
         let tailored = scanner::scan_project(project_dir).map(|scan| {
             let mut cfg = Config::default();
-            let applied = scanner::tailor_config_to_project(&mut cfg, project_dir, &scan.suggestions);
+            let applied =
+                scanner::tailor_config_to_project(&mut cfg, project_dir, &scan.suggestions);
             (cfg, applied)
         });
         match tailored {
@@ -693,7 +706,9 @@ fn scaffold_project(project_dir: &Path, log: &dyn Fn(String)) -> std::result::Re
                     fs::write(&toml_path, EXAMPLE_TOML.as_bytes())
                         .map_err(|e| format!("無法寫入 {}：{e}", toml_path.display()))?;
                 } else if let Err(err) = cfg.save(&toml_path) {
-                    log(format!("[setup] 專案掃描設定寫入失敗（改用範本預設）：{err}"));
+                    log(format!(
+                        "[setup] 專案掃描設定寫入失敗（改用範本預設）：{err}"
+                    ));
                     fs::write(&toml_path, EXAMPLE_TOML.as_bytes())
                         .map_err(|e| format!("無法寫入 {}：{e}", toml_path.display()))?;
                 } else {
@@ -713,18 +728,27 @@ fn scaffold_project(project_dir: &Path, log: &dyn Fn(String)) -> std::result::Re
 
     let contract_path = project_dir.join("RESEARCH_CONTRACT.md");
     if contract_path.exists() {
-        log(format!("[setup] 保留既有研究契約：{}", contract_path.display()));
+        log(format!(
+            "[setup] 保留既有研究契約：{}",
+            contract_path.display()
+        ));
     } else {
         fs::write(&contract_path, EXAMPLE_CONTRACT.as_bytes())
             .map_err(|e| format!("無法寫入 {}：{e}", contract_path.display()))?;
-        log(format!("[setup] 已建立研究契約：{}", contract_path.display()));
+        log(format!(
+            "[setup] 已建立研究契約：{}",
+            contract_path.display()
+        ));
     }
     Ok(())
 }
 
 fn install_claude_plugin(repo: &Path, log: &dyn Fn(String)) -> std::result::Result<(), String> {
     log("[setup] 背景執行：claude plugin marketplace add ...".into());
-    let add = run_cli("claude", &["plugin", "marketplace", "add", &repo.display().to_string()])?;
+    let add = run_cli(
+        "claude",
+        &["plugin", "marketplace", "add", &repo.display().to_string()],
+    )?;
     if !add.status.success() {
         let _ = run_cli("claude", &["plugin", "marketplace", "update", "veriguard"]);
     }
@@ -743,7 +767,10 @@ fn install_claude_plugin(repo: &Path, log: &dyn Fn(String)) -> std::result::Resu
 
 fn install_codex_plugin(repo: &Path, log: &dyn Fn(String)) -> std::result::Result<(), String> {
     log("[setup] 背景執行：codex plugin marketplace add ...".into());
-    let _ = run_cli("codex", &["plugin", "marketplace", "add", &repo.display().to_string()]);
+    let _ = run_cli(
+        "codex",
+        &["plugin", "marketplace", "add", &repo.display().to_string()],
+    );
     log("[setup] 背景執行：codex plugin add veriguard@veriguard".into());
     let inst = run_cli("codex", &["plugin", "add", "veriguard@veriguard"])?;
     if !inst.status.success() {
@@ -892,7 +919,10 @@ fn detect_repo_root() -> Option<PathBuf> {
     for start in candidates {
         for ancestor in start.ancestors() {
             if ancestor.join("Cargo.toml").is_file()
-                && ancestor.join("configs").join("veriguard.example.toml").is_file()
+                && ancestor
+                    .join("configs")
+                    .join("veriguard.example.toml")
+                    .is_file()
             {
                 return Some(ancestor.to_path_buf());
             }
@@ -939,7 +969,9 @@ fn command_exists(program: &str) -> bool {
 fn open_in_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        hidden_command("cmd").args(["/C", "start", "", url]).spawn()?;
+        hidden_command("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -1003,7 +1035,9 @@ fn read_http_request(
         Err(_) => return Ok(None),
     }
 
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
     let method = match parts.next() {
         Some(m) => m.to_string(),
         None => return Err(json_error(400, "Bad Request", "malformed request line")),
@@ -1045,7 +1079,11 @@ fn read_http_request(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     if content_length > MAX_BODY_BYTES {
-        return Err(json_error(413, "Payload Too Large", "request body too large"));
+        return Err(json_error(
+            413,
+            "Payload Too Large",
+            "request body too large",
+        ));
     }
 
     let mut body = vec![0u8; content_length];
@@ -1162,9 +1200,13 @@ mod tests {
         extract_embedded_plugin_bundle(&bundle, &|_| {}).expect("extract bundle");
         assert!(bundle.join(".claude-plugin/marketplace.json").is_file());
         assert!(bundle.join("plugins/veriguard/hooks/hooks.json").is_file());
-        assert!(bundle.join("plugins/veriguard/hooks/codex-hooks.json").is_file());
+        assert!(bundle
+            .join("plugins/veriguard/hooks/codex-hooks.json")
+            .is_file());
         assert!(bundle.join("plugins/dsh-veriguard/index.js").is_file());
-        assert!(bundle.join("plugins/dsh-veriguard/lib/veriguard.js").is_file());
+        assert!(bundle
+            .join("plugins/dsh-veriguard/lib/veriguard.js")
+            .is_file());
 
         // 6. Graceful shutdown
         let shut: Value = ureq::post(&format!("{base_url}api/shutdown"))

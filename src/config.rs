@@ -496,7 +496,10 @@ mod tests {
         .expect("valid partial toml");
         assert!(cfg.general.fail_closed);
         assert!(!cfg.general.desktop_alert);
-        assert_eq!(cfg.cross_auditor.provider, AuditorProvider::OpenaiCompatible);
+        assert_eq!(
+            cfg.cross_auditor.provider,
+            AuditorProvider::OpenaiCompatible
+        );
         assert_eq!(cfg.cross_auditor.model, "qwen-2.5-72b");
         assert_eq!(cfg.cross_auditor.api_key_env, "VERIGUARD_JUDGE_KEY");
     }
@@ -653,10 +656,17 @@ mod tests {
     fn resolve_project_root_discovers_ancestor_config_from_nested_subdir() {
         let base = make_temp_test_dir("ancestor");
         let root = base.join("project");
-        let nested = root.join("DenseX").join("bench").join("results").join("run1");
+        let nested = root
+            .join("DenseX")
+            .join("bench")
+            .join("results")
+            .join("run1");
         std::fs::create_dir_all(&nested).expect("create nested dirs");
-        std::fs::write(root.join("veriguard.toml"), "[general]\nfail_closed = true\n")
-            .expect("write veriguard.toml");
+        std::fs::write(
+            root.join("veriguard.toml"),
+            "[general]\nfail_closed = true\n",
+        )
+        .expect("write veriguard.toml");
 
         let resolved = Config::resolve_project_root(&nested, None);
         let _ = std::fs::remove_dir_all(&base);
@@ -670,8 +680,11 @@ mod tests {
         let project = base.join("project");
         std::fs::create_dir_all(&unrelated).expect("create unrelated");
         std::fs::create_dir_all(&project).expect("create project");
-        std::fs::write(project.join("veriguard.toml"), "[general]\nfail_closed = true\n")
-            .expect("write veriguard.toml");
+        std::fs::write(
+            project.join("veriguard.toml"),
+            "[general]\nfail_closed = true\n",
+        )
+        .expect("write veriguard.toml");
 
         let from_claude = Config::resolve_project_root(&unrelated, Some(&project));
         let from_cwd = Config::resolve_project_root(&unrelated, None);

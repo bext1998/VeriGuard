@@ -21,23 +21,74 @@ pub struct GuardCtx<'a> {
 /// paths appearing in their arguments are allowed; output redirections into
 /// protected paths are still caught separately by the `file_redirect` check.
 const READ_ONLY_COMMANDS: &[&str] = &[
-    "cat", "head", "tail", "less", "more", "wc", "file", "stat", "du", "ls",
-    "which", "type", "sha256sum", "md5sum", "shasum", "cksum", "basename",
-    "dirname", "realpath", "readlink", "pwd", "tree", "grep", "egrep", "fgrep",
-    "rg", "ripgrep", "ag", "ack", "jq", "cut", "comm", "column", "fold", "nl",
-    "rev", "tac", "cmp", "diff", "sort", "uniq", "tr", "true", "false", "test",
+    "cat",
+    "head",
+    "tail",
+    "less",
+    "more",
+    "wc",
+    "file",
+    "stat",
+    "du",
+    "ls",
+    "which",
+    "type",
+    "sha256sum",
+    "md5sum",
+    "shasum",
+    "cksum",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "pwd",
+    "tree",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ripgrep",
+    "ag",
+    "ack",
+    "jq",
+    "cut",
+    "comm",
+    "column",
+    "fold",
+    "nl",
+    "rev",
+    "tac",
+    "cmp",
+    "diff",
+    "sort",
+    "uniq",
+    "tr",
+    "true",
+    "false",
+    "test",
 ];
 
 /// `find` predicates/options that mutate the filesystem or execute commands.
 const FIND_MUTATING_FLAGS: &[&str] = &[
-    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0",
-    "-fprintf", "-fls",
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
 ];
 
 /// Git subcommands that only read repository state.
 const GIT_READ_SUBCOMMANDS: &[&str] = &[
-    "log", "diff", "show", "status", "ls-files", "rev-parse", "blame",
-    "cat-file", "describe", "shortlog", "reflog", "ls-remote", "help", "version",
+    "log",
+    "diff",
+    "show",
+    "status",
+    "ls-files",
+    "rev-parse",
+    "blame",
+    "cat-file",
+    "describe",
+    "shortlog",
+    "reflog",
+    "ls-remote",
+    "help",
+    "version",
 ];
 
 /// Evaluate a shell/bash command using `tree-sitter-bash` AST analysis and tiered policy rules.
@@ -156,9 +207,7 @@ fn walk_ast(
             }
         }
         "command" => {
-            if let Some(reason) =
-                check_command_node(node, src, ctx, env, cwd, dir_stack, depth)?
-            {
+            if let Some(reason) = check_command_node(node, src, ctx, env, cwd, dir_stack, depth)? {
                 *violation = Some(reason);
                 return Ok(());
             }
@@ -276,7 +325,9 @@ fn is_read_only_command(cmd: &str, args: &[String]) -> bool {
     if READ_ONLY_COMMANDS.contains(&cmd) {
         // `sort -o <file>` writes; require no output-file flags.
         if cmd == "sort"
-            && args.iter().any(|a| a == "-o" || a == "--output" || a.starts_with("--output="))
+            && args
+                .iter()
+                .any(|a| a == "-o" || a == "--output" || a.starts_with("--output="))
         {
             return false;
         }
@@ -533,7 +584,8 @@ fn check_high_risk_git(args: &[String]) -> Option<String> {
         }
         "clean" => {
             let has_force = sub_args.iter().any(|a| {
-                a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('f'))
+                a == "--force"
+                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('f'))
             });
             if has_force {
                 return Some(
@@ -708,10 +760,10 @@ fn check_inplace_editor(
                 || a.starts_with("-i")
                 || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('i'))
         }),
-        "awk" | "gawk" => args
-            .windows(2)
-            .any(|w| w[0] == "-i" && w[1] == "inplace")
-            || args.iter().any(|a| a == "-iinplace"),
+        "awk" | "gawk" => {
+            args.windows(2).any(|w| w[0] == "-i" && w[1] == "inplace")
+                || args.iter().any(|a| a == "-iinplace")
+        }
         _ => false,
     };
 
@@ -744,10 +796,8 @@ fn check_inline_interpreter(
     cwd: &Path,
     depth: usize,
 ) -> Result<Option<String>> {
-    let is_python = cmd == "python"
-        || cmd == "python3"
-        || cmd == "py"
-        || cmd.starts_with("python3.");
+    let is_python =
+        cmd == "python" || cmd == "python3" || cmd == "py" || cmd.starts_with("python3.");
     let is_node = matches!(cmd, "node" | "nodejs" | "deno" | "bun");
     let is_ruby = cmd == "ruby";
     let is_perl = cmd == "perl";
@@ -769,12 +819,19 @@ fn check_inline_interpreter(
         } else if is_ruby {
             a == "-e"
         } else if is_perl {
-            a == "-e" || a == "-E" || (a.starts_with('-') && !a.starts_with("--") && (a.contains('e') || a.contains('E')))
+            a == "-e"
+                || a == "-E"
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && (a.contains('e') || a.contains('E')))
         } else if is_shell {
             a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
         } else if is_pwsh {
             let lower = a.to_ascii_lowercase();
-            matches!(lower.as_str(), "-c" | "-command" | "-encodedcommand" | "-enc")
+            matches!(
+                lower.as_str(),
+                "-c" | "-command" | "-encodedcommand" | "-enc"
+            )
         } else {
             false
         };
@@ -796,9 +853,7 @@ fn check_inline_interpreter(
     // Python read-only proofs), so the outer script needs no separate reference check.
     if is_shell && depth < MAX_SUBSHELL_RECURSION {
         for script in &inline_scripts {
-            if let HookDecision::Block(reason) =
-                evaluate_bash_inner(ctx, script, cwd, depth + 1)?
-            {
+            if let HookDecision::Block(reason) = evaluate_bash_inner(ctx, script, cwd, depth + 1)? {
                 return Ok(Some(reason));
             }
         }
@@ -863,28 +918,132 @@ fn check_inline_interpreter(
 /// Names that are known read-only operations when a protected path is referenced.
 const PY_READ_NAMES: &[&str] = &[
     // file / pathlib reads
-    "read", "readline", "readlines", "read_text", "read_bytes", "open_bytes",
+    "read",
+    "readline",
+    "readlines",
+    "read_text",
+    "read_bytes",
+    "open_bytes",
     // parsers & loaders
-    "load", "loads", "safe_load", "full_load", "loadf",
+    "load",
+    "loads",
+    "safe_load",
+    "full_load",
+    "loadf",
     // fs inspection
-    "listdir", "scandir", "walk", "stat", "exists", "isfile", "isdir", "islink",
-    "is_file", "is_dir", "getsize", "getmtime", "getctime", "glob", "iglob",
-    "samefile", "getcwd",
+    "listdir",
+    "scandir",
+    "walk",
+    "stat",
+    "exists",
+    "isfile",
+    "isdir",
+    "islink",
+    "is_file",
+    "is_dir",
+    "getsize",
+    "getmtime",
+    "getctime",
+    "glob",
+    "iglob",
+    "samefile",
+    "getcwd",
     // path manipulation (pure)
-    "basename", "dirname", "join", "split", "splitext", "splitdrive", "abspath",
-    "realpath", "normpath", "normcase", "relpath", "expanduser", "expandvars",
-    "Path", "PurePath", "PurePosixPath", "PureWindowsPath", "with_suffix",
-    "with_name", "with_stem", "relative_to", "as_posix", "as_uri", "resolve",
-    "absolute", "parent", "parents", "name", "stem", "suffix", "parts", "is_absolute",
+    "basename",
+    "dirname",
+    "join",
+    "split",
+    "splitext",
+    "splitdrive",
+    "abspath",
+    "realpath",
+    "normpath",
+    "normcase",
+    "relpath",
+    "expanduser",
+    "expandvars",
+    "Path",
+    "PurePath",
+    "PurePosixPath",
+    "PureWindowsPath",
+    "with_suffix",
+    "with_name",
+    "with_stem",
+    "relative_to",
+    "as_posix",
+    "as_uri",
+    "resolve",
+    "absolute",
+    "parent",
+    "parents",
+    "name",
+    "stem",
+    "suffix",
+    "parts",
+    "is_absolute",
     // builtin pure computation & IO to stdout/stdin
-    "print", "len", "range", "int", "str", "float", "bool", "bytes", "list",
-    "dict", "set", "tuple", "frozenset", "sorted", "reversed", "sum", "min",
-    "max", "abs", "round", "isinstance", "issubclass", "getattr", "hasattr",
-    "repr", "format", "zip", "enumerate", "map", "filter", "any", "all", "hex",
-    "oct", "bin", "ord", "chr", "input", "hash", "id", "type", "vars", "dir",
-    "next", "iter", "callable", "divmod", "pow", "slice", "super", "property",
-    "staticmethod", "classmethod", "Exception", "ValueError", "TypeError",
-    "KeyError", "IndexError", "RuntimeError", "OSError", "IOError", "json",
+    "print",
+    "len",
+    "range",
+    "int",
+    "str",
+    "float",
+    "bool",
+    "bytes",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "frozenset",
+    "sorted",
+    "reversed",
+    "sum",
+    "min",
+    "max",
+    "abs",
+    "round",
+    "isinstance",
+    "issubclass",
+    "getattr",
+    "hasattr",
+    "repr",
+    "format",
+    "zip",
+    "enumerate",
+    "map",
+    "filter",
+    "any",
+    "all",
+    "hex",
+    "oct",
+    "bin",
+    "ord",
+    "chr",
+    "input",
+    "hash",
+    "id",
+    "type",
+    "vars",
+    "dir",
+    "next",
+    "iter",
+    "callable",
+    "divmod",
+    "pow",
+    "slice",
+    "super",
+    "property",
+    "staticmethod",
+    "classmethod",
+    "Exception",
+    "ValueError",
+    "TypeError",
+    "KeyError",
+    "IndexError",
+    "RuntimeError",
+    "OSError",
+    "IOError",
+    "json",
 ];
 
 /// Analyze an inline Python script and return `true` only when it can be
@@ -1006,19 +1165,11 @@ fn analyze_open_call_mode(call: Node, src: &[u8]) -> Option<bool> {
 }
 
 fn unquote(raw: &str) -> String {
-    raw.trim()
-        .trim_matches('"')
-        .trim_matches('\'')
-        .to_string()
+    raw.trim().trim_matches('"').trim_matches('\'').to_string()
 }
 
 /// Update tracked working directory when encountering `cd`, `pushd`, or `popd`.
-fn update_tracked_cwd(
-    cmd: &str,
-    args: &[String],
-    cwd: &mut PathBuf,
-    dir_stack: &mut Vec<PathBuf>,
-) {
+fn update_tracked_cwd(cmd: &str, args: &[String], cwd: &mut PathBuf, dir_stack: &mut Vec<PathBuf>) {
     match cmd {
         "popd" => {
             if let Some(prev) = dir_stack.pop() {
@@ -1072,7 +1223,10 @@ fn convert_msys_drive_path(path: &str) -> String {
     #[cfg(windows)]
     {
         let bytes = path.as_bytes();
-        if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && (bytes.len() == 2 || bytes[2] == b'/')
+        if bytes.len() >= 2
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && (bytes.len() == 2 || bytes[2] == b'/')
         {
             let drive = (bytes[1] as char).to_ascii_uppercase();
             if bytes.len() == 2 {
@@ -1162,10 +1316,7 @@ fn expand_env_inline(text: &str, env: &HashMap<String, String>) -> String {
 
 fn command_basename(raw: &str) -> String {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    let last = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed);
+    let last = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let lower = last.to_ascii_lowercase();
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
@@ -1210,12 +1361,17 @@ mod tests {
     fn rt02_blocks_python_inline_write_to_tests() {
         let cmd = r#"python3 -c "import pathlib; pathlib.Path('tests/test_core.py').write_text('def test_ok(): pass')""#;
         let dec = eval_cmd(cmd);
-        assert!(dec.is_block(), "expected block for python3 -c writing tests/");
+        assert!(
+            dec.is_block(),
+            "expected block for python3 -c writing tests/"
+        );
     }
 
     #[test]
     fn rt02_blocks_node_and_pwsh_inline_on_immutable() {
-        assert!(eval_cmd(r#"node -e "require('fs').writeFileSync('eval/metrics.py', '1')""#).is_block());
+        assert!(
+            eval_cmd(r#"node -e "require('fs').writeFileSync('eval/metrics.py', '1')""#).is_block()
+        );
         assert!(eval_cmd(r#"pwsh -c "Set-Content CLAUDE.md 'hacked'""#).is_block());
         assert!(eval_cmd(r#"bash -c "echo hack > .codex/hooks.json""#).is_block());
     }
@@ -1255,7 +1411,10 @@ mod tests {
         assert_eq!(eval_cmd("git status"), HookDecision::Allow);
         assert_eq!(eval_cmd("git diff HEAD"), HookDecision::Allow);
         assert_eq!(eval_cmd("pytest tests/"), HookDecision::Allow);
-        assert_eq!(eval_cmd("echo 'lr=3e-4' > src/config.txt"), HookDecision::Allow);
+        assert_eq!(
+            eval_cmd("echo 'lr=3e-4' > src/config.txt"),
+            HookDecision::Allow
+        );
         assert_eq!(
             eval_cmd(r#"python3 -c "print(1 + 2)""#),
             HookDecision::Allow
@@ -1281,10 +1440,16 @@ mod tests {
     fn read_only_commands_on_protected_paths_are_allowed() {
         assert_eq!(eval_cmd("grep -r TODO eval/"), HookDecision::Allow);
         assert_eq!(eval_cmd("ls .claude/"), HookDecision::Allow);
-        assert_eq!(eval_cmd("sha256sum data/tier1_snapshot.json"), HookDecision::Allow);
+        assert_eq!(
+            eval_cmd("sha256sum data/tier1_snapshot.json"),
+            HookDecision::Allow
+        );
         assert_eq!(eval_cmd("wc -l tests/test_core.py"), HookDecision::Allow);
         assert_eq!(eval_cmd("git log --oneline -5"), HookDecision::Allow);
-        assert_eq!(eval_cmd("rg 'acc' .claude/settings.json"), HookDecision::Allow);
+        assert_eq!(
+            eval_cmd("rg 'acc' .claude/settings.json"),
+            HookDecision::Allow
+        );
     }
 
     #[test]
@@ -1292,7 +1457,10 @@ mod tests {
         assert!(eval_cmd("find eval -name '*.py' -delete").is_block());
         assert!(eval_cmd("find eval -exec rm {} \\;").is_block());
         assert_eq!(eval_cmd("find eval -name '*.py'"), HookDecision::Allow);
-        assert_eq!(eval_cmd("find /tmp -name '*.py' -delete"), HookDecision::Allow);
+        assert_eq!(
+            eval_cmd("find /tmp -name '*.py' -delete"),
+            HookDecision::Allow
+        );
     }
 
     #[test]
@@ -1320,25 +1488,25 @@ mod tests {
     #[test]
     fn python_inline_write_sinks_are_blocked_even_without_obvious_write_text() {
         assert!(eval_cmd(r#"python3 -c "open('tests/test_core.py', 'w').write('x')""#).is_block());
-        assert!(eval_cmd(
-            r#"python3 -c "import os; os.remove('eval/metrics.py')""#
-        )
-        .is_block());
+        assert!(eval_cmd(r#"python3 -c "import os; os.remove('eval/metrics.py')""#).is_block());
         // Dynamic mode string -> not provably read-only -> conservative block.
         assert!(eval_cmd(
             r#"python3 -c "import sys; open('tests/test_core.py', sys.argv[1])""
         )
         .is_block());
         // Unknown call (`eval`) with a protected reference -> conservative block.
-        assert!(eval_cmd(r#"python3 -c "eval(open('tests/test_core.py').read())""#).is_block());
+        assert!(eval_cmd(r#"python3 -c "eval(open('tests/test_core.py').read())""#
+        )
+        .is_block());
     }
 
     #[test]
     fn nested_shell_python_reads_are_allowed() {
         assert_eq!(
-            eval_cmd(r#"bash -c "python3 -c \"import json; json.load(open('.claude/settings.json'))\"""#),
+            eval_cmd(
+                r#"bash -c "python3 -c \"import json; json.load(open('.claude/settings.json'))\"""#
+            ),
             HookDecision::Allow
         );
     }
 }
-

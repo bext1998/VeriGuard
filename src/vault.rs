@@ -298,10 +298,7 @@ pub fn list_snapshots(config: &Config, project_root: &Path) -> Result<Vec<Snapsh
         }
         let raw = fs::read_to_string(&path)?;
         let meta: SnapshotMetadata = serde_json::from_str(&raw).map_err(|e| {
-            VeriGuardError::Vault(format!(
-                "corrupt snapshot metadata {}: {e}",
-                path.display()
-            ))
+            VeriGuardError::Vault(format!("corrupt snapshot metadata {}: {e}", path.display()))
         })?;
         snapshots.push(meta);
     }
@@ -341,7 +338,10 @@ pub fn run_log(config: &Config, project_root: &Path, limit: Option<usize>) -> Re
                     .as_deref()
                     .map(|h| &h[..h.len().min(12)])
                     .unwrap_or("none");
-                println!("    - {} ({} bytes, sha256:{})", f.rel_path, f.size_bytes, short_hash);
+                println!(
+                    "    - {} ({} bytes, sha256:{})",
+                    f.rel_path, f.size_bytes, short_hash
+                );
             } else {
                 println!("    - {} (did not exist prior to edit)", f.rel_path);
             }
@@ -454,9 +454,7 @@ fn should_skip_dir(name: &str) -> bool {
         return true;
     }
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("build-")
-        || lower.starts_with("build_")
-        || lower.starts_with("cmake-build-")
+    lower.starts_with("build-") || lower.starts_with("build_") || lower.starts_with("cmake-build-")
 }
 
 fn rel_path_has_skipped_dir(rel_path: &str) -> bool {
@@ -482,7 +480,13 @@ fn list_git_project_files(project_root: &Path) -> Option<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(project_root)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -590,11 +594,7 @@ fn store_cas_object(objects_dir: &Path, bytes: &[u8]) -> Result<String> {
 
 /// Public wrapper around the CAS object store used by the baseline module:
 /// stores `bytes` under `<vault>/<project>/objects/<sha256>` and returns the hash.
-pub fn store_cas_object_pub(
-    config: &Config,
-    project_root: &Path,
-    bytes: &[u8],
-) -> Result<String> {
+pub fn store_cas_object_pub(config: &Config, project_root: &Path, bytes: &[u8]) -> Result<String> {
     let objects_dir = project_vault_dir(config, project_root).join("objects");
     fs::create_dir_all(&objects_dir)?;
     store_cas_object(&objects_dir, bytes)
@@ -660,7 +660,9 @@ fn relative_to_project(
     #[cfg(windows)]
     {
         let p_fwd = to_forward_slash(resolved);
-        let r_fwd = to_forward_slash(root_norm).trim_end_matches('/').to_string();
+        let r_fwd = to_forward_slash(root_norm)
+            .trim_end_matches('/')
+            .to_string();
         let prefix = format!("{}/", r_fwd.to_ascii_lowercase());
         if p_fwd.to_ascii_lowercase().starts_with(&prefix) {
             let rel = &p_fwd[prefix.len()..];
@@ -681,7 +683,10 @@ fn validate_safe_rel_path(rel_path: &str) -> Result<()> {
         )));
     }
     for comp in p.components() {
-        if matches!(comp, Component::ParentDir | Component::Prefix(_) | Component::RootDir) {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::Prefix(_) | Component::RootDir
+        ) {
             return Err(VeriGuardError::Vault(format!(
                 "refusing to restore unsafe path '{rel_path}'"
             )));
@@ -761,7 +766,10 @@ mod tests {
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].tool_name, "session_init");
         assert!(snaps[0].files.iter().any(|f| f.rel_path == "src/train.py"));
-        assert!(!snaps[0].files.iter().any(|f| f.rel_path.starts_with(".git")));
+        assert!(!snaps[0]
+            .files
+            .iter()
+            .any(|f| f.rel_path.starts_with(".git")));
 
         // 2. pre-tool snapshot before editing existing file src/train.py
         let edit_payload = HookPayload {

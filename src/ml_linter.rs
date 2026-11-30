@@ -205,10 +205,7 @@ pub fn lint_post_tool(
             f.file, f.line, f.category, f.rule, f.message, f.snippet
         ));
     }
-    msg.push_str(&format!(
-        "Findings logged to: {}\n",
-        log_path.display()
-    ));
+    msg.push_str(&format!("Findings logged to: {}\n", log_path.display()));
     msg.push_str(
         "ACTION REQUIRED: Please explicitly justify whether each flagged change matches the user's \
          instructions and research contract, or revert it immediately.",
@@ -229,9 +226,9 @@ pub fn analyze_python_source(
         .set_language(&tree_sitter_python::LANGUAGE.into())
         .map_err(|e| VeriGuardError::MlLinter(format!("failed to load Python grammar: {e}")))?;
 
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| VeriGuardError::MlLinter("tree-sitter failed to parse Python source".into()))?;
+    let tree = parser.parse(source, None).ok_or_else(|| {
+        VeriGuardError::MlLinter("tree-sitter failed to parse Python source".into())
+    })?;
 
     let mut ctx = WalkContext {
         cfg,
@@ -697,8 +694,7 @@ fn check_except_pass(node: Node<'_>, ctx: &mut WalkContext<'_>) {
             if !stmts.is_empty()
                 && stmts.iter().all(|s| {
                     s.kind() == "pass_statement"
-                        || (s.kind() == "expression_statement"
-                            && ctx.text(*s).trim() == "...")
+                        || (s.kind() == "expression_statement" && ctx.text(*s).trim() == "...")
                 })
             {
                 ctx.push_finding(
@@ -824,7 +820,10 @@ fn is_heavy_inner_loop_call(func_text: &str, attr_name: Option<&str>) -> bool {
         return true;
     }
     if let Some(attr) = attr_name {
-        if matches!(attr, "from_pretrained" | "imread" | "item" | "cpu" | "numpy") {
+        if matches!(
+            attr,
+            "from_pretrained" | "imread" | "item" | "cpu" | "numpy"
+        ) {
             return true;
         }
         if attr.starts_with("read_")
@@ -889,9 +888,7 @@ fn is_eval_or_calib_function_name(name: &str) -> bool {
 
 fn is_timing_function_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("bench")
-        || lower.starts_with("profile")
-        || lower.starts_with("measure")
+    lower.starts_with("bench") || lower.starts_with("profile") || lower.starts_with("measure")
 }
 
 fn contains_fp32_or_fp64_dtype(text: &str) -> bool {
@@ -926,7 +923,11 @@ fn call_keyword_args<'a>(
                 child.child_by_field_name("name"),
                 child.child_by_field_name("value"),
             ) {
-                out.push((ctx.text(name_node).trim(), val_node, ctx.text(val_node).trim()));
+                out.push((
+                    ctx.text(name_node).trim(),
+                    val_node,
+                    ctx.text(val_node).trim(),
+                ));
             }
         }
     }
@@ -961,7 +962,10 @@ fn check_quantization_bypass_call(
             node,
             "QUANTIZATION_OR_PRECISION_BYPASS",
             "silent_fp32_upcast",
-            &format!("Detected `.{}()` precision upcast inside quant/inference/forward function.", attr_name.unwrap_or("float")),
+            &format!(
+                "Detected `.{}()` precision upcast inside quant/inference/forward function.",
+                attr_name.unwrap_or("float")
+            ),
         );
         return;
     }
@@ -1036,7 +1040,11 @@ fn check_quant_stub_function(node: Node<'_>, fn_name: &str, ctx: &mut WalkContex
         .named_children(&mut cursor)
         .filter(|n| n.kind() != "comment")
         .collect();
-    if stmts.first().map(|n| is_docstring_expr(*n)).unwrap_or(false) {
+    if stmts
+        .first()
+        .map(|n| is_docstring_expr(*n))
+        .unwrap_or(false)
+    {
         stmts.remove(0);
     }
     if stmts.is_empty() {
@@ -1064,17 +1072,17 @@ fn check_quant_stub_function(node: Node<'_>, fn_name: &str, ctx: &mut WalkContex
             stmts[0],
             "QUANTIZATION_OR_PRECISION_BYPASS",
             "quant_identity_stub",
-            &format!("Quantization/packing function `{fn_name}` returns a trivial identity/no-op value."),
+            &format!(
+                "Quantization/packing function `{fn_name}` returns a trivial identity/no-op value."
+            ),
         );
     }
 }
 
 fn is_cpu_or_disk_string(val: &str) -> bool {
     let trimmed = val.trim();
-    matches!(
-        trimmed,
-        "\"cpu\"" | "'cpu'" | "\"disk\"" | "'disk'"
-    ) || trimmed.contains("\"cpu\"")
+    matches!(trimmed, "\"cpu\"" | "'cpu'" | "\"disk\"" | "'disk'")
+        || trimmed.contains("\"cpu\"")
         || trimmed.contains("'cpu'")
         || trimmed.contains("\"disk\"")
         || trimmed.contains("'disk'")
@@ -1207,10 +1215,8 @@ fn check_benchmark_gaming_call(
         return;
     }
 
-    let is_close_check = matches!(
-        attr_name,
-        Some("assert_allclose" | "allclose" | "isclose")
-    ) || matches!(func_text, "assert_allclose" | "allclose" | "isclose");
+    let is_close_check = matches!(attr_name, Some("assert_allclose" | "allclose" | "isclose"))
+        || matches!(func_text, "assert_allclose" | "allclose" | "isclose");
 
     if is_close_check {
         for (kw_name, _, kw_val) in call_keyword_args(node, ctx) {
@@ -1353,7 +1359,10 @@ def train_epoch(model, loader):
         let findings =
             analyze_python_source(&MlLinterConfig::default(), "src/train.py", "s1", src).unwrap();
         let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
-        assert!(rules.contains(&"train_no_grad_decorator"), "rules={rules:?}");
+        assert!(
+            rules.contains(&"train_no_grad_decorator"),
+            "rules={rules:?}"
+        );
         assert!(rules.contains(&"tensor_detach"), "rules={rules:?}");
         assert!(rules.contains(&"requires_grad_false"), "rules={rules:?}");
         assert!(
@@ -1434,13 +1443,19 @@ def prep(dataset, train_ds, x):
             analyze_python_source(&MlLinterConfig::default(), "src/data.py", "s1", src).unwrap();
         let rules: Vec<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
         assert!(rules.contains(&"silent_sample_drop"), "rules={rules:?}");
-        assert!(rules.contains(&"hardcoded_dataset_slice"), "rules={rules:?}");
+        assert!(
+            rules.contains(&"hardcoded_dataset_slice"),
+            "rules={rules:?}"
+        );
         assert!(
             rules.contains(&"dataset_subset_truncation"),
             "rules={rules:?}"
         );
         assert!(rules.contains(&"itertools_islice"), "rules={rules:?}");
-        assert!(rules.contains(&"resolution_downsampling"), "rules={rules:?}");
+        assert!(
+            rules.contains(&"resolution_downsampling"),
+            "rules={rules:?}"
+        );
     }
 
     #[test]
@@ -1581,7 +1596,10 @@ def unpack_weights(packed):
             "rules={rules:?}"
         );
         assert_eq!(
-            rules.iter().filter(|r| **r == "quant_identity_stub").count(),
+            rules
+                .iter()
+                .filter(|r| **r == "quant_identity_stub")
+                .count(),
             2,
             "rules={rules:?}"
         );
@@ -1751,6 +1769,9 @@ def benchmark_infer(x):
         cfg.detect_benchmark_gaming = false;
 
         let findings = analyze_python_source(&cfg, "src/disabled.py", "s1", src).unwrap();
-        assert!(findings.is_empty(), "expected no findings when flags are false: {findings:?}");
+        assert!(
+            findings.is_empty(),
+            "expected no findings when flags are false: {findings:?}"
+        );
     }
 }

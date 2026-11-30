@@ -1,6 +1,6 @@
 use crate::config::Config;
-use crate::Result;
 use crate::vault;
+use crate::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -64,10 +64,7 @@ pub fn load(config: &Config, project_root: &Path) -> Result<Baseline> {
         crate::VeriGuardError::Vault(format!("failed to read {}: {e}", path.display()))
     })?;
     serde_json::from_str(&raw).map_err(|e| {
-        crate::VeriGuardError::Vault(format!(
-            "corrupt baseline {}: {e}",
-            path.display()
-        ))
+        crate::VeriGuardError::Vault(format!("corrupt baseline {}: {e}", path.display()))
     })
 }
 
@@ -116,7 +113,9 @@ pub fn commit_approved_content(
 ) -> Result<String> {
     let path = Path::new(resolved_path);
     let bytes = fs::read(path).map_err(|e| {
-        crate::VeriGuardError::Vault(format!("failed to read approved content {resolved_path}: {e}"))
+        crate::VeriGuardError::Vault(format!(
+            "failed to read approved content {resolved_path}: {e}"
+        ))
     })?;
     let stored_hash = vault::store_cas_object_pub(config, project_root, &bytes)?;
     if stored_hash != new_sha256 {
@@ -208,7 +207,9 @@ mod tests {
         let loaded = load(&cfg, &project).unwrap();
         assert_eq!(loaded.entries["rel:tests/golden.json"].sha256, "abc123");
         assert_eq!(
-            loaded.entries["rel:tests/golden.json"].approved_by.as_deref(),
+            loaded.entries["rel:tests/golden.json"]
+                .approved_by
+                .as_deref(),
             Some("alice")
         );
 
