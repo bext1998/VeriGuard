@@ -1,0 +1,15 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="veriguardShieldFill" x1="18" y1="3" x2="18" y2="33" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#5AD6C0" />
+      <stop offset="1" stop-color="#3B6FD4" />
+    </linearGradient>
+    <mask id="veriguardKeyhole" maskUnits="userSpaceOnUse" x="0" y="0" width="36" height="36">
+      <rect width="36" height="36" fill="#FFFFFF" />
+      <circle cx="18" cy="14.9" r="2.7" fill="#000000" />
+      <path d="M16.9 17.4H19.1L20.1 23.1H15.9L16.9 17.4Z" fill="#000000" />
+    </mask>
+  </defs>
+  <path d="M18 3.2L29.6 7.3V17.1C29.6 24.1 24.6 30.1 18 32.4C11.4 30.1 6.4 24.1 6.4 17.1V7.3L18 3.2Z" fill="url(#veriguardShieldFill)" mask="url(#veriguardKeyhole)" />
+  <path d="M18 5.4L27.4 8.8V16.9C27.4 22.6 23.4 27.8 18 29.8C12.6 27.8 8.6 22.6 8.6 16.9V8.8L18 5.4Z" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="1" />
+</svg>

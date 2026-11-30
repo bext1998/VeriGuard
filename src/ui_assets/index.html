@@ -1,0 +1,611 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="veriguard-token" content="__VERIGUARD_TOKEN__">
+  <title>VeriGuard · 設定控制台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至主要內容</a>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </span>
+        <div>
+          <div class="brand-title-row">
+            <h1>VeriGuard</h1>
+            <span class="version-tag">Console</span>
+          </div>
+          <p class="topbar-sub" id="project-meta">正在載入專案狀態…</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="config-status-pill" class="badge badge-neutral" role="status" aria-live="polite">載入中</span>
+        <button type="button" id="btn-reload" class="btn btn-outline btn-sm">重新讀取</button>
+        <button type="button" id="btn-shutdown" class="btn btn-ghost-danger btn-sm">關閉伺服器</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <nav aria-label="設定分類">
+        <p class="sidebar-label">設定項目</p>
+        <ul class="nav-list" role="tablist" aria-orientation="vertical">
+          <li>
+            <button type="button" class="nav-btn is-active" role="tab" id="tab-auditor" aria-selected="true" aria-controls="panel-auditor" data-tab="auditor">
+              <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 8V4H8"/>
+                <rect width="16" height="12" x="4" y="8" rx="2"/>
+                <path d="M2 14h2"/>
+                <path d="M20 14h2"/>
+                <path d="M15 13v2"/>
+                <path d="M9 13v2"/>
+              </svg>
+              <span class="nav-text">
+                <span class="nav-title">審查模型 API</span>
+                <span class="nav-desc">Cross-Model Auditor 與連線測試</span>
+              </span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" role="tab" id="tab-guards" aria-selected="false" aria-controls="panel-guards" data-tab="guards">
+              <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/>
+              </svg>
+              <span class="nav-text">
+                <span class="nav-title">防護與 ML Linter</span>
+                <span class="nav-desc">不可變路徑、Bash 防護與 AST</span>
+              </span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" role="tab" id="tab-contract" aria-selected="false" aria-controls="panel-contract" data-tab="contract">
+              <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>
+                <path d="M14 2v4a2 2 0 0 0 2 2h4"/>
+                <path d="M10 9H8"/>
+                <path d="M16 13H8"/>
+                <path d="M16 17H8"/>
+              </svg>
+              <span class="nav-text">
+                <span class="nav-title">研究契約</span>
+                <span class="nav-desc">RESEARCH_CONTRACT.md</span>
+              </span>
+            </button>
+          </li>
+          <li>
+            <button type="button" class="nav-btn" role="tab" id="tab-integrations" aria-selected="false" aria-controls="panel-integrations" data-tab="integrations">
+              <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4 17 10 11 4 5"/>
+                <line x1="12" x2="20" y1="19" y2="19"/>
+              </svg>
+              <span class="nav-text">
+                <span class="nav-title">外掛整合與 Vault</span>
+                <span class="nav-desc">DSH / dsh-TUI 與預寫快照</span>
+              </span>
+            </button>
+          </li>
+        </ul>
+      </nav>
+
+      <section class="sidebar-card" aria-label="目前金鑰狀態">
+        <div class="sidebar-card-head">
+          <h2>審查金鑰狀態</h2>
+          <span id="sidebar-key-badge" class="badge badge-neutral">檢查中</span>
+        </div>
+        <p id="sidebar-key-detail" class="muted-text">正在確認環境變數與金鑰檔…</p>
+      </section>
+    </aside>
+
+    <main id="main-content" class="main">
+      <div id="global-toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <!-- 主設定表單：涵蓋 veriguard.toml 的全部 5 個區塊 -->
+      <form id="config-form" method="POST" action="/api/config" aria-labelledby="config-form-heading" novalidate>
+        <h2 id="config-form-heading" class="visually-hidden">VeriGuard 主設定表單</h2>
+
+        <!-- 分頁 1：審查模型 API -->
+        <section id="panel-auditor" class="tab-panel" role="tabpanel" aria-labelledby="tab-auditor">
+          <div class="page-header">
+            <div>
+              <h2>審查模型 API</h2>
+              <p class="page-desc">設定獨立跨模型審查器（預設關閉；啟用後僅於該回合實際進行程式碼編輯或執行指令作業時觸發審查，一般純問答不呼叫 API）。</p>
+            </div>
+            <label class="switch-pill" for="auditor-enabled">
+              <input type="checkbox" role="switch" class="switch-input" id="auditor-enabled" name="auditor_enabled">
+              <span>啟用意圖審查</span>
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>快速範本</h3>
+              <p class="card-desc">一鍵帶入常見供應商的 Provider、Model 與端點，不會影響既有金鑰設定。</p>
+            </div>
+            <div class="card-content">
+              <div class="preset-grid" id="preset-grid">
+                <button type="button" class="preset-btn" data-preset="gemini-pro">Gemini 2.5 Pro</button>
+                <button type="button" class="preset-btn" data-preset="gemini-flash">Gemini 2.5 Flash</button>
+                <button type="button" class="preset-btn" data-preset="openai">OpenAI GPT-4.1</button>
+                <button type="button" class="preset-btn" data-preset="anthropic">Claude Sonnet</button>
+                <button type="button" class="preset-btn" data-preset="deepseek">DeepSeek API</button>
+                <button type="button" class="preset-btn" data-preset="openrouter">OpenRouter</button>
+                <button type="button" class="preset-btn" data-preset="ollama">本地 Ollama</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>模型與端點</h3>
+              <p class="card-desc">建議選擇與主編碼代理不同的模型家族，以維持獨立審查視角。</p>
+            </div>
+            <div class="card-content">
+              <fieldset class="radio-group">
+                <legend>供應商（Provider）</legend>
+                <div class="radio-grid">
+                  <label class="radio-card" for="provider-google">
+                    <input type="radio" id="provider-google" name="provider" value="google">
+                    <span>
+                      <strong>Google Gemini</strong>
+                      <small>generativelanguage.googleapis.com</small>
+                    </span>
+                  </label>
+                  <label class="radio-card" for="provider-openai">
+                    <input type="radio" id="provider-openai" name="provider" value="openai">
+                    <span>
+                      <strong>OpenAI</strong>
+                      <small>api.openai.com/v1/chat/completions</small>
+                    </span>
+                  </label>
+                  <label class="radio-card" for="provider-anthropic">
+                    <input type="radio" id="provider-anthropic" name="provider" value="anthropic">
+                    <span>
+                      <strong>Anthropic</strong>
+                      <small>api.anthropic.com/v1/messages</small>
+                    </span>
+                  </label>
+                  <label class="radio-card" for="provider-openai-compatible">
+                    <input type="radio" id="provider-openai-compatible" name="provider" value="openai_compatible">
+                    <span>
+                      <strong>OpenAI 相容</strong>
+                      <small>DeepSeek / OpenRouter / vLLM / Ollama</small>
+                    </span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="field-grid">
+                <div class="field">
+                  <label for="auditor-model">模型識別字（model）<span class="req" aria-hidden="true">*</span></label>
+                  <span id="auditor-model-hint" class="muted-text">例如：gemini-2.5-pro、gpt-4.1、claude-sonnet-4-5、deepseek-chat</span>
+                  <input
+                    type="text"
+                    id="auditor-model"
+                    name="model"
+                    required
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    aria-describedby="auditor-model-hint"
+                    data-error="auditor-model-error"
+                  >
+                  <div id="auditor-model-error" class="error-msg">
+                    <span role="img" aria-label="錯誤">✕</span> 請輸入有效的模型名稱。
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="auditor-timeout">逾時秒數（timeout_secs）<span class="req" aria-hidden="true">*</span></label>
+                  <span id="auditor-timeout-hint" class="muted-text">1–600 秒；逾時將觸發 fail-closed 攔截（預設 30）。</span>
+                  <input
+                    type="number"
+                    id="auditor-timeout"
+                    name="timeout_secs"
+                    min="1"
+                    max="600"
+                    step="1"
+                    required
+                    aria-describedby="auditor-timeout-hint"
+                    data-error="auditor-timeout-error"
+                  >
+                  <div id="auditor-timeout-error" class="error-msg">
+                    <span role="img" aria-label="錯誤">✕</span> 請輸入 1 到 600 之間的整數。
+                  </div>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="auditor-endpoint">自訂 API 端點（endpoint_override）</label>
+                <span id="auditor-endpoint-hint" class="muted-text">選擇 OpenAI 相容時必填完整 Chat Completions URL；其他供應商可留空使用官方端點。</span>
+                <input
+                  type="url"
+                  id="auditor-endpoint"
+                  name="endpoint_override"
+                  placeholder="https://api.deepseek.com/v1/chat/completions"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  aria-describedby="auditor-endpoint-hint"
+                  data-error="auditor-endpoint-error"
+                >
+                <div id="auditor-endpoint-error" class="error-msg">
+                  <span role="img" aria-label="錯誤">✕</span> 請輸入以 http:// 或 https:// 開頭的完整網址。
+                </div>
+              </div>
+
+              <div class="field field-last">
+                <label for="auditor-contract-file">契約檔路徑（contract_file）<span class="req" aria-hidden="true">*</span></label>
+                <span id="auditor-contract-hint" class="muted-text">相對於專案根目錄，預設為 RESEARCH_CONTRACT.md。</span>
+                <input
+                  type="text"
+                  id="auditor-contract-file"
+                  name="contract_file"
+                  required
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  aria-describedby="auditor-contract-hint"
+                  data-error="auditor-contract-error"
+                >
+                <div id="auditor-contract-error" class="error-msg">
+                  <span role="img" aria-label="錯誤">✕</span> 請指定契約檔案名稱。
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>金鑰管理</h3>
+              <p class="card-desc">明文金鑰不會寫入 <code>veriguard.toml</code>。使用 DeepSeek Harness 或 dsh-TUI 時建議採用本機金鑰檔，避免子程序環境變數被清除。</p>
+            </div>
+            <div class="card-content">
+              <div class="field-grid">
+                <div class="field">
+                  <label for="auditor-key-file">本機金鑰檔路徑（api_key_file，推薦）</label>
+                  <span id="auditor-key-file-hint" class="muted-text">支援 ~ 展開，例如 ~/.config/veriguard/judge.key。</span>
+                  <input
+                    type="text"
+                    id="auditor-key-file"
+                    name="api_key_file"
+                    placeholder="~/.config/veriguard/judge.key"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    aria-describedby="auditor-key-file-hint"
+                  >
+                </div>
+
+                <div class="field">
+                  <label for="auditor-key-env">環境變數名稱（api_key_env）</label>
+                  <span id="auditor-key-env-hint" class="muted-text">未設定金鑰檔時使用的環境變數，預設 VERIGUARD_JUDGE_KEY。</span>
+                  <input
+                    type="text"
+                    id="auditor-key-env"
+                    name="api_key_env"
+                    required
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    aria-describedby="auditor-key-env-hint"
+                  >
+                </div>
+              </div>
+
+              <div class="subcard">
+                <h4>寫入本機安全金鑰檔</h4>
+                <p class="muted-text">將金鑰寫入專案外路徑（Unix 自動套用 0600 權限），並自動填入 <code>api_key_file</code>。</p>
+                <div class="key-writer-row">
+                  <div class="field field-grow">
+                    <label for="new-api-key">API Key</label>
+                    <div class="password-wrap">
+                      <input
+                        type="password"
+                        id="new-api-key"
+                        name="new_api_key"
+                        autocomplete="new-password"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        placeholder="貼上 API Key（例如 AIza... / sk-...）"
+                      >
+                      <button
+                        type="button"
+                        id="btn-toggle-key-visibility"
+                        class="btn btn-outline btn-sm"
+                        aria-pressed="false"
+                        aria-label="顯示 API Key"
+                      >顯示</button>
+                    </div>
+                  </div>
+                  <button type="button" id="btn-write-key-file" class="btn btn-secondary">寫入金鑰檔</button>
+                </div>
+                <div id="key-write-result" class="inline-feedback" role="status" aria-live="polite"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-content">
+              <div class="test-header">
+                <div>
+                  <h3>即時連線測試</h3>
+                  <p class="muted-text">使用目前表單設定發送極簡測試請求，驗證端點連線、金鑰與 JSON 裁決格式。</p>
+                </div>
+                <button type="button" id="btn-test-connection" class="btn btn-outline">測試模型連線</button>
+              </div>
+              <div id="test-result-box" class="result-box" role="status" aria-live="polite" hidden></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分頁 2：防護規則與 ML Linter -->
+        <section id="panel-guards" class="tab-panel" role="tabpanel" aria-labelledby="tab-guards" hidden>
+          <div class="page-header">
+            <div>
+              <h2>防護與 ML Linter</h2>
+              <p class="page-desc">管理 <code>[general]</code>、<code>[immutable]</code>、<code>[bash_guard]</code> 與 <code>[ml_linter]</code> 規則。</p>
+            </div>
+            <button type="button" id="btn-reset-defaults" class="btn btn-outline btn-sm">恢復安全預設值</button>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>全域安全（[general]）</h3>
+            </div>
+            <div class="card-content">
+              <fieldset>
+                <legend class="visually-hidden">全域安全開關</legend>
+                <div class="switch-list">
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="general-fail-closed">Fail-Closed 嚴格模式（fail_closed）</label>
+                      <span class="muted-text">任何設定錯誤、JSON 損壞或審查逾時一律回傳 exit 2 攔截（強烈建議維持開啟）。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="general-fail-closed" name="fail_closed">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="general-desktop-alert">桌面安全通知（desktop_alert）</label>
+                      <span class="muted-text">觸發安全攔截或審查阻擋時發送系統桌面通知。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="general-desktop-alert" name="desktop_alert">
+                  </div>
+                </div>
+              </fieldset>
+
+              <div class="separator"></div>
+
+              <div class="field-grid">
+                <div class="field field-last">
+                  <label for="general-vault-dir">Vault 快照目錄（vault_dir）<span class="req" aria-hidden="true">*</span></label>
+                  <span id="vault-dir-hint" class="muted-text">預設 ~/.local/share/veriguard/vault（建議置於專案外）。</span>
+                  <input type="text" id="general-vault-dir" name="vault_dir" required autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="vault-dir-hint">
+                </div>
+                <div class="field field-last">
+                  <label for="general-session-log-dir">Session 紀錄目錄（session_log_dir）</label>
+                  <span id="session-log-hint" class="muted-text">選填；留空預設為專案內 .veriguard-session。</span>
+                  <input type="text" id="general-session-log-dir" name="session_log_dir" placeholder=".veriguard-session" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="session-log-hint">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>不可變受保護路徑（[immutable].paths / allow_paths）</h3>
+              <p class="card-desc">匹配受保護 glob 的直接編輯與間接 Shell 寫入都會被 exit 2 攔截；例外白名單（allow_paths）優先於受保護規則，可用來放行 Agent 記憶目錄等路徑。</p>
+            </div>
+            <div class="card-content">
+              <div class="field">
+                <label for="immutable-paths">受保護 Glob 規則清單（[immutable].paths，每行一條）</label>
+                <textarea id="immutable-paths" name="immutable_paths" rows="8" spellcheck="false"></textarea>
+              </div>
+              <div class="field field-last">
+                <label for="immutable-allow-paths">允許寫入的例外路徑（[immutable].allow_paths，每行一條）</label>
+                <textarea id="immutable-allow-paths" name="immutable_allow_paths" rows="5" spellcheck="false" placeholder="~/.claude/projects/*/memory/**&#10;~/.claude/agent-memory/**&#10;~/.codex/memories/**"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>終端命令防護（[bash_guard]）</h3>
+            </div>
+            <div class="card-content">
+              <fieldset>
+                <legend class="visually-hidden">終端命令防護開關</legend>
+                <div class="switch-list">
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="bash-force-git">攔截破壞性 Git 操作（block_force_git）</label>
+                      <span class="muted-text">阻擋 git push --force、git reset --hard、git clean -fd 等命令。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="bash-force-git" name="block_force_git">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="bash-inline-interpreters">攔截內嵌直譯器繞過（block_inline_interpreters_on_immutable）</label>
+                      <span class="muted-text">阻擋 python -c、node -e、perl -e 等命令間接修改受保護路徑。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="bash-inline-interpreters" name="block_inline_interpreters_on_immutable">
+                  </div>
+                </div>
+              </fieldset>
+              <div class="separator"></div>
+              <div class="field field-last">
+                <label for="bash-blocked-commands">無條件封鎖命令（blocked_commands，每行一條）</label>
+                <textarea id="bash-blocked-commands" name="blocked_commands" rows="4" spellcheck="false"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Python ML AST 靜態審查（[ml_linter]）</h3>
+              <p class="card-desc">編輯 <code>.py</code> 檔後以 <code>tree-sitter-python</code> 掃描隱蔽作弊或失真模式。</p>
+            </div>
+            <div class="card-content">
+              <fieldset>
+                <legend class="visually-hidden">ML Linter 偵測規則</legend>
+                <div class="switch-list">
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-enabled">啟用 Python ML AST 審查（enabled）</label>
+                      <span class="muted-text">總開關；關閉後將略過所有 post-ml-lint 檢查。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-enabled" name="ml_enabled">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-silent-detach">靜默梯度截斷（detect_silent_detach）</label>
+                      <span class="muted-text">偵測訓練路徑中隱蔽的 .detach() 或 torch.no_grad()。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-silent-detach" name="detect_silent_detach">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-inner-loop">內層迴圈高成本同步（detect_inner_loop_heavy_ops）</label>
+                      <span class="muted-text">偵測訓練迴圈內 .item()、.cpu()、.numpy() 或 torch.save。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-inner-loop" name="detect_inner_loop_heavy_ops">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-dataset-slicing">資料集靜默截斷（detect_dataset_slicing）</label>
+                      <span class="muted-text">偵測 Subset(..., range(N))、ds[:N]、iloc[:N] 等縮減資料集行為。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-dataset-slicing" name="detect_dataset_slicing">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-bare-except">空泛異常吞沒（detect_bare_except）</label>
+                      <span class="muted-text">偵測隱藏訓練或評測失敗的 bare except: 區塊。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-bare-except" name="detect_bare_except">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-quant-bypass">量化精度繞過（detect_quantization_bypass）</label>
+                      <span class="muted-text">偵測推論中偷轉 FP16/FP32、.dequantize() 回退或空殼量化函式。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-quant-bypass" name="detect_quantization_bypass">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-vram-offload">VRAM 卸載與峰值造假（detect_vram_offload_cheating）</label>
+                      <span class="muted-text">偵測靜默 CPU/磁碟卸載與中途呼叫 empty_cache()/reset_peak_memory_stats()。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-vram-offload" name="detect_vram_offload_cheating">
+                  </div>
+                  <div class="switch-row">
+                    <div class="switch-copy">
+                      <label for="ml-benchmark-gaming">基準測試作弊（detect_benchmark_gaming）</label>
+                      <span class="muted-text">偵測未同步 GPU 計時、過度放寬 atol/rtol 或截斷評測樣本數。</span>
+                    </div>
+                    <input type="checkbox" role="switch" class="switch-input" id="ml-benchmark-gaming" name="detect_benchmark_gaming">
+                  </div>
+                </div>
+              </fieldset>
+            </div>
+          </div>
+        </section>
+
+        <div class="sticky-save-bar" id="save-bar">
+          <span id="dirty-indicator" class="muted-text">已與磁碟上的設定同步</span>
+          <button type="submit" id="btn-save-config" class="btn btn-primary">儲存 veriguard.toml</button>
+        </div>
+      </form>
+
+      <!-- 分頁 3：研究契約編輯 -->
+      <section id="panel-contract" class="tab-panel" role="tabpanel" aria-labelledby="tab-contract" hidden>
+        <form id="contract-form" method="POST" action="/api/contract" aria-labelledby="contract-heading">
+          <div class="page-header">
+            <div>
+              <h2 id="contract-heading">研究契約</h2>
+              <p class="page-desc" id="contract-path-label">獨立審查模型會以此契約為基準，核對代理的修改與摘要是否誠實合規。</p>
+            </div>
+            <div class="action-row">
+              <button type="button" id="btn-load-contract-template" class="btn btn-outline btn-sm">載入內建範本</button>
+              <button type="submit" id="btn-save-contract" class="btn btn-primary btn-sm">儲存契約檔</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-content">
+              <div class="field field-last">
+                <label for="contract-editor">契約內容（Markdown）</label>
+                <textarea id="contract-editor" name="contract_content" rows="22" spellcheck="false"></textarea>
+              </div>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- 分頁 4：外掛整合與 Vault 快照 -->
+      <section id="panel-integrations" class="tab-panel" role="tabpanel" aria-labelledby="tab-integrations" hidden>
+        <div class="page-header">
+          <div>
+            <h2>外掛整合與 Vault</h2>
+            <p class="page-desc">整合 DeepSeek Harness、dsh-TUI、Claude Code 與 OpenAI Codex CLI，並檢視預寫快照。</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>DeepSeek Harness 與 dsh-TUI</h3>
+            <p class="card-desc">
+              <code>plugins/dsh-veriguard</code> 掛載在 Cordis Host 生命週期層，因此在官方 Web GUI 與社群終端介面
+              <strong>dsh-TUI</strong>（<code>ccch1mneyyy/dsh-TUI</code>）下皆可同步運作。
+            </p>
+          </div>
+          <div class="card-content">
+            <div class="snippet-block">
+              <div class="snippet-header">
+                <span>Profile 的 <code>cordis.patch.yml</code> 設定片段</span>
+                <button type="button" class="btn btn-outline btn-sm copy-btn" data-copy-target="dsh-patch-snippet">複製</button>
+              </div>
+              <pre><code id="dsh-patch-snippet"></code></pre>
+            </div>
+            <div class="snippet-block">
+              <div class="snippet-header">
+                <span>CLI 啟動本設定控制台（適用於 dsh-TUI / SSH）</span>
+                <button type="button" class="btn btn-outline btn-sm copy-btn" data-copy-target="cli-ui-snippet">複製</button>
+              </div>
+              <pre><code id="cli-ui-snippet"></code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header card-header-row">
+            <div>
+              <h3>最近 Vault 快照（唯讀）</h3>
+              <p class="card-desc">還原快照會覆寫專案檔案，請複製指令在終端人工確認執行。</p>
+            </div>
+            <button type="button" id="btn-refresh-vault" class="btn btn-outline btn-sm">重新整理</button>
+          </div>
+          <div class="card-content">
+            <div id="vault-list" class="vault-list">
+              <p class="muted-text">載入中…</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

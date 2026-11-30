@@ -1,0 +1,14 @@
+{
+  "name": "veriguard",
+  "owner": {
+    "name": "VeriGuard"
+  },
+  "description": "Deterministic anti-tampering guardrails, local pre-edit vault, Python ML AST linter, and cross-model intent auditor for AI coding agents.",
+  "plugins": [
+    {
+      "name": "veriguard",
+      "source": "./plugins/veriguard",
+      "description": "Deterministic anti-tampering guardrails, local pre-edit vault, Python ML AST linter, and cross-model intent auditor for Claude Code and OpenAI Codex CLI."
+    }
+  ]
+}

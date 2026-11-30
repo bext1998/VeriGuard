@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="veriguard-token" content="__VERIGUARD_TOKEN__">
+  <title>VeriGuard 安裝精靈</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+        </span>
+        <div>
+          <div class="brand-title-row">
+            <h1>VeriGuard</h1>
+            <span class="version-tag">Setup</span>
+          </div>
+          <p class="topbar-sub">Windows 一鍵安裝精靈 · 背景靜默執行所有終端設定</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="bundle-badge" class="badge badge-neutral">偵測中</span>
+        <button type="button" id="btn-shutdown" class="btn btn-ghost-danger btn-sm">關閉安裝精靈</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="global-toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <!-- 環境偵測總覽 -->
+    <section class="card" aria-labelledby="env-heading">
+      <div class="card-header">
+        <h2 id="env-heading">本機環境偵測</h2>
+        <p class="card-desc">自動檢查系統中可用的 AI 編碼代理與工具鏈狀態。</p>
+      </div>
+      <div class="card-content">
+        <div class="env-grid">
+          <div class="env-item">
+            <span class="env-label">執行檔來源</span>
+            <span id="env-source" class="badge badge-neutral">檢查中</span>
+          </div>
+          <div class="env-item">
+            <span class="env-label">Claude Code CLI</span>
+            <span id="env-claude" class="badge badge-neutral">檢查中</span>
+          </div>
+          <div class="env-item">
+            <span class="env-label">OpenAI Codex CLI</span>
+            <span id="env-codex" class="badge badge-neutral">檢查中</span>
+          </div>
+          <div class="env-item">
+            <span class="env-label">既有 VeriGuard</span>
+            <span id="env-existing" class="badge badge-neutral">檢查中</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 安裝選項表單 -->
+    <form id="install-form" method="POST" action="/api/install" aria-labelledby="options-heading">
+      <section class="card">
+        <div class="card-header">
+          <h2 id="options-heading">1. 安裝路徑與環境變數</h2>
+          <p class="card-desc">安裝 <code>veriguard.exe</code> 並設定使用者 <code>PATH</code>，讓所有終端與代理都能直接呼叫。</p>
+        </div>
+        <div class="card-content">
+          <div class="field">
+            <label for="install-dir">安裝目錄</label>
+            <div class="input-row">
+              <input
+                type="text"
+                id="install-dir"
+                name="install_dir"
+                required
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+              >
+              <button type="button" id="btn-pick-install-dir" class="btn btn-outline">瀏覽資料夾</button>
+            </div>
+          </div>
+
+          <div class="switch-row">
+            <div class="switch-copy">
+              <label for="add-to-path">自動加入 Windows 使用者 PATH</label>
+              <span class="muted-text">安裝後可在任何終端機直接輸入 <code>veriguard</code> 與 <code>veriguard ui</code>。</span>
+            </div>
+            <input type="checkbox" role="switch" class="switch-input" id="add-to-path" name="add_to_path" checked>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>2. AI 編碼代理外掛整合</h2>
+          <p class="card-desc">勾選要自動在背後註冊生命週期 Hook 外掛的平台（未安裝的平台會自動安全略過）。</p>
+        </div>
+        <div class="card-content">
+          <div class="switch-list">
+            <div class="switch-row">
+              <div class="switch-copy">
+                <label for="install-claude">註冊 Claude Code 外掛（<code>veriguard@veriguard</code>）</label>
+                <span class="muted-text" id="claude-hint">背景執行 <code>claude plugin marketplace add</code> 與 <code>install</code>。</span>
+              </div>
+              <input type="checkbox" role="switch" class="switch-input" id="install-claude" name="install_claude" checked>
+            </div>
+
+            <div class="switch-row">
+              <div class="switch-copy">
+                <label for="install-codex">註冊 OpenAI Codex CLI 外掛（<code>veriguard@veriguard</code>）</label>
+                <span class="muted-text" id="codex-hint">背景執行 <code>codex plugin marketplace add</code> 與 <code>add</code>。</span>
+              </div>
+              <input type="checkbox" role="switch" class="switch-input" id="install-codex" name="install_codex" checked>
+            </div>
+          </div>
+
+          <div class="separator"></div>
+
+          <div class="dsh-note">
+            <div class="snippet-header">
+              <span><strong>DeepSeek Harness 與 dsh-TUI</strong>（安裝時會自動釋放外掛目錄，於 DSH Plugin Manager 選擇下方路徑或執行指令即可）</span>
+              <button type="button" id="btn-copy-dsh" class="btn btn-outline btn-sm">複製設定片段</button>
+            </div>
+            <pre><code id="dsh-snippet"></code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>3. 初始化受保護專案（選填）</h2>
+          <p class="card-desc">選擇你的研究或程式專案資料夾，自動建立 <code>veriguard.toml</code> 與 <code>RESEARCH_CONTRACT.md</code>（若檔案已存在將保留不覆寫）。</p>
+        </div>
+        <div class="card-content">
+          <div class="field field-last">
+            <label for="project-dir">專案資料夾路徑（可留空稍後再設定）</label>
+            <div class="input-row">
+              <input
+                type="text"
+                id="project-dir"
+                name="project_dir"
+                placeholder="例如：G:\InferenceReaserch"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+              >
+              <button type="button" id="btn-pick-project-dir" class="btn btn-outline">瀏覽資料夾</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div class="submit-bar">
+        <span id="submit-hint" class="muted-text">確認選項後點擊右側按鈕，將在背景靜默完成安裝。</span>
+        <button type="submit" id="btn-start-install" class="btn btn-primary">開始一鍵安裝</button>
+      </div>
+    </form>
+
+    <!-- 背景安裝進度與終端日誌 -->
+    <section id="progress-card" class="card" aria-labelledby="progress-heading" hidden>
+      <div class="card-header card-header-row">
+        <div>
+          <h2 id="progress-heading">安裝進度與背景執行紀錄</h2>
+          <p id="progress-summary" class="card-desc">正在背景執行安裝步驟…</p>
+        </div>
+        <span id="progress-badge" class="badge badge-neutral">執行中</span>
+      </div>
+      <div class="card-content">
+        <ul id="step-list" class="step-list"></ul>
+        <div class="log-wrap">
+          <pre><code id="install-logs"></code></pre>
+        </div>
+
+        <div id="post-install-actions" class="post-actions" hidden>
+          <p class="muted-text">安裝已完成！接下來可直接開啟圖形設定控制台，設定審查模型 API Key 並測試連線。</p>
+          <div class="action-row">
+            <button type="button" id="btn-launch-ui" class="btn btn-primary">開啟 VeriGuard 模型 API 設定控制台</button>
+            <button type="button" id="btn-finish-close" class="btn btn-outline">完成並關閉安裝精靈</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

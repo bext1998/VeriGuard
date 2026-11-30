@@ -1,0 +1,42 @@
+{
+  "veriguard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "veriguard --format antigravity session-init",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "veriguard --format antigravity pre-tool",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "veriguard --format antigravity post-ml-lint",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "veriguard --format antigravity audit-intent",
+        "timeout": 120
+      }
+    ]
+  }
+}

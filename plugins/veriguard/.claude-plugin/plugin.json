@@ -1,0 +1,8 @@
+{
+  "name": "veriguard",
+  "version": "1.0.0",
+  "description": "Deterministic anti-tampering guardrails, local pre-edit vault, Python ML AST linter, and cross-model intent auditor for Claude Code.",
+  "author": {
+    "name": "VeriGuard"
+  }
+}

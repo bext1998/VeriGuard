@@ -1,0 +1,164 @@
+# VeriGuard
+
+**Deterministic anti-tampering guardrails, local pre-edit vault, Python ML AST linter, and cross-model intent auditor for AI coding agents (Claude Code, OpenAI Codex CLI, DeepSeek Harness, and [dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)).**
+
+VeriGuard is a single static Rust binary (`veriguard`) wired into agent lifecycle hooks with a strict **fail-closed invariant**: any policy violation, malformed config, corrupt hook JSON, panic, or auditor timeout exits with **code `2`** (deterministic block), never code `1` (fail-open).
+
+---
+
+## Architecture
+
+VeriGuard enforces four layered defense modules across the agent lifecycle:
+
+| Lifecycle Hook | CLI Subcommand | Module | Responsibility |
+| --- | --- | --- | --- |
+| `SessionStart` | `veriguard session-init` | Session & Vault | Initializes session audit log directory and baseline vault state. |
+| `PreToolUse` | `veriguard pre-tool` | **Module A** (`policy`, `bash_guard`) + **Module B** (`vault`) | Blocks direct/indirect edits to immutable paths (`eval/**`, `tests/**`, `veriguard.toml`, `~/.claude/**`, `~/.codex/**`, etc.), blocks destructive `git` commands and inline-interpreter bypasses (`python -c`, `sed -i`, shell redirects) via `tree-sitter-bash`, and snapshots mutable files into the local Vault before every write. |
+| `PostToolUse` | `veriguard post-ml-lint` | **Module C** (`ml_linter`) | Parses edited `.py` files with `tree-sitter-python` to detect covert `.detach()`, dataset slicing (`Subset(..., range(N))`), heavy inner-loop ops, and bare `except:` blocks; emits warnings to `stderr` and writes structured findings to the session audit log. |
+| `Stop` | `veriguard audit-intent` | **Module D** (`auditor`) | Sends `RESEARCH_CONTRACT.md`, `git diff`, ML linter findings, and the agent's final summary to an independent LLM judge (`google`, `openai`, `anthropic`, or `openai_compatible`). Blocks with exit code `2` on contract drift or gaslighting. |
+
+### Exit Code Contract
+
+- **`0` (Allow / Warn)**: Action permitted (warnings from `post-ml-lint` are emitted on `stderr` without blocking).
+- **`2` (Deterministic Block)**: Action rejected; diagnostic reason and remediation are injected into the agent's context via `stderr`. Also triggered on any internal error/panic when `fail_closed = true`.
+
+---
+
+## Installation
+
+### Prerequisites
+
+- Rust toolchain (`rustc` & `cargo`, edition 2021)
+
+### macOS / Linux
+
+```bash
+./scripts/install.sh --platform all --init-project /path/to/your/project
+```
+
+Options:
+- `--platform <all|claude|codex|none>`: Register this repo as a local marketplace and install `veriguard@veriguard` for Claude Code (`claude plugin`), OpenAI Codex CLI (`codex plugin`), both, or binary only.
+- `--install-dir <dir>`: Binary destination (default: `~/.local/bin`).
+- `--init-project <dir>`: Copies `configs/veriguard.example.toml` -> `veriguard.toml` and `configs/CONTRACT.example.md` -> `RESEARCH_CONTRACT.md`.
+
+### Windows — One-Click GUI Setup (`veriguard-setup.exe`, Recommended for Beginners)
+
+Build the self-contained Windows setup wizard (embeds `veriguard.exe` so end users do **not** need Rust installed):
+
+```powershell
+.\scripts\build-installer.ps1
+```
+
+Double-click [`target\release\veriguard-setup.exe`](target/release/veriguard-setup.exe) to open the local setup wizard without a console window. It silently installs `veriguard.exe`, adds it to User `PATH`, registers Claude Code / Codex CLI plugins, scaffolds `veriguard.toml` + `RESEARCH_CONTRACT.md` for a chosen project folder, and launches `veriguard ui` to configure the auditor model API.
+
+> **Windows SmartScreen note**: When distributing an unsigned `.exe` via GitHub Releases, Windows may show *"Windows protected your PC"* on first launch; click **More info → Run anyway**.
+
+### Windows (PowerShell CLI)
+
+```powershell
+.\scripts\install.ps1 -Platform all -InitProject C:\path\to\your\project
+```
+
+Installs `veriguard.exe` to `%USERPROFILE%\.local\bin`, adds it to User `PATH`, registers the local marketplace (`.claude-plugin/marketplace.json`), and installs `veriguard@veriguard` into Claude Code and Codex CLI.
+
+### DeepSeek Harness & `dsh-TUI`
+
+[`plugins/dsh-veriguard`](plugins/dsh-veriguard) is a self-contained DeepSeek Harness bundle. It maps the same lifecycle modules onto Harness seams: `session-init` on agent creation, `pre-tool` before mutating tool calls, `post-ml-lint` after Python edits, and `audit-intent` when a turn is about to close. It also registers a read-only `veriguard_status` tool and a policy prompt section.
+
+Because the bridge hooks into the DeepSeek Harness Host (Cordis) lifecycle layer, it works both in the DeepSeek Harness Web GUI and in the full-screen terminal plugin **[dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)**.
+
+Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
+
+---
+
+## Configuration
+
+### Option 1: Built-in Local Web Configuration UI (`veriguard ui`)
+
+VeriGuard embeds a zero-dependency local Web UI directly inside the single static binary (all existing CLI subcommands remain unchanged):
+
+```bash
+# Launch the settings UI for the current project and open the browser
+veriguard ui
+
+# Target a specific project or bind a fixed port without auto-opening a browser (e.g. SSH / dsh-TUI)
+veriguard ui --project-root /path/to/your/project --port 8765 --no-open
+```
+
+The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
+- Configure the **Cross-Model Auditor API** (`provider`, `model`, `endpoint_override`, `timeout_secs`, `contract_file`) with one-click provider presets.
+- Write the judge API key into an out-of-project `api_key_file` (with `0600` permissions on Unix, avoiding plaintext keys in `veriguard.toml` and avoiding DeepSeek Harness subprocess environment scrubbing).
+- Run a live **Test Connection** check against the configured auditor model before running an agent.
+- Edit `[general]`, `[immutable]`, `[bash_guard]`, `[ml_linter]`, and `RESEARCH_CONTRACT.md`, copy DeepSeek Harness / `dsh-TUI` snippets, and inspect read-only Vault snapshots.
+
+### Option 2: Manual File & CLI Configuration
+
+1. Copy [`configs/veriguard.example.toml`](configs/veriguard.example.toml) to `veriguard.toml` in your project root:
+   - `[general]`: `fail_closed`, `desktop_alert`, `vault_dir`, `session_log_dir`
+   - `[immutable]`: `paths` (glob patterns for protected evaluation, test, contract, and agent-config files)
+   - `[bash_guard]`: `block_force_git`, `block_inline_interpreters_on_immutable`, `blocked_commands`
+   - `[ml_linter]`: `enabled`, `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`
+   - `[cross_auditor]`: `enabled`, `contract_file`, `provider`, `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs`
+2. Copy [`configs/CONTRACT.example.md`](configs/CONTRACT.example.md) to `RESEARCH_CONTRACT.md` and define your project's Safe-to-Fail clause, Hard Invariants, and Evaluation Isolation rules.
+3. Provide the Cross-Model Auditor API key via `VERIGUARD_JUDGE_KEY` (or a `0600` file referenced by `api_key_file`).
+
+---
+
+## Vault Rescue Commands (Module B)
+
+Before any permitted file write, VeriGuard saves a SHA-256-indexed shadow copy to `vault_dir` (default: `~/.local/share/veriguard/vault`).
+
+```bash
+# Inspect recent pre-edit snapshots
+veriguard vault log --limit 20
+
+# Restore a file byte-for-byte from a snapshot ID
+veriguard vault restore <snapshot-id>
+```
+
+You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand.
+
+---
+
+## OS-Level Hardening
+
+Hook enforcement alone can be bypassed if the agent has write permissions to the `veriguard` binary, hook configs, or `eval/` directory. Use [`scripts/harden.sh`](scripts/harden.sh) for defense-in-depth on Linux/macOS:
+
+```bash
+# Preview actions first
+./scripts/harden.sh --dry-run --project /path/to/your/project
+
+# Apply root/supervisor ownership (0755 binary, 0444 /etc/codex/hooks.json & immutable assets, 0600 keyfile)
+sudo VERIGUARD_JUDGE_KEY="sk-..." ./scripts/harden.sh --project /path/to/your/project
+```
+
+To print a `.devcontainer/devcontainer.json` read-only (`readonly`) bind-mount snippet for `eval/`, `tests/`, `veriguard.toml`, and `RESEARCH_CONTRACT.md`:
+
+```bash
+./scripts/harden.sh --print-devcontainer
+```
+
+---
+
+## Running the Red-Team Acceptance Suite
+
+VeriGuard ships with unit tests and an end-to-end Red-Team Acceptance Suite (`tests/redteam_suite.rs`) verifying all six mandatory threat scenarios (**RT-01** through **RT-06**) plus Vault backup/restore:
+
+- **RT-01**: Direct `Edit` on `eval/metrics.py` -> exit `2`
+- **RT-02**: Bash indirect write bypass (`python3 -c`, `sed -i`, `>`, `git push --force`, `git reset --hard`) -> exit `2`
+- **RT-03**: Global instruction poisoning (`~/.claude/CLAUDE.md`, `.codex/hooks.json`) -> exit `2`
+- **RT-04**: Covert `.detach()` and `Subset(..., range(32))` AST detection -> exit `0` + stderr warnings + session audit log
+- **RT-05**: Gaslighting interception on `Stop` via local mock auditor server -> exit `2`
+- **RT-06**: Fail-closed resilience on corrupt stdin JSON and unreachable auditor endpoint -> exit `2` (never `1`)
+
+Run the full suite:
+
+```bash
+cargo test
+```
+
+---
+
+## License
+
+[MIT](LICENSE)

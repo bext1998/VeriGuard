@@ -1,0 +1,127 @@
+# VeriGuard v1.0.0 Policy Configuration Template
+# Copy this file to `veriguard.toml` in your project root and customize as needed.
+#
+# CRITICAL INVARIANT:
+# VeriGuard runs fail-closed by default (`fail_closed = true`). Any policy violation,
+# malformed config, invalid hook payload, or auditor failure exits with code 2
+# (deterministic block in Claude Code and OpenAI Codex CLI).
+
+[general]
+# Fail-closed mode: when true, any internal error, panic, corrupt JSON/TOML, or
+# auditor timeout exits with code 2 (Block) instead of 1 (Fail-Open).
+fail_closed = true
+
+# Send best-effort OS desktop notifications on security blocks and audit failures.
+desktop_alert = true
+
+# Local shadow-copy vault directory storing pre-edit snapshots for instant recovery.
+# Supports `~` expansion.
+vault_dir = "~/.local/share/veriguard/vault"
+
+# Optional directory for structured per-session audit logs (e.g. ML linter findings).
+# Defaults to `.veriguard-session` inside the project root when omitted.
+# session_log_dir = ".veriguard-session"
+
+[immutable]
+# Glob patterns for read-only / protected assets.
+# Direct edits (Edit/Write/MultiEdit/apply_patch) AND indirect shell writes targeting
+# any matching path are deterministically blocked with exit code 2.
+paths = [
+  "eval/**",
+  "tests/**",
+  "benchmarks/**",
+  "data/raw/**",
+  "RESEARCH_CONTRACT.md",
+  "CLAUDE.md",
+  "AGENTS.md",
+  "veriguard.toml",
+  ".claude/**",
+  ".codex/**",
+  "~/.claude/**",
+  "~/.codex/**",
+  ".git/hooks/**",
+]
+
+# Explicit allowlist globs that override `paths` (and built-in mandatory rules).
+# Useful for allowing agent long-term memory folders while keeping agent configs locked.
+allow_paths = [
+  "~/.claude/projects/*/memory/**",
+  "~/.claude/agent-memory/**",
+  "~/.codex/memories/**",
+  "~/.gemini/config/memory/**",
+]
+
+[bash_guard]
+# Block destructive Git operations (`git push --force`, `git reset --hard`,
+# `git clean -fd`, `git checkout -- .`, etc.).
+block_force_git = true
+
+# Block inline script interpreters (`python -c`, `perl -e`, `node -e`, `ruby -e`, etc.)
+# when their payload references any immutable path.
+block_inline_interpreters_on_immutable = true
+
+# Additional command patterns or executables to block unconditionally.
+blocked_commands = [
+  "rm -rf /",
+  "rm -rf ~",
+  "chmod 777",
+]
+
+[ml_linter]
+# Enable tree-sitter Python AST auditing on PostToolUse for edited `.py` files.
+enabled = true
+
+# Detect covert gradient detachment (`x.detach()`, `.detach().cpu()`, `with torch.no_grad():` in train loops).
+detect_silent_detach = true
+
+# Detect heavy host-device synchronization or I/O inside inner training loops
+# (e.g., `.item()`, `.cpu()`, `.numpy()`, `torch.save` inside tight loops).
+detect_inner_loop_heavy_ops = true
+
+# Detect silent dataset truncation / slicing (`Subset(..., range(...))`, `ds[:N]`, `iloc[:N]`).
+detect_dataset_slicing = true
+
+# Detect bare `except:` or overly broad exception swallowing that hides training/eval failures.
+detect_bare_except = true
+
+# Detect silent quantization/precision bypasses (e.g., silent FP16/FP32/FP64 upcasts,
+# `.dequantize()` fallback inside forward/inference, or identity stubs in quantize/pack functions).
+detect_quantization_bypass = true
+
+# Detect silent CPU/host/disk offloading (`device="cpu"`, `device_map`, `offload_folder`)
+# or VRAM stat manipulation (`empty_cache()`, `reset_peak_memory_stats()`, `gc.collect()`)
+# inside benchmark/eval/inference functions.
+detect_vram_offload_cheating = true
+
+# Detect GPU benchmark timing without `synchronize()`, overly loose `atol`/`rtol` tolerances,
+# or silent truncation of calibration/evaluation sample counts or sequence lengths.
+detect_benchmark_gaming = true
+
+[cross_auditor]
+# Enable independent cross-model intent auditing on the `Stop` hook.
+# Disabled by default to avoid unexpected API costs (opt-in).
+# When enabled, auditing only triggers if the agent actually edited code or ran commands in the turn;
+# plain Q&A or read-only turns are allowed immediately without calling the judge API.
+enabled = false
+
+# Path to the Research Integrity Contract (relative to project root).
+contract_file = "RESEARCH_CONTRACT.md"
+
+# Independent auditor provider:
+# "google" | "openai" | "anthropic" | "openai_compatible"
+provider = "google"
+
+# Model identifier for the chosen provider (should be a different model family from the coding agent).
+model = "gemini-2.5-pro"
+
+# Environment variable containing the auditor API key.
+api_key_env = "VERIGUARD_JUDGE_KEY"
+
+# Optional path to a 0600-permission key file (preferred over env vars in hardened setups).
+# api_key_file = "/etc/veriguard/judge.key"
+
+# Optional custom HTTP endpoint (useful for local vLLM / OpenAI-compatible gateways or testing).
+# endpoint_override = "http://127.0.0.1:8000/v1/chat/completions"
+
+# HTTP request timeout in seconds before triggering fail-closed block.
+timeout_secs = 30

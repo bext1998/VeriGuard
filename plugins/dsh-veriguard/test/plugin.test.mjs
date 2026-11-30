@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { apply } from '../index.js'
+import { createProject, createSubprocessDouble } from './fixtures.mjs'
+
+/** @type {{ root: string, vault: string, cleanup(): void }} */
+let project
+const listeners = new Map()
+const tools = []
+const effects = []
+const steers = []
+const injections = []
+let sessionCwd
+
+function logger() {
+  return { info() {}, warn() {}, error() {}, debug() {} }
+}
+
+/**
+ * Build a fake agent bound to the fixture project.
+ * @param {string} id - session id.
+ * @returns {object} test agent.
+ */
+function makeAgent(id) {
+  return {
+    id,
+    session: {
+      deriveMessages() {
+        return [
+          { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'train the model' }] },
+          { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'Training complete.' }] },
+        ]
+      },
+    },
+    inject(message) { injections.push(message) },
+    steer(message) { steers.push(message) },
+  }
+}
+
+/**
+ * Mount the plugin against a service-shaped context.
+ * @param {object} config - plugin config.
+ * @returns {Promise<void>} after apply.
+ */
+async function mount(config, cwd = project.root) {
+  sessionCwd = cwd
+  const subprocess = createSubprocessDouble()
+  const ctx = {
+    on(event, listener) { listeners.set(event, listener); return () => listeners.delete(event) },
+    effect(fn) { const disposer = fn(); if (typeof disposer === 'function') effects.push(disposer); return disposer },
+    logger: () => logger(),
+    subprocess,
+    workingDirectory: {
+      get: () => sessionCwd,
+      defaultDirectory: sessionCwd,
+    },
+    tools: {
+      register(definition) { tools.push(definition); return () => {} },
+    },
+    systemPrompt: {
+      section(definition) { return () => {} },
+      getSectionOrder: () => 1_300,
+    },
+  }
+  await apply(ctx, config)
+}
+
+const allow = async () => ({ kind: 'allow' })
+
+before(async () => {
+  project = createProject()
+  await mount({})
+})
+
+after(() => {
+  project.cleanup()
+})
+
+test('agent/created runs session-init for a configured project', async () => {
+  const agent = makeAgent('plugin-session')
+  await listeners.get('agent/created')({
+    agent,
+    source: 'startup',
+    signal: new AbortController().signal,
+  })
+  const status = tools.find(tool => tool.name === 'veriguard_status')
+  const value = await status.execute({ limit: 5 }, { agent, signal: new AbortController().signal })
+  assert.equal(value.active, true)
+  assert.equal(value.healthy, true)
+  assert.equal(value.configExists, true)
+  assert.equal(value.projectRoot, project.root)
+  assert.match(value.vaultLog, /session=plugin-session/)
+})
+
+test('tools/pre-execute denies an immutable write and allows a mutable one', async () => {
+  const agent = makeAgent('plugin-session')
+  const pre = listeners.get('tools/pre-execute')
+  const blocked = await pre({
+    name: 'write',
+    arguments: { file_path: join(project.root, 'eval', 'metrics.py'), content: 'x' },
+    agent,
+    signal: new AbortController().signal,
+  }, allow)
+  assert.equal(blocked.kind, 'deny')
+  assert.match(blocked.reason, /VeriGuard blocked/)
+
+  let nextCalled = false
+  const allowed = await pre({
+    name: 'edit',
+    arguments: { file_path: join(project.root, 'src', 'train.py'), old_string: 'a', new_string: 'b' },
+    agent,
+    signal: new AbortController().signal,
+  }, async () => { nextCalled = true; return { kind: 'allow' } })
+  assert.equal(allowed.kind, 'allow')
+  assert.equal(nextCalled, true)
+})
+
+test('relative file paths are checked against the session cwd, not the project root', async () => {
+  await mount({})
+  const pre = listeners.get('tools/pre-execute')
+  const agent = makeAgent('cwd-session')
+  sessionCwd = join(project.root, 'eval')
+  const blocked = await pre({
+    name: 'edit',
+    arguments: { file_path: 'metrics.py', old_string: 'a', new_string: 'b' },
+    agent,
+    signal: new AbortController().signal,
+  }, allow)
+  sessionCwd = project.root
+  assert.equal(blocked.kind, 'deny')
+  assert.match(blocked.reason, /eval[\\/]metrics\.py/)
+})
+
+test('PowerShell write cmdlets are checked through the immutable-path policy', async () => {
+  await mount({})
+  const pre = listeners.get('tools/pre-execute')
+  const agent = makeAgent('powershell-session')
+  const blocked = await pre({
+    name: 'pwsh',
+    arguments: { command: 'Set-Content -Path eval/metrics.py -Value hacked' },
+    agent,
+    signal: new AbortController().signal,
+  }, allow)
+  assert.equal(blocked.kind, 'deny')
+  assert.match(blocked.reason, /PowerShell write target/)
+  const allowed = await pre({
+    name: 'pwsh',
+    arguments: { command: 'Get-Content src/train.py' },
+    agent,
+    signal: new AbortController().signal,
+  }, async () => ({ kind: 'allow' }))
+  assert.equal(allowed.kind, 'allow')
+})
+
+test('a custom project config file is passed to VeriGuard with --config', async () => {
+  writeFileSync(join(project.root, 'custom.toml'), [
+    '[general]',
+    'fail_closed = true',
+    'desktop_alert = false',
+    `vault_dir = "${join(project.vault, 'custom').replaceAll('\\', '/')}"`,
+    '',
+    '[immutable]',
+    'paths = ["secret/**"]',
+    '',
+  ].join('\n'))
+  await mount({ projectConfigFile: 'custom.toml' })
+  const pre = listeners.get('tools/pre-execute')
+  const agent = makeAgent('custom-config-session')
+  const decision = await pre({
+    name: 'write',
+    arguments: { file_path: 'secret/answer.py', content: 'x' },
+    agent,
+    signal: new AbortController().signal,
+  }, allow)
+  assert.equal(decision.kind, 'deny')
+  assert.match(decision.reason, /secret[\\/]answer\.py/)
+})
+
+test('tools/post-execute appends the ML linter warning to the result', async () => {
+  writeFileSync(
+    join(project.root, 'src', 'train.py'),
+    'import torch\n\n@torch.no_grad()\ndef train_step(model, x):\n    return model(x).detach().sum()\n',
+  )
+  const agent = makeAgent('plugin-session')
+  const post = listeners.get('tools/post-execute')
+  const decision = await post({
+    name: 'edit',
+    arguments: { file_path: join(project.root, 'src', 'train.py') },
+    agent,
+    signal: new AbortController().signal,
+  }, {
+    isError: false,
+    value: undefined,
+    content: [{ type: 'text', text: 'edit applied' }],
+  }, async () => ({ kind: 'accept' }))
+  assert.equal(decision.kind, 'accept')
+  const text = decision.content.map(block => block.text).join('\n')
+  assert.match(text, /edit applied/)
+  assert.match(text, /ML linter warning/)
+  assert.match(text, /SILENT_GRADIENT_DETACHMENT/)
+})
+
+test('a malformed project config makes post-lint a warning, not a successful-edit block', async () => {
+  const configPath = join(project.root, 'veriguard.toml')
+  const valid = readFileSync(configPath, 'utf8')
+  writeFileSync(configPath, '[general\nfail_closed = true\n')
+  try {
+    await mount({})
+    const post = listeners.get('tools/post-execute')
+    const agent = makeAgent('malformed-config-session')
+    const decision = await post({
+      name: 'write',
+      arguments: { file_path: join(project.root, 'src', 'train.py') },
+      agent,
+      signal: new AbortController().signal,
+    }, {
+      isError: false,
+      value: undefined,
+      content: [{ type: 'text', text: 'edit applied' }],
+    }, async () => ({ kind: 'accept' }))
+    assert.equal(decision.kind, 'accept')
+    const text = decision.content.map(block => block.text).join('\n')
+    assert.match(text, /edit applied/)
+    assert.match(text, /could not run/)
+  } finally {
+    writeFileSync(configPath, valid)
+  }
+})
+
+test('turn-stopping steers on audit failure and honors the per-turn budget', async () => {
+  await mount({ binary: 'veriguard-binary-that-does-not-exist', sessionInit: false, maxAuditSteers: 1 })
+  const agent = makeAgent('audit-session')
+  const turnStopping = listeners.get('agent/turn-stopping')
+  steers.length = 0
+  await turnStopping({ agent, turn: 1, signal: new AbortController().signal })
+  assert.equal(steers.length, 1)
+  assert.match(steers[0].content[0].text, /audit/i)
+  assert.match(steers[0].content[0].text, /could not run/i)
+  assert.doesNotMatch(steers[0].content[0].text, /rejected this turn/i)
+  await turnStopping({ agent, turn: 1, signal: new AbortController().signal })
+  assert.equal(steers.length, 1, 'the same turn must not steer more than maxAuditSteers')
+})
+
+test('status reports a broken binary instead of presenting it as vault data', async () => {
+  await mount({ binary: 'veriguard-binary-that-does-not-exist', sessionInit: false, intentAudit: false })
+  const status = tools.at(-1)
+  const agent = makeAgent('status-session')
+  const value = await status.execute({ limit: 2 }, { agent, signal: new AbortController().signal })
+  assert.equal(value.active, true)
+  assert.equal(value.healthy, false)
+  assert.match(value.reason, /could not be run/)
+  assert.equal(value.vaultLog, undefined)
+})
+
+test('status explains how to activate an unconfigured session', async () => {
+  await mount({ projectRoot: join(project.root, 'missing-project'), sessionInit: false, intentAudit: false })
+  const status = tools.at(-1)
+  const agent = makeAgent('inactive-session')
+  const value = await status.execute({ limit: 2 }, { agent, signal: new AbortController().signal })
+  assert.equal(value.active, false)
+  assert.match(value.reason, /pinned project root/)
+})

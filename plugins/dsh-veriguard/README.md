@@ -1,0 +1,132 @@
+# DeepSeek Harness & `dsh-TUI` bridge for VeriGuard
+
+`@local/veriguard-dsh` runs VeriGuard inside DeepSeek Harness (both the official Web GUI and the community terminal UI **[dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)**, which shares the same Cordis Host lifecycle). VeriGuard stays the source of truth: this package maps Harness lifecycle seams onto the Claude Code-shaped hook payloads that `veriguard` already accepts, runs the binary over the Host `ctx.subprocess` seam, and translates its exit codes into Harness decisions.
+
+## Requirements
+
+1. Install the `veriguard` binary (default `veriguard` on `PATH`) with `scripts/install.ps1 -Platform none` on Windows or `scripts/install.sh --platform none` on macOS/Linux. A running DeepSeek Harness keeps its old environment: after installing, restart Harness or set the plugin's `binary` setting to the absolute executable path.
+2. Add a `veriguard.toml` to the project you want guarded. You can run `veriguard ui --project-root <project>` to configure the Cross-Model Auditor API, secure `api_key_file`, and guardrail rules visually (and test the model connection), or copy `configs/veriguard.example.toml` manually. Without `veriguard.toml` the plugin is inert.
+3. Optionally add `RESEARCH_CONTRACT.md`. With the cross auditor enabled, this file is required for intent auditing to have a contract to compare against.
+4. Run `veriguard_status` to confirm activation. It reports whether the workspace is guarded, whether the binary runs, which config file exists, recent vault snapshots, and the last audit outcome.
+
+## Scope
+
+By default the plugin only runs for a session whose working directory has a `veriguard.toml` in its ancestor chain. That keeps a profile-wide installation harmless for unrelated projects.
+
+Two settings broaden that scope to every session in the profile: a non-empty `projectRoot`, or `requireProjectConfig: false`. With either one and `failClosed: true`, an unavailable or broken binary blocks every mutating tool call in every session, and the policy prompt appears everywhere. Keep the defaults unless you intend profile-wide enforcement.
+
+## What it enforces
+
+| Harness seam | VeriGuard command | Result |
+| --- | --- | --- |
+| Session agent created (`agent/created`) | `session-init` | Captures a baseline vault snapshot for root agents. A failure is logged and reported to the model, but does not erase the session. Subagent sessions are skipped; their edits still get per-edit snapshots. |
+| Before a mutating tool call (`tools/pre-execute`) | `pre-tool` | Blocks edits to immutable paths, destructive shell commands, and inline-interpreter bypasses; snapshots mutable targets before the write. Relative file arguments are resolved against the session working directory first, so the checked path matches the path DSH writes. A conservative PowerShell write-cmdlet/redirection check supplements the POSIX shell parser. |
+| After a successful Python edit (`tools/post-execute`) | `post-ml-lint` | Adds static AST findings to the tool result as a warning. The edit stays applied; the warning asks the model to justify or revert the pattern. |
+| Turn about to close (`agent/turn-stopping`) | `audit-intent` | On a block, steers the auditor's reason back into the turn instead of closing it, up to `maxAuditSteers` times per turn. An auditor `WARN` is recorded in the Host log and in `veriguard_status`; it does not hold the turn. |
+
+Exit code `2` is a deterministic block. A `[VeriGuard FAIL-CLOSED]` exit 2 is an internal failure, not a policy block: pre-tool still denies while `failClosed` is true, the post-edit linter reports it as a warning, and the auditor reports that it could not run instead of claiming the work was rejected. Any other non-zero exit, an unreadable binary, or a timeout is handled the same way. The post-edit linter cannot undo an edit that already happened, so its infrastructure failures are tool-result warnings rather than failures.
+
+The bridge passes the discovered project config file with `--config` when it exists, so a custom `projectConfigFile` name changes the policy VeriGuard loads, not just the file the bridge looks for.
+
+## Configuration
+
+The Loader row accepts these fields. Every field is optional; the defaults below apply when omitted. Configure them in the profile's `cordis.patch.yml` on the `veriguard-dsh` row.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch. When false, the plugin registers its status tool but performs no checks. |
+| `binary` | `"veriguard"` | Executable name or absolute path. |
+| `projectRoot` | `""` | Absolute project root to pin. Empty discovers `veriguard.toml` upward. A non-empty value applies enforcement to every session. |
+| `requireProjectConfig` | `true` | When true, no `veriguard.toml` means no enforcement. False applies VeriGuard defaults to every session. |
+| `projectConfigFile` | `"veriguard.toml"` | Config file name to discover. |
+| `failClosed` | `true` | Block mutating tool calls when VeriGuard cannot run, or when the auditor cannot verify completion. |
+| `sessionInit` | `true` | Run `session-init` for new and resumed root agents. |
+| `preTool` | `true` | Run `pre-tool` before mutating tools. |
+| `mlLint` | `true` | Run `post-ml-lint` after successful edits that name a `.py` path. |
+| `intentAudit` | `true` | Run `audit-intent` when a turn is about to close. It can add one judge request per turn and sends the contract, diff, latest task prompt, summary, findings, and modified Markdown to the configured provider. |
+| `maxAuditSteers` | `2` | Maximum auditor objections injected per turn. `0` audits without holding the turn. WARN verdicts and block outcomes suppressed by this cap stay in the Host log and `veriguard_status`. |
+| `sessionInitTimeoutMs` | `15000` | `session-init` bound. |
+| `preToolTimeoutMs` | `15000` | `pre-tool` and status-call bound. |
+| `postToolTimeoutMs` | `15000` | `post-ml-lint` bound. |
+| `auditTimeoutMs` | `60000` | `audit-intent` bound; leave room for the auditor's HTTP timeout. |
+| `maxOutputBytes` | `65536` | Per-stream collected output cap. |
+
+Example override in the profile's `cordis.patch.yml`:
+
+```yaml
+- id: veriguard-dsh
+  name: "@local/veriguard-dsh"
+  config:
+    binary: 'C:/Users/me/.local/bin/veriguard.exe'
+    maxAuditSteers: 2
+```
+
+## Status tool
+
+`veriguard_status` reports whether the current workspace is guarded, whether the binary runs (`healthy`), which config file exists, recent pre-edit vault snapshots, and the last audit outcome for this session. It is read-only and stays callable when the guard is failing. Pass `limit` (1–50) to control the snapshot list.
+
+When the workspace is inactive, the reason names the next step: add a `veriguard.toml`, disable a pinned `projectRoot`, or check the plugin configuration. When the binary cannot run, `healthy` is false and the reason carries the resolver error; vault data is omitted rather than mislabeled as an error.
+
+## Vault rescue
+
+The plugin deliberately exposes no restore tool: restoring a snapshot overwrites project files and belongs to a human decision. Use the CLI from a terminal in the project:
+
+```text
+veriguard vault log --limit 20
+veriguard vault restore <snapshot-id>
+```
+
+## Limitations
+
+- VeriGuard's shell guard parses POSIX shell syntax. On Windows, DeepSeek Harness runs PowerShell, so the plugin adds a conservative pre-check for common PowerShell write cmdlets (`Set-Content`, `Add-Content`, `Remove-Item`, `Move-Item`, `Copy-Item`, `New-Item`, redirections, and similar). A PowerShell command the extractor cannot classify is not fully analyzed; treat that as a residual risk, not a guarantee. Native `write`, `edit`, and custom write-shaped tools still reach the immutable-path policy.
+- Relative file arguments are resolved against the session working directory. Shell command text and `workdir`-scoped relative paths in a command are not rewritten; the PowerShell pre-check does resolve its extracted targets against `workdir`.
+- The post-edit linter runs only when a successful mutating tool call names a `.py` path in its arguments. A `.py` file written through a shell command or a patch-only payload is not linted, and shell writes are not snapshotted by the normal path (the PowerShell pre-check does snapshot its extracted targets).
+- The cross auditor sends the contract, `git diff`, the latest human task prompt, the assistant summary, linter findings, and the contents of modified Markdown files to the configured provider. Use `api_key_file` in `veriguard.toml` for the judge credential; the Host subprocess environment may scrub credentials.
+- `audit-intent` runs when every turn is about to close while the cross auditor is enabled. That includes turns with no diff, which VeriGuard allows without calling the judge only when no contract exists.
+- Auditor `WARN` verdicts, and blocks suppressed by `maxAuditSteers` or `0`, are not shown in the Chat transcript. They stay in the Host log and appear as the last audit outcome in `veriguard_status`.
+- Session baseline snapshots are bounded by VeriGuard's own scan limits (2000 files, 64 MiB, 5 seconds), and subagent sessions are skipped for baseline capture; their edits still get per-edit snapshots. Baseline capture runs inside agent creation and can delay a new or resumed root agent by up to `sessionInitTimeoutMs`; disable `sessionInit` if that delay is unacceptable.
+- The plugin does not render a custom Chat surface. Blocks appear as normal denied tool calls, linter findings as tool-result content, and audit objections as steered user messages owned by `veriguard`.
+
+## Files
+
+| Path | Role |
+| --- | --- |
+| `index.js` | Host plugin: event seams, status tool, policy prompt section. |
+| `lib/config.js` | Standard Schema config with defaults, validation, and a projection-compatible native graph for Plugin Manager. |
+| `lib/veriguard.js` | Payload shaping, path normalization, PowerShell write-target extraction, project discovery, decision parsing, bounded subprocess runner. |
+| `test/` | Unit, binary-integration, and fake-Host tests. |
+| `icon.svg` | Original shield-and-keyhole icon. |
+
+## Development
+
+```powershell
+node --check plugins/dsh-veriguard/index.js
+node --test plugins/dsh-veriguard/test/*.test.mjs
+```
+
+The integration tests spawn the real `veriguard` binary. Point `VERIGUARD_TEST_BIN` at a built binary when it is not on `PATH`:
+
+```powershell
+$env:VERIGUARD_TEST_BIN = "D:\AgentCoding\VeriGuard\target\release\veriguard.exe"
+node --test plugins/dsh-veriguard/test/*.test.mjs
+```
+
+The tests were written before the implementation; they initially failed because the bridge modules did not exist, then passed after the implementation (34 tests at the time of writing).
+
+## Install into a profile
+
+The bundle has no runtime dependencies. From a DSH session with the plugin manager tool:
+
+```text
+plugin_manager action=install_bundle target=<absolute path to plugins/dsh-veriguard>
+```
+
+or use **Plugins → Add plugin** in the Web GUI and select this directory. The plugin appears as **VeriGuard guardrails**.
+
+## Design notes
+
+- **No reimplementation of policy.** Immutable globs, shell parsing, vault layout, ML rules, and auditor prompts remain in Rust. The bridge supplies session facts, resolves relative paths the way DSH does, and routes decisions. The one supplement, a PowerShell write-cmdlet target extractor, still asks VeriGuard's `pre-tool` policy before denying.
+- **Weakest sufficient seams.** `tools/pre-execute` is used instead of a global guard because it can await the binary and report a specific reason; `agent/turn-stopping` steering is the documented way to object to a closing turn.
+- **Exit 2 is not one thing.** A `[VeriGuard BLOCK]` abort is a policy denial; a `[VeriGuard FAIL-CLOSED]` abort is an infrastructure failure. Pre-tool denies the latter while `failClosed` is true, post-lint reports it as a warning, and the auditor says it could not run rather than claiming the work was rejected.
+- **Bounded concurrency.** Every invocation listens to the tool/turn signal, has its own timeout, and terminates the process it started. Lossy collected output becomes a warning instead of silently looking like an allow.
+- **No restore tool.** Vault restore is destructive and remains a human CLI action. `veriguard_status` exposes activation, binary health, vault snapshots, and the last audit outcome read-only.

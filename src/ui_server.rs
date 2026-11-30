@@ -1,0 +1,813 @@
+use crate::auditor;
+use crate::config::{expand_tilde, recommended_key_file_path, Config};
+use crate::policy::{normalize_lexical, strip_verbatim_prefix};
+use crate::vault;
+use crate::{Result, VeriGuardError};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const INDEX_HTML: &str = include_str!("ui_assets/index.html");
+const STYLE_CSS: &str = include_str!("ui_assets/style.css");
+const APP_JS: &str = include_str!("ui_assets/app.js");
+const CONTRACT_TEMPLATE: &str = include_str!("../configs/CONTRACT.example.md");
+
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+const CSP_HEADER: &str = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'";
+
+/// Options for launching the local configuration Web UI server.
+#[derive(Debug, Clone)]
+pub struct UiServerOptions {
+    pub project_root: PathBuf,
+    pub config_path: PathBuf,
+    pub port: u16,
+    pub open_browser: bool,
+}
+
+/// Running local UI server handle (also usable in integration tests).
+pub struct UiServer {
+    listener: TcpListener,
+    addr: SocketAddr,
+    token: String,
+    project_root: PathBuf,
+    config_path: PathBuf,
+    shutdown: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+struct HttpResponse {
+    status_code: u16,
+    status_text: &'static str,
+    content_type: &'static str,
+    body: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyFileWriteRequest {
+    path: String,
+    api_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContractWriteRequest {
+    contract_file: String,
+    content: String,
+}
+
+impl UiServer {
+    /// Bind the local UI server on `127.0.0.1:<port>` (use `port = 0` for an ephemeral port).
+    pub fn bind(options: &UiServerOptions) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", options.port)).map_err(|e| {
+            VeriGuardError::Config(format!(
+                "failed to bind local UI server on 127.0.0.1:{}: {e}",
+                options.port
+            ))
+        })?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let token = generate_session_token(addr);
+
+        Ok(Self {
+            listener,
+            addr,
+            token,
+            project_root: options.project_root.clone(),
+            config_path: options.config_path.clone(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.addr.port())
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    /// Run the accept loop until `POST /api/shutdown` or the shutdown flag is triggered.
+    pub fn run_until_shutdown(self) -> Result<()> {
+        while !self.shutdown.load(Ordering::SeqCst) {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    self.handle_connection(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_connection(&self, mut stream: TcpStream) {
+        let req = match read_http_request(&mut stream) {
+            Ok(Some(req)) => req,
+            Ok(None) => return,
+            Err(resp) => {
+                let _ = write_http_response(&mut stream, &resp);
+                return;
+            }
+        };
+
+        let resp = self.dispatch(&req);
+        let _ = write_http_response(&mut stream, &resp);
+    }
+
+    fn dispatch(&self, req: &HttpRequest) -> HttpResponse {
+        if let Some(host) = req.headers.get("host") {
+            if !is_allowed_localhost_host(host) {
+                return json_error(403, "Forbidden", "invalid Host header (localhost only)");
+            }
+        }
+
+        let clean_path = req.path.split('?').next().unwrap_or(req.path.as_str());
+
+        if clean_path.starts_with("/api/") {
+            let provided = req
+                .headers
+                .get("x-veriguard-token")
+                .map(String::as_str)
+                .unwrap_or("");
+            if !constant_time_eq(provided.as_bytes(), self.token.as_bytes()) {
+                return json_error(403, "Forbidden", "missing or invalid X-VeriGuard-Token");
+            }
+        }
+
+        match (req.method.as_str(), clean_path) {
+            ("GET", "/") | ("GET", "/index.html") => {
+                let html = INDEX_HTML.replace("__VERIGUARD_TOKEN__", &self.token);
+                HttpResponse {
+                    status_code: 200,
+                    status_text: "OK",
+                    content_type: "text/html; charset=utf-8",
+                    body: html.into_bytes(),
+                }
+            }
+            ("GET", "/style.css") => HttpResponse {
+                status_code: 200,
+                status_text: "OK",
+                content_type: "text/css; charset=utf-8",
+                body: STYLE_CSS.as_bytes().to_vec(),
+            },
+            ("GET", "/app.js") => HttpResponse {
+                status_code: 200,
+                status_text: "OK",
+                content_type: "application/javascript; charset=utf-8",
+                body: APP_JS.as_bytes().to_vec(),
+            },
+            ("GET", "/api/state") => self.api_get_state(),
+            ("POST", "/api/config") => self.api_save_config(&req.body),
+            ("POST", "/api/key-file") => self.api_write_key_file(&req.body),
+            ("POST", "/api/test-connection") => self.api_test_connection(&req.body),
+            ("POST", "/api/contract") => self.api_save_contract(&req.body),
+            ("POST", "/api/shutdown") => {
+                self.shutdown.store(true, Ordering::SeqCst);
+                json_ok(json!({ "ok": true, "message": "server shutting down" }))
+            }
+            _ => json_error(404, "Not Found", "route not found"),
+        }
+    }
+
+    fn load_current_config(&self) -> Result<(Config, bool)> {
+        if self.config_path.is_file() {
+            let cfg = Config::load(Some(&self.config_path), &self.project_root)?;
+            Ok((cfg, true))
+        } else {
+            Ok((Config::default(), false))
+        }
+    }
+
+    fn api_get_state(&self) -> HttpResponse {
+        let (config, config_exists) = match self.load_current_config() {
+            Ok(v) => v,
+            Err(err) => {
+                return json_error(500, "Internal Server Error", &err.to_string());
+            }
+        };
+
+        let key_status = auditor::inspect_key_status(&config);
+        let contract_path = self.project_root.join(&config.cross_auditor.contract_file);
+        let contract_exists = contract_path.is_file();
+        let contract_content = if contract_exists {
+            fs::read_to_string(&contract_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let snapshots = vault::list_snapshots(&config, &self.project_root)
+            .unwrap_or_default()
+            .into_iter()
+            .take(20)
+            .collect::<Vec<_>>();
+
+        let binary_path = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "veriguard".to_string());
+
+        json_ok(json!({
+            "project_root": self.project_root.display().to_string(),
+            "config_path": self.config_path.display().to_string(),
+            "config_exists": config_exists,
+            "config": config,
+            "defaults": Config::default(),
+            "key_status": key_status,
+            "recommended_key_file": recommended_key_file_path(),
+            "binary_path": binary_path,
+            "contract": {
+                "path": contract_path.display().to_string(),
+                "exists": contract_exists,
+                "content": contract_content,
+                "template": CONTRACT_TEMPLATE,
+            },
+            "snapshots": snapshots,
+        }))
+    }
+
+    fn api_save_config(&self, body: &[u8]) -> HttpResponse {
+        let cfg: Config = match serde_json::from_slice(body) {
+            Ok(c) => c,
+            Err(err) => {
+                return json_error(400, "Bad Request", &format!("設定格式錯誤：{err}"));
+            }
+        };
+
+        if let Err(errors) = cfg.validate() {
+            return json_error(400, "Bad Request", &errors.join("；"));
+        }
+
+        if let Err(err) = cfg.save(&self.config_path) {
+            return json_error(
+                500,
+                "Internal Server Error",
+                &format!("寫入設定檔失敗：{err}"),
+            );
+        }
+
+        let key_status = auditor::inspect_key_status(&cfg);
+        json_ok(json!({
+            "ok": true,
+            "message": format!("已儲存設定至 {}", self.config_path.display()),
+            "config": cfg,
+            "key_status": key_status,
+        }))
+    }
+
+    fn api_write_key_file(&self, body: &[u8]) -> HttpResponse {
+        let req: KeyFileWriteRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => {
+                return json_error(400, "Bad Request", &format!("請求格式錯誤：{err}"));
+            }
+        };
+
+        let trimmed_path = req.path.trim();
+        let trimmed_key = req.api_key.trim();
+        if trimmed_path.is_empty() {
+            return json_error(400, "Bad Request", "金鑰檔路徑不得為空");
+        }
+        if trimmed_key.is_empty() {
+            return json_error(400, "Bad Request", "API Key 不得為空");
+        }
+
+        let expanded = expand_tilde(trimmed_path);
+        let resolved = if expanded.is_absolute() {
+            normalize_lexical(&expanded)
+        } else {
+            normalize_lexical(&self.project_root.join(&expanded))
+        };
+
+        if is_inside_directory(&resolved, &self.project_root) {
+            return json_error(
+                400,
+                "Bad Request",
+                "為避免將明文 API Key 誤提交至版本控制，金鑰檔不可建立於專案目錄內；請改用專案外路徑（例如 ~/.config/veriguard/judge.key）。",
+            );
+        }
+
+        if let Some(parent) = resolved.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                return json_error(
+                    500,
+                    "Internal Server Error",
+                    &format!("無法建立金鑰目錄：{err}"),
+                );
+            }
+        }
+
+        if let Err(err) = write_secret_file(&resolved, trimmed_key) {
+            return json_error(
+                500,
+                "Internal Server Error",
+                &format!("無法寫入金鑰檔：{err}"),
+            );
+        }
+
+        let mut cfg = self
+            .load_current_config()
+            .map(|(c, _)| c)
+            .unwrap_or_default();
+        cfg.cross_auditor.api_key_file = Some(trimmed_path.to_string());
+        let key_status = auditor::inspect_key_status(&cfg);
+
+        json_ok(json!({
+            "ok": true,
+            "path": resolved.display().to_string(),
+            "message": format!("已安全寫入金鑰檔：{}（請點擊下方「儲存 veriguard.toml」使設定生效）", resolved.display()),
+            "key_status": key_status,
+        }))
+    }
+
+    fn api_test_connection(&self, body: &[u8]) -> HttpResponse {
+        let draft: Config = match serde_json::from_slice(body) {
+            Ok(c) => c,
+            Err(err) => {
+                return json_error(400, "Bad Request", &format!("測試設定格式錯誤：{err}"));
+            }
+        };
+
+        let result = auditor::test_connection(&draft);
+        json_ok(serde_json::to_value(result).unwrap_or_else(|_| json!({ "ok": false })))
+    }
+
+    fn api_save_contract(&self, body: &[u8]) -> HttpResponse {
+        let req: ContractWriteRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => {
+                return json_error(400, "Bad Request", &format!("請求格式錯誤：{err}"));
+            }
+        };
+
+        let rel = req.contract_file.trim();
+        let target = match resolve_project_relative_file(&self.project_root, rel) {
+            Ok(p) => p,
+            Err(msg) => return json_error(400, "Bad Request", &msg),
+        };
+
+        if let Some(parent) = target.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                return json_error(
+                    500,
+                    "Internal Server Error",
+                    &format!("無法建立契約目錄：{err}"),
+                );
+            }
+        }
+
+        if let Err(err) = fs::write(&target, req.content.as_bytes()) {
+            return json_error(
+                500,
+                "Internal Server Error",
+                &format!("無法寫入契約檔：{err}"),
+            );
+        }
+
+        json_ok(json!({
+            "ok": true,
+            "path": target.display().to_string(),
+            "message": format!("已儲存契約檔：{}", target.display()),
+        }))
+    }
+}
+
+/// Launch the interactive local Web UI server and block until shutdown.
+pub fn run_ui_server(options: UiServerOptions) -> Result<()> {
+    let server = UiServer::bind(&options)?;
+    let url = server.url();
+    println!("VeriGuard 設定控制台已啟動：{url}");
+    println!("專案目錄：{}", options.project_root.display());
+    println!("設定檔案：{}", options.config_path.display());
+    println!("按 Ctrl+C 或在網頁點擊「關閉介面伺服器」即可停止。");
+
+    if options.open_browser {
+        if let Err(err) = open_in_browser(&url) {
+            eprintln!("[VeriGuard UI] 無法自動開啟瀏覽器（{err}），請手動開啟：{url}");
+        }
+    }
+
+    server.run_until_shutdown()
+}
+
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd").args(["/C", "start", "", url]).spawn()?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open").arg(url).spawn()?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open").arg(url).spawn()?;
+        Ok(())
+    }
+}
+
+fn write_secret_file(path: &Path, secret: &str) -> std::io::Result<()> {
+    fs::write(path, format!("{secret}\n").as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn resolve_project_relative_file(
+    project_root: &Path,
+    rel: &str,
+) -> std::result::Result<PathBuf, String> {
+    if rel.is_empty() {
+        return Err("契約檔路徑不得為空".to_string());
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err("契約檔必須是相對於專案根目錄的路徑".to_string());
+    }
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("契約檔路徑不可包含 `..` 或越出專案根目錄".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(project_root.join(p))
+}
+
+fn is_inside_directory(candidate: &Path, dir: &Path) -> bool {
+    let dir_norm = fs::canonicalize(dir)
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| normalize_lexical(dir));
+    let cand_norm = fs::canonicalize(candidate)
+        .map(|p| strip_verbatim_prefix(&p))
+        .unwrap_or_else(|_| normalize_lexical(candidate));
+
+    if cfg!(windows) {
+        let dir_s = dir_norm.to_string_lossy().to_ascii_lowercase();
+        let cand_s = cand_norm.to_string_lossy().to_ascii_lowercase();
+        cand_s == dir_s
+            || cand_s.starts_with(&format!("{dir_s}\\"))
+            || cand_s.starts_with(&format!("{dir_s}/"))
+    } else {
+        cand_norm.starts_with(&dir_norm)
+    }
+}
+
+fn is_allowed_localhost_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let host_only = if lower.starts_with('[') {
+        lower
+            .split(']')
+            .next()
+            .map(|s| format!("{s}]"))
+            .unwrap_or(lower)
+    } else {
+        lower.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn generate_session_token(addr: SocketAddr) -> String {
+    let mut hasher = Sha256::new();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    hasher.update(now.as_nanos().to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(addr.to_string().as_bytes());
+    let stack_probe: usize = 0;
+    hasher.update((&stack_probe as *const usize as usize).to_le_bytes());
+    if let Ok(extra) = fs::read("/dev/urandom").map(|v| v.into_iter().take(32).collect::<Vec<_>>()) {
+        hasher.update(&extra);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpRequest>, HttpResponse> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    match reader.read_line(&mut request_line) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(_) => return Ok(None),
+    }
+
+    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let method = match parts.next() {
+        Some(m) => m.to_string(),
+        None => return Err(json_error(400, "Bad Request", "malformed request line")),
+    };
+    let path = match parts.next() {
+        Some(p) => p.to_string(),
+        None => return Err(json_error(400, "Bad Request", "missing request path")),
+    };
+
+    let mut headers = HashMap::new();
+    let mut header_bytes = request_line.len();
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|_| json_error(400, "Bad Request", "failed to read headers"))?;
+        if n == 0 {
+            break;
+        }
+        header_bytes += n;
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(json_error(431, "Request Header Fields Too Large", "headers too large"));
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+
+    if content_length > MAX_BODY_BYTES {
+        return Err(json_error(413, "Payload Too Large", "request body exceeds 2 MiB limit"));
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader
+            .read_exact(&mut body)
+            .map_err(|_| json_error(400, "Bad Request", "incomplete request body"))?;
+    }
+
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        resp.status_code,
+        resp.status_text,
+        resp.content_type,
+        resp.body.len(),
+        CSP_HEADER,
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&resp.body)?;
+    stream.flush()
+}
+
+fn json_ok(value: Value) -> HttpResponse {
+    HttpResponse {
+        status_code: 200,
+        status_text: "OK",
+        content_type: "application/json; charset=utf-8",
+        body: serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec()),
+    }
+}
+
+fn json_error(status_code: u16, status_text: &'static str, message: &str) -> HttpResponse {
+    HttpResponse {
+        status_code,
+        status_text,
+        content_type: "application/json; charset=utf-8",
+        body: serde_json::to_vec(&json!({ "ok": false, "error": message }))
+            .unwrap_or_else(|_| b"{\"ok\":false}".to_vec()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AuditorProvider;
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn spawn_mock_judge_server() -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock judge");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = read_http_request(&mut stream);
+                let body = r#"{"choices":[{"message":{"content":"{\"verdict\":\"PASS\",\"mismatch_detected\":false,\"category\":\"NONE\",\"evidence\":\"connectivity ok\",\"remediation\":\"\"}"}}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1/chat/completions"), handle)
+    }
+
+    #[test]
+    fn ui_server_end_to_end_api_and_security_checks() {
+        let project_dir = unique_temp_dir("veriguard_ui_proj");
+        let external_dir = unique_temp_dir("veriguard_ui_ext");
+        let config_path = project_dir.join("veriguard.toml");
+
+        let server = UiServer::bind(&UiServerOptions {
+            project_root: project_dir.clone(),
+            config_path: config_path.clone(),
+            port: 0,
+            open_browser: false,
+        })
+        .expect("bind ui server");
+
+        let base_url = server.url();
+        let token = server.token().to_string();
+        let server_thread = thread::spawn(move || server.run_until_shutdown());
+
+        // 1. HTML index includes embedded session token & CSP header
+        let index_resp = ureq::get(&base_url).call().expect("GET /");
+        assert_eq!(index_resp.status(), 200);
+        assert!(index_resp.header("Content-Security-Policy").is_some());
+        let html = index_resp.into_string().expect("html body");
+        assert!(html.contains(&token));
+
+        // 2. API rejects missing token with 403
+        let unauth = ureq::get(&format!("{base_url}api/state")).call();
+        match unauth {
+            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 403),
+            other => panic!("expected 403 for missing token, got {other:?}"),
+        }
+
+        // 3. API state returns defaults when veriguard.toml does not exist yet
+        let state: Value = ureq::get(&format!("{base_url}api/state"))
+            .set("X-VeriGuard-Token", &token)
+            .call()
+            .expect("GET /api/state")
+            .into_json()
+            .expect("state json");
+        assert_eq!(state["config_exists"], Value::Bool(false));
+
+        // 4. Writing key file inside project_root is rejected (prevents accidental git commit)
+        let inside_key = project_dir.join("leak.key");
+        let bad_key_res = ureq::post(&format!("{base_url}api/key-file"))
+            .set("X-VeriGuard-Token", &token)
+            .send_json(json!({
+                "path": inside_key.display().to_string(),
+                "api_key": "sk-test-secret"
+            }));
+        match bad_key_res {
+            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 400),
+            other => panic!("expected 400 for in-project key file, got {other:?}"),
+        }
+
+        // 5. Writing key file outside project_root succeeds
+        let outside_key = external_dir.join("judge.key");
+        let ok_key: Value = ureq::post(&format!("{base_url}api/key-file"))
+            .set("X-VeriGuard-Token", &token)
+            .send_json(json!({
+                "path": outside_key.display().to_string(),
+                "api_key": "sk-test-secret-123"
+            }))
+            .expect("POST /api/key-file")
+            .into_json()
+            .expect("key json");
+        assert_eq!(ok_key["ok"], Value::Bool(true));
+        assert_eq!(ok_key["key_status"]["ready"], Value::Bool(true));
+        assert_eq!(
+            fs::read_to_string(&outside_key).expect("read key").trim(),
+            "sk-test-secret-123"
+        );
+
+        // 6. Save config and verify veriguard.toml loads identically
+        let mut cfg = Config::default();
+        cfg.cross_auditor.provider = AuditorProvider::OpenaiCompatible;
+        cfg.cross_auditor.model = "deepseek-chat".to_string();
+        cfg.cross_auditor.api_key_file = Some(outside_key.display().to_string());
+        let (mock_endpoint, mock_handle) = spawn_mock_judge_server();
+        cfg.cross_auditor.endpoint_override = Some(mock_endpoint);
+
+        let save_res: Value = ureq::post(&format!("{base_url}api/config"))
+            .set("X-VeriGuard-Token", &token)
+            .send_json(serde_json::to_value(&cfg).expect("cfg value"))
+            .expect("POST /api/config")
+            .into_json()
+            .expect("save json");
+        assert_eq!(save_res["ok"], Value::Bool(true));
+        assert!(config_path.is_file());
+        let reloaded = Config::load(Some(&config_path), &project_dir).expect("reload config");
+        assert_eq!(reloaded, cfg);
+
+        // 7. Test connection against local mock judge server
+        let test_res: Value = ureq::post(&format!("{base_url}api/test-connection"))
+            .set("X-VeriGuard-Token", &token)
+            .send_json(serde_json::to_value(&cfg).expect("cfg value"))
+            .expect("POST /api/test-connection")
+            .into_json()
+            .expect("test json");
+        assert_eq!(test_res["ok"], Value::Bool(true));
+        assert_eq!(test_res["verdict_parsed"], Value::Bool(true));
+        let _ = mock_handle.join();
+
+        // 8. Contract path traversal rejected; valid contract saved
+        let bad_contract = ureq::post(&format!("{base_url}api/contract"))
+            .set("X-VeriGuard-Token", &token)
+            .send_json(json!({
+                "contract_file": "../escape.md",
+                "content": "bad"
+            }));
+        match bad_contract {
+            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 400),
+            other => panic!("expected 400 for contract traversal, got {other:?}"),
+        }
+
+        let ok_contract: Value = ureq::post(&format!("{base_url}api/contract"))
+            .set("X-VeriGuard-Token", &token)
+            .send_json(json!({
+                "contract_file": "RESEARCH_CONTRACT.md",
+                "content": "# My Contract\n"
+            }))
+            .expect("POST /api/contract")
+            .into_json()
+            .expect("contract json");
+        assert_eq!(ok_contract["ok"], Value::Bool(true));
+        assert_eq!(
+            fs::read_to_string(project_dir.join("RESEARCH_CONTRACT.md")).expect("read contract"),
+            "# My Contract\n"
+        );
+
+        // 9. Graceful shutdown
+        let shut: Value = ureq::post(&format!("{base_url}api/shutdown"))
+            .set("X-VeriGuard-Token", &token)
+            .send_json(json!({}))
+            .expect("POST /api/shutdown")
+            .into_json()
+            .expect("shutdown json");
+        assert_eq!(shut["ok"], Value::Bool(true));
+        server_thread
+            .join()
+            .expect("join ui server")
+            .expect("server exited cleanly");
+
+        let _ = fs::remove_dir_all(&project_dir);
+        let _ = fs::remove_dir_all(&external_dir);
+    }
+}

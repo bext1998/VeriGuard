@@ -1,0 +1,258 @@
+(() => {
+  'use strict';
+
+  const token = document.querySelector('meta[name="veriguard-token"]')?.content || '';
+  const $ = (id) => document.getElementById(id);
+  let pollTimer = null;
+
+  async function api(path, options = {}) {
+    const headers = {
+      'X-VeriGuard-Token': token,
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    };
+    const res = await fetch(path, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+    const text = await res.text();
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text || `HTTP ${res.status}` };
+    }
+    if (!res.ok) {
+      throw new Error(data.error || data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function showToast(msg, ok = true) {
+    const toast = $('global-toast');
+    toast.hidden = false;
+    toast.className = `toast ${ok ? 'is-ok' : 'is-err'}`;
+    toast.textContent = msg;
+  }
+
+  function setBadge(id, text, variant) {
+    const el = $(id);
+    el.textContent = text;
+    el.className = `badge badge-${variant}`;
+  }
+
+  let dshPluginDir = '';
+
+  function updateDshSnippet(installDir) {
+    const binPath = `${installDir.replace(/[\\/]+$/, '')}\\veriguard.exe`.replace(/\\/g, '/');
+    const pluginPath = (dshPluginDir || 'plugins/dsh-veriguard').replace(/\\/g, '/');
+    $('dsh-snippet').textContent = [
+      `# 1. DSH Web GUI「Plugins -> Add plugin」選擇外掛目錄，或在 dsh-TUI 執行：`,
+      `plugin_manager action=install_bundle target=${pluginPath}`,
+      '',
+      '# 2. Profile 的 cordis.patch.yml 範例：',
+      '- id: veriguard-dsh',
+      '  name: "@local/veriguard-dsh"',
+      '  config:',
+      `    binary: '${binPath}'`,
+      '    maxAuditSteers: 2',
+    ].join('\n');
+  }
+
+  async function loadEnv() {
+    try {
+      const env = await api('/api/env');
+      dshPluginDir = env.dsh_plugin_dir || '';
+      $('install-dir').value = env.default_install_dir || '';
+      updateDshSnippet(env.default_install_dir || '');
+
+      if (env.embedded_binary) {
+        setBadge('bundle-badge', '全功能獨立版（免 Rust / 免原始碼）', 'ok');
+        setBadge('env-source', '內嵌執行檔 + 全平台外掛', 'ok');
+      } else if (env.sibling_binary || env.repo_release_binary) {
+        setBadge('bundle-badge', '本機二進位 + 內嵌外掛', 'ok');
+        setBadge('env-source', '本機執行檔 + 內嵌外掛', 'ok');
+      } else if (env.has_cargo) {
+        setBadge('bundle-badge', '自動編譯模式', 'warn');
+        setBadge('env-source', '將呼叫 cargo 建置', 'warn');
+      } else {
+        setBadge('bundle-badge', '缺少執行檔來源', 'err');
+        setBadge('env-source', '需內嵌版或安裝 Rust', 'err');
+      }
+
+      setBadge('env-claude', env.has_claude ? '已偵測' : '未安裝', env.has_claude ? 'ok' : 'neutral');
+      setBadge('env-codex', env.has_codex ? '已偵測' : '未安裝', env.has_codex ? 'ok' : 'neutral');
+      setBadge(
+        'env-existing',
+        env.existing_installed ? '已安裝（將更新）' : '尚未安裝',
+        env.existing_installed ? 'warn' : 'neutral'
+      );
+
+      if (!env.has_claude) $('install-claude').checked = false;
+      if (!env.has_codex) $('install-codex').checked = false;
+      $('claude-hint').textContent = '已內嵌外掛套件；勾選後自動釋放並背景註冊 veriguard@veriguard。';
+      $('codex-hint').textContent = '已內嵌外掛套件；勾選後自動釋放並背景註冊 veriguard@veriguard。';
+    } catch (err) {
+      showToast(`環境偵測失敗：${err.message}`, false);
+    }
+  }
+
+  function renderJob(job) {
+    $('progress-card').hidden = false;
+
+    const list = $('step-list');
+    list.textContent = '';
+    for (const step of job.steps || []) {
+      const li = document.createElement('li');
+      li.className = 'step-item';
+      const name = document.createElement('span');
+      name.textContent = step.label;
+      const badge = document.createElement('span');
+      const map = {
+        pending: ['等待中', 'neutral'],
+        running: ['執行中…', 'warn'],
+        done: ['完成', 'ok'],
+        skipped: ['已略過', 'neutral'],
+        failed: ['失敗', 'err'],
+      };
+      const [label, variant] = map[step.status] || [step.status, 'neutral'];
+      badge.className = `badge badge-${variant}`;
+      badge.textContent = label;
+      li.append(name, badge);
+      list.append(li);
+    }
+
+    const logsEl = $('install-logs');
+    logsEl.textContent = (job.logs || []).join('\n');
+    logsEl.parentElement.scrollTop = logsEl.parentElement.scrollHeight;
+
+    if (job.done) {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      $('btn-start-install').disabled = false;
+      if (job.success) {
+        setBadge('progress-badge', '安裝成功', 'ok');
+        $('progress-summary').textContent = '所有選定的安裝步驟皆已完成。';
+        $('post-install-actions').hidden = false;
+        showToast('VeriGuard 安裝完成！現在可開啟設定控制台配置審查模型 API。', true);
+      } else {
+        setBadge('progress-badge', '發生錯誤', 'err');
+        $('progress-summary').textContent = job.error || '安裝過程發生錯誤，請檢視下方日誌。';
+        showToast(`安裝失敗：${job.error || '請檢視執行日誌'}`, false);
+      }
+    } else {
+      setBadge('progress-badge', '背景執行中', 'warn');
+      $('progress-summary').textContent = '正在背景靜默執行終端指令，請稍候…';
+    }
+  }
+
+  async function pollStatus() {
+    try {
+      const job = await api('/api/status');
+      renderJob(job);
+    } catch (err) {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      showToast(`查詢進度失敗：${err.message}`, false);
+    }
+  }
+
+  async function pickFolder(targetInputId, title) {
+    const btn = targetInputId === 'install-dir' ? $('btn-pick-install-dir') : $('btn-pick-project-dir');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/pick-folder', { method: 'POST', body: { title } });
+      if (res.path) {
+        $(targetInputId).value = res.path;
+        if (targetInputId === 'install-dir') updateDshSnippet(res.path);
+      }
+    } catch (err) {
+      showToast(`開啟資料夾選擇器失敗：${err.message}`, false);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  $('install-dir').addEventListener('input', (e) => updateDshSnippet(e.target.value));
+  $('btn-pick-install-dir').addEventListener('click', () =>
+    pickFolder('install-dir', '選擇 VeriGuard 執行檔安裝目錄')
+  );
+  $('btn-pick-project-dir').addEventListener('click', () =>
+    pickFolder('project-dir', '選擇要受 VeriGuard 保護的專案資料夾')
+  );
+
+  $('btn-copy-dsh').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('dsh-snippet').textContent);
+      $('btn-copy-dsh').textContent = '已複製';
+      setTimeout(() => {
+        $('btn-copy-dsh').textContent = '複製設定片段';
+      }, 1400);
+    } catch {
+      showToast('無法寫入剪貼簿，請手動複製。', false);
+    }
+  });
+
+  $('install-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const installDir = $('install-dir').value.trim();
+    if (!installDir) {
+      showToast('請填寫安裝目錄。', false);
+      $('install-dir').focus();
+      return;
+    }
+
+    $('btn-start-install').disabled = true;
+    $('post-install-actions').hidden = true;
+    try {
+      const res = await api('/api/install', {
+        method: 'POST',
+        body: {
+          install_dir: installDir,
+          add_to_path: $('add-to-path').checked,
+          install_claude: $('install-claude').checked,
+          install_codex: $('install-codex').checked,
+          project_dir: $('project-dir').value.trim() || null,
+        },
+      });
+      renderJob(res);
+      if (!res.done && !pollTimer) {
+        pollTimer = setInterval(pollStatus, 400);
+      }
+    } catch (err) {
+      $('btn-start-install').disabled = false;
+      showToast(`無法啟動安裝：${err.message}`, false);
+    }
+  });
+
+  $('btn-launch-ui').addEventListener('click', async () => {
+    const btn = $('btn-launch-ui');
+    btn.disabled = true;
+    try {
+      const res = await api('/api/launch-ui', { method: 'POST', body: {} });
+      showToast(res.message || '已啟動 VeriGuard 設定控制台，瀏覽器即將開啟新分頁。', true);
+    } catch (err) {
+      showToast(`啟動設定控制台失敗：${err.message}`, false);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function shutdownWizard() {
+    try {
+      await api('/api/shutdown', { method: 'POST', body: {} });
+      showToast('安裝精靈已關閉，你可以關閉此瀏覽器分頁。', true);
+    } catch (err) {
+      showToast(`關閉失敗：${err.message}`, false);
+    }
+  }
+
+  $('btn-shutdown').addEventListener('click', shutdownWizard);
+  $('btn-finish-close').addEventListener('click', shutdownWizard);
+
+  loadEnv();
+})();

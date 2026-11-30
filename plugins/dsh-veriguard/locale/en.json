@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "VeriGuard guardrails",
+    "description": "Runs VeriGuard's fail-closed immutable-path policy, pre-edit vault, Python ML linter, and cross-model intent audit on DeepSeek Harness tool calls and turn completion. Activates only in projects with a veriguard.toml; install the veriguard binary and use veriguard_status to check activation."
+  }
+}

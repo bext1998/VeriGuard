@@ -1,0 +1,5 @@
+# VeriGuard bridge for DeepSeek Harness.
+# Every field is optional; omitted values use the defaults documented in docs/DETAIL.md.
+- insert:
+    - id: veriguard-dsh
+      name: '@local/veriguard-dsh'

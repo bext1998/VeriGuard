@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "VeriGuard 防护栏",
+    "description": "在 DeepSeek Harness 的工具调用与回合结束时执行 VeriGuard 的失效即封闭（fail-closed）不可变路径策略、编辑前快照库、Python ML 静态检查与跨模型意图审计。仅对含 veriguard.toml 的项目生效；需先安装 veriguard 可执行文件，可用 veriguard_status 检查是否生效。"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "veriguard",
+  "description": "Deterministic anti-tampering guardrails, local pre-edit vault, Python ML AST linter, and cross-model intent auditor for Antigravity CLI and IDE.",
+  "author": {
+    "name": "VeriGuard"
+  }
+}
