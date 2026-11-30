@@ -3,8 +3,8 @@
  *
  * The bundle maps VeriGuard's Claude Code lifecycle hooks onto Harness seams:
  * `agent/created` → session-init, `tools/pre-execute` → pre-tool,
- * `tools/post-execute` → post-ml-lint, and `agent/turn-stopping` →
- * audit-intent. VeriGuard remains the single policy engine; this plugin only
+ * `tools/post-execute` → post-tool (ML lint + grant finalize + baseline), and
+ * `agent/turn-stopping` → audit-intent. VeriGuard remains the single policy engine; this plugin only
  * shapes payloads, runs the binary through the Host subprocess seam, and turns
  * exit codes into Harness decisions.
  *
@@ -24,7 +24,6 @@ import {
   parseDecision,
   runVeriguard,
   sessionWorkingDirectory,
-  touchesPython,
   veriguardArgs,
 } from './lib/veriguard.js'
 
@@ -301,15 +300,18 @@ export function apply(ctx, rawConfig) {
     if (project === null) return next()
     if (exec.signal?.aborted === true) return next()
     const toolInput = absolutizeToolInput(exec.arguments, project.cwd)
-    if (!touchesPython(toolInput)) return next()
+    // post-tool is a superset of post-ml-lint: it also finalizes single-shot
+    // grants and updates the approved baseline. The binary itself decides when
+    // the Python linter applies (`.py` targets only).
     const payload = buildHookPayload({
       sessionId: exec.agent?.id,
       cwd: project.cwd,
       eventName: 'PostToolUse',
       toolName: exec.name,
       toolInput,
+      toolResponse: result.value === undefined ? undefined : { value: result.value },
     })
-    const run = await runHook('post-ml-lint', payload, project, config.postToolTimeoutMs, exec.signal)
+    const run = await runHook('post-tool', payload, project, config.postToolTimeoutMs, exec.signal)
     if (run.aborted) return next()
     const decision = decisionOf(run)
     if (decision.kind === 'block') {

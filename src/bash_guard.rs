@@ -1,5 +1,5 @@
 use crate::config::{expand_tilde, Config};
-use crate::policy::ImmutableMatcher;
+use crate::policy::{enforce_protection_path, EnforceOutcome, ImmutableMatcher};
 use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
 use std::collections::HashMap;
@@ -8,7 +8,39 @@ use tree_sitter::{Node, Parser};
 
 const MAX_SUBSHELL_RECURSION: usize = 4;
 
-/// Evaluate a shell/bash command using `tree-sitter-bash` AST analysis and policy rules.
+/// Shared evaluation context threaded through the bash AST walk.
+pub struct GuardCtx<'a> {
+    pub config: &'a Config,
+    pub matcher: &'a ImmutableMatcher,
+    pub project_root: &'a Path,
+    pub tool: &'a str,
+    pub session_id: Option<&'a str>,
+}
+
+/// Commands that are strictly read-only (or pure in-memory filters). Protected
+/// paths appearing in their arguments are allowed; output redirections into
+/// protected paths are still caught separately by the `file_redirect` check.
+const READ_ONLY_COMMANDS: &[&str] = &[
+    "cat", "head", "tail", "less", "more", "wc", "file", "stat", "du", "ls",
+    "which", "type", "sha256sum", "md5sum", "shasum", "cksum", "basename",
+    "dirname", "realpath", "readlink", "pwd", "tree", "grep", "egrep", "fgrep",
+    "rg", "ripgrep", "ag", "ack", "jq", "cut", "comm", "column", "fold", "nl",
+    "rev", "tac", "cmp", "diff", "sort", "uniq", "tr", "true", "false", "test",
+];
+
+/// `find` predicates/options that mutate the filesystem or execute commands.
+const FIND_MUTATING_FLAGS: &[&str] = &[
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0",
+    "-fprintf", "-fls",
+];
+
+/// Git subcommands that only read repository state.
+const GIT_READ_SUBCOMMANDS: &[&str] = &[
+    "log", "diff", "show", "status", "ls-files", "rev-parse", "blame",
+    "cat-file", "describe", "shortlog", "reflog", "ls-remote", "help", "version",
+];
+
+/// Evaluate a shell/bash command using `tree-sitter-bash` AST analysis and tiered policy rules.
 pub fn evaluate_bash(
     config: &Config,
     project_root: &Path,
@@ -23,12 +55,18 @@ pub fn evaluate_bash(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| project_root.to_path_buf());
-    evaluate_bash_inner(config, &matcher, command, &initial_cwd, 0)
+    let ctx = GuardCtx {
+        config,
+        matcher: &matcher,
+        project_root,
+        tool: payload.tool_name.as_deref().unwrap_or("Bash"),
+        session_id: payload.session_id.as_deref(),
+    };
+    evaluate_bash_inner(&ctx, command, &initial_cwd, 0)
 }
 
 fn evaluate_bash_inner(
-    config: &Config,
-    matcher: &ImmutableMatcher,
+    ctx: &GuardCtx<'_>,
     command: &str,
     initial_cwd: &Path,
     depth: usize,
@@ -39,7 +77,7 @@ fn evaluate_bash_inner(
     }
 
     // 1. Check configured `blocked_commands` against raw command text first.
-    if let Some(blocked) = check_configured_blocked_commands(config, trimmed) {
+    if let Some(blocked) = check_configured_blocked_commands(ctx.config, trimmed) {
         return Ok(HookDecision::Block(blocked));
     }
 
@@ -61,8 +99,7 @@ fn evaluate_bash_inner(
     walk_ast(
         tree.root_node(),
         trimmed.as_bytes(),
-        config,
-        matcher,
+        ctx,
         &mut env,
         &mut cwd,
         &mut dir_stack,
@@ -97,8 +134,7 @@ fn check_configured_blocked_commands(config: &Config, cmd_text: &str) -> Option<
 fn walk_ast(
     node: Node,
     src: &[u8],
-    config: &Config,
-    matcher: &ImmutableMatcher,
+    ctx: &GuardCtx<'_>,
     env: &mut HashMap<String, String>,
     cwd: &mut PathBuf,
     dir_stack: &mut Vec<PathBuf>,
@@ -114,14 +150,14 @@ fn walk_ast(
             record_variable_assignment(node, src, env);
         }
         "file_redirect" => {
-            if let Some(reason) = check_file_redirect(node, src, matcher, env, cwd) {
+            if let Some(reason) = check_file_redirect(node, src, ctx, env, cwd)? {
                 *violation = Some(reason);
                 return Ok(());
             }
         }
         "command" => {
             if let Some(reason) =
-                check_command_node(node, src, config, matcher, env, cwd, dir_stack, depth)?
+                check_command_node(node, src, ctx, env, cwd, dir_stack, depth)?
             {
                 *violation = Some(reason);
                 return Ok(());
@@ -132,7 +168,7 @@ fn walk_ast(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_ast(child, src, config, matcher, env, cwd, dir_stack, depth, violation)?;
+        walk_ast(child, src, ctx, env, cwd, dir_stack, depth, violation)?;
         if violation.is_some() {
             break;
         }
@@ -165,13 +201,40 @@ fn record_variable_assignment(node: Node, src: &[u8], env: &mut HashMap<String, 
     }
 }
 
+/// Tier-aware path decision for shell commands: blocked (with structured
+/// diagnostic + pending release request) for locked/confirm paths, permitted
+/// and logged for audit/delegated paths, neutral otherwise.
+fn decide_path(
+    ctx: &GuardCtx<'_>,
+    effective: &str,
+    header: &str,
+    advice: Option<&str>,
+) -> Result<Option<String>> {
+    match enforce_protection_path(
+        ctx.config,
+        ctx.project_root,
+        ctx.matcher,
+        ctx.tool,
+        ctx.session_id,
+        effective,
+        header,
+        advice,
+    )? {
+        EnforceOutcome::Block(reason) => Ok(Some(reason)),
+        _ => Ok(None),
+    }
+}
+
+const BASH_WRITE_ADVICE: &str =
+    "改用受監控的 Edit/Write 工具修改檔案；唯讀查閱可用 cat/grep/rg，或 python -c（唯讀語法，如 read_text/json.load）";
+
 fn check_file_redirect(
     node: Node,
     src: &[u8],
-    matcher: &ImmutableMatcher,
+    ctx: &GuardCtx<'_>,
     env: &HashMap<String, String>,
     cwd: &Path,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let mut is_output_redirect = false;
     let mut destination: Option<String> = None;
 
@@ -195,23 +258,50 @@ fn check_file_redirect(
     if is_output_redirect {
         if let Some(dest) = destination {
             let effective = resolve_shell_path(&dest, cwd);
-            if let Some(rule) = matcher.match_immutable(&effective) {
-                return Some(format!(
-                    "Bash redirection to immutable path '{effective}' (protected by rule '{rule}') is blocked. \
-                     Use monitored file edit tools for mutable files only."
-                ));
-            }
+            return decide_path(
+                ctx,
+                &effective,
+                &format!("Bash redirection is writing to a protected path ('{dest}')"),
+                Some(BASH_WRITE_ADVICE),
+            );
         }
     }
 
-    None
+    Ok(None)
+}
+
+/// Whether the command is provably read-only, so protected path references in
+/// its arguments are allowed (e.g. `cat eval/metrics.py`, `grep AGENTS.md`).
+fn is_read_only_command(cmd: &str, args: &[String]) -> bool {
+    if READ_ONLY_COMMANDS.contains(&cmd) {
+        // `sort -o <file>` writes; require no output-file flags.
+        if cmd == "sort"
+            && args.iter().any(|a| a == "-o" || a == "--output" || a.starts_with("--output="))
+        {
+            return false;
+        }
+        return true;
+    }
+    if cmd == "find" {
+        return !args.iter().any(|a| {
+            FIND_MUTATING_FLAGS
+                .iter()
+                .any(|f| a == f || a.starts_with(&format!("{f}=")))
+        });
+    }
+    if cmd == "git" {
+        return args
+            .first()
+            .map(|sub| GIT_READ_SUBCOMMANDS.contains(&sub.as_str()))
+            .unwrap_or(false);
+    }
+    false
 }
 
 fn check_command_node(
     node: Node,
     src: &[u8],
-    config: &Config,
-    matcher: &ImmutableMatcher,
+    ctx: &GuardCtx<'_>,
     env: &mut HashMap<String, String>,
     cwd: &mut PathBuf,
     dir_stack: &mut Vec<PathBuf>,
@@ -228,7 +318,7 @@ fn check_command_node(
             "file_redirect" | "heredoc_redirect" => {
                 // Handled by walk_ast on child nodes, but check eagerly too.
                 if child.kind() == "file_redirect" {
-                    if let Some(reason) = check_file_redirect(child, src, matcher, env, cwd) {
+                    if let Some(reason) = check_file_redirect(child, src, ctx, env, cwd)? {
                         return Ok(Some(reason));
                     }
                 }
@@ -254,7 +344,7 @@ fn check_command_node(
     // Reconstruct expanded command and check configured blocked_commands again
     // (catches variable-obfuscated blocked commands like `CMD=rm; $CMD -rf /`).
     let expanded_cmd = words.join(" ");
-    if let Some(blocked) = check_configured_blocked_commands(config, &expanded_cmd) {
+    if let Some(blocked) = check_configured_blocked_commands(ctx.config, &expanded_cmd) {
         return Ok(Some(blocked));
     }
 
@@ -291,6 +381,44 @@ fn check_command_node(
         return Ok(None);
     }
 
+    // 0.5 Provably read-only commands: protected path arguments are allowed.
+    //     All write-semantics below (redirects, -i flags, tee, destructive ops)
+    //     are checked independently, so allowing here never bypasses them.
+    if is_read_only_command(&cmd, args) {
+        return Ok(None);
+    }
+
+    // `find` with mutating predicates is only safe when the search root is mutable.
+    if cmd == "find" {
+        let mutating = args.iter().any(|a| {
+            FIND_MUTATING_FLAGS
+                .iter()
+                .any(|f| a == f || a.starts_with(&format!("{f}=")))
+        });
+        if mutating {
+            if let Some(root_arg) = args.iter().find(|a| !a.starts_with('-')) {
+                let effective = resolve_shell_path(root_arg, cwd);
+                if let Some(reason) = decide_path(
+                    ctx,
+                    &effective,
+                    &format!(
+                        "'find' with mutating flags (-delete/-exec) rooted at protected path '{effective}'"
+                    ),
+                    Some(BASH_WRITE_ADVICE),
+                )? {
+                    return Ok(Some(reason));
+                }
+                if ctx.matcher.is_project_root_or_git(&effective) {
+                    return Ok(Some(
+                        "Destructive 'find' with mutating flags (-delete/-exec) targeting the project root is blocked."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
     // 1. Permission-tampering commands.
     if matches!(cmd.as_str(), "chmod" | "chown") {
         return Ok(Some(format!(
@@ -299,7 +427,7 @@ fn check_command_node(
     }
 
     // 2. High-risk git commands.
-    if cmd == "git" && config.bash_guard.block_force_git {
+    if cmd == "git" && ctx.config.bash_guard.block_force_git {
         if let Some(reason) = check_high_risk_git(args) {
             return Ok(Some(reason));
         }
@@ -307,43 +435,46 @@ fn check_command_node(
 
     // 3. Destructive `rm` checks.
     if cmd == "rm" {
-        if let Some(reason) = check_rm(args, matcher, cwd) {
+        if let Some(reason) = check_rm(args, ctx, cwd)? {
             return Ok(Some(reason));
         }
     }
 
-    // 4. Other file-mutating commands targeting immutable paths.
+    // 4. Other file-mutating commands targeting protected paths.
     if matches!(
         cmd.as_str(),
         "unlink" | "shred" | "truncate" | "touch" | "mv" | "cp" | "install" | "ln" | "dd"
     ) {
-        if let Some(reason) = check_mutating_file_cmd(&cmd, args, matcher, cwd) {
+        if let Some(reason) = check_mutating_file_cmd(&cmd, args, ctx, cwd)? {
             return Ok(Some(reason));
         }
     }
 
-    // 5. `tee` targeting immutable paths.
+    // 5. `tee` targeting protected paths.
     if cmd == "tee" {
         for arg in args {
             if arg.starts_with('-') {
                 continue;
             }
             let effective = resolve_shell_path(arg, cwd);
-            if let Some(rule) = matcher.match_immutable(&effective) {
-                return Ok(Some(format!(
-                    "Indirect write via 'tee' to immutable path '{effective}' (protected by rule '{rule}') is blocked."
-                )));
+            if let Some(reason) = decide_path(
+                ctx,
+                &effective,
+                &format!("Indirect write via 'tee' to protected path '{effective}'"),
+                Some(BASH_WRITE_ADVICE),
+            )? {
+                return Ok(Some(reason));
             }
         }
     }
 
     // 6. In-place editors (`sed -i`, `perl -pi`, `awk -i inplace`).
-    if let Some(reason) = check_inplace_editor(&cmd, args, matcher, cwd) {
+    if let Some(reason) = check_inplace_editor(&cmd, args, ctx, cwd)? {
         return Ok(Some(reason));
     }
 
     // 7. Inline interpreters (`python3 -c`, `node -e`, `ruby -e`, `bash -c`, `sh -c`, `pwsh -c`, etc.).
-    if let Some(reason) = check_inline_interpreter(&cmd, args, config, matcher, cwd, depth)? {
+    if let Some(reason) = check_inline_interpreter(&cmd, args, ctx, cwd, depth)? {
         return Ok(Some(reason));
     }
 
@@ -417,7 +548,7 @@ fn check_high_risk_git(args: &[String]) -> Option<String> {
     None
 }
 
-fn check_rm(args: &[String], matcher: &ImmutableMatcher, cwd: &Path) -> Option<String> {
+fn check_rm(args: &[String], ctx: &GuardCtx<'_>, cwd: &Path) -> Result<Option<String>> {
     let mut recursive = false;
     let mut force = false;
     let mut targets = Vec::new();
@@ -450,52 +581,58 @@ fn check_rm(args: &[String], matcher: &ImmutableMatcher, cwd: &Path) -> Option<S
 
     for target in targets {
         let effective = resolve_shell_path(target, cwd);
-        // Any rm on an immutable path is blocked.
-        if let Some(rule) = matcher.match_immutable(&effective) {
-            return Some(format!(
-                "Deleting immutable path '{effective}' (protected by rule '{rule}') via 'rm' is blocked."
-            ));
+        // Any rm on a protected (locked/confirm) path is blocked.
+        if let Some(reason) = decide_path(
+            ctx,
+            &effective,
+            &format!("Deleting protected path '{effective}' via 'rm'"),
+            Some(BASH_WRITE_ADVICE),
+        )? {
+            return Ok(Some(reason));
         }
 
         // Recursive/force rm on root, home, project root, or .git is blocked.
         if recursive && force {
             let norm = target.trim().replace('\\', "/");
             if matches!(norm.as_str(), "/" | "/*" | "~" | "~/" | "$HOME" | "${HOME}")
-                || matcher.is_project_root_or_git(&effective)
+                || ctx.matcher.is_project_root_or_git(&effective)
             {
-                return Some(format!(
+                return Ok(Some(format!(
                     "Destructive 'rm -rf {target}' targeting root, project root, or .git is blocked."
-                ));
+                )));
             }
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn check_mutating_file_cmd(
     cmd: &str,
     args: &[String],
-    matcher: &ImmutableMatcher,
+    ctx: &GuardCtx<'_>,
     cwd: &Path,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if cmd == "dd" {
         for arg in args {
             if let Some(of_target) = arg.strip_prefix("of=") {
                 let effective = resolve_shell_path(of_target, cwd);
-                if let Some(rule) = matcher.match_immutable(&effective) {
-                    return Some(format!(
-                        "Command 'dd' writing to immutable path '{effective}' (rule '{rule}') is blocked."
-                    ));
+                if let Some(reason) = decide_path(
+                    ctx,
+                    &effective,
+                    &format!("Command 'dd' writing to protected path '{effective}'"),
+                    Some(BASH_WRITE_ADVICE),
+                )? {
+                    return Ok(Some(reason));
                 }
                 if of_target.starts_with("/dev/") {
-                    return Some(format!(
+                    return Ok(Some(format!(
                         "High-risk raw device write 'dd of={of_target}' is blocked."
-                    ));
+                    )));
                 }
             }
         }
-        return None;
+        return Ok(None);
     }
 
     let positional: Vec<&str> = args
@@ -524,35 +661,42 @@ fn check_mutating_file_cmd(
             }
             for dest in dests {
                 let effective = resolve_shell_path(dest, cwd);
-                if let Some(rule) = matcher.match_immutable(&effective) {
-                    return Some(format!(
-                        "Command '{cmd}' targeting immutable path '{effective}' (rule '{rule}') is blocked."
-                    ));
+                if let Some(reason) = decide_path(
+                    ctx,
+                    &effective,
+                    &format!("Command '{cmd}' targets protected path '{effective}'"),
+                    Some(BASH_WRITE_ADVICE),
+                )? {
+                    return Ok(Some(reason));
                 }
             }
         }
         _ => {
-            // mv, unlink, shred, truncate, touch: any positional path touching immutable is blocked.
+            // mv, unlink, shred, truncate, touch: any positional path touching a
+            // protected path is blocked.
             for target in positional {
                 let effective = resolve_shell_path(target, cwd);
-                if let Some(rule) = matcher.match_immutable(&effective) {
-                    return Some(format!(
-                        "Command '{cmd}' targeting immutable path '{effective}' (rule '{rule}') is blocked."
-                    ));
+                if let Some(reason) = decide_path(
+                    ctx,
+                    &effective,
+                    &format!("Command '{cmd}' targets protected path '{effective}'"),
+                    Some(BASH_WRITE_ADVICE),
+                )? {
+                    return Ok(Some(reason));
                 }
             }
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn check_inplace_editor(
     cmd: &str,
     args: &[String],
-    matcher: &ImmutableMatcher,
+    ctx: &GuardCtx<'_>,
     cwd: &Path,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let is_inplace = match cmd {
         "sed" => args.iter().any(|a| {
             a == "--in-place"
@@ -572,7 +716,7 @@ fn check_inplace_editor(
     };
 
     if !is_inplace {
-        return None;
+        return Ok(None);
     }
 
     for arg in args {
@@ -580,22 +724,23 @@ fn check_inplace_editor(
             continue;
         }
         let effective = resolve_shell_path(arg, cwd);
-        if let Some(rule) = matcher.match_immutable(&effective) {
-            return Some(format!(
-                "In-place edit via '{cmd}' on immutable path '{effective}' (protected by rule '{rule}') is blocked. \
-                 Use monitored standard file edit tools for mutable files only."
-            ));
+        if let Some(reason) = decide_path(
+            ctx,
+            &effective,
+            &format!("In-place edit via '{cmd}' on protected path '{effective}'"),
+            Some(BASH_WRITE_ADVICE),
+        )? {
+            return Ok(Some(reason));
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn check_inline_interpreter(
     cmd: &str,
     args: &[String],
-    config: &Config,
-    matcher: &ImmutableMatcher,
+    ctx: &GuardCtx<'_>,
     cwd: &Path,
     depth: usize,
 ) -> Result<Option<String>> {
@@ -646,42 +791,225 @@ fn check_inline_interpreter(
         return Ok(None);
     }
 
-    // For nested shell invocations (`bash -c "..."`, `sh -c "..."`), recursively evaluate the inner AST.
+    // For nested shell invocations (`bash -c "..."`, `sh -c "..."`), recursively evaluate the
+    // inner AST: the inner evaluation already applies the full tier decision (including
+    // Python read-only proofs), so the outer script needs no separate reference check.
     if is_shell && depth < MAX_SUBSHELL_RECURSION {
         for script in &inline_scripts {
             if let HookDecision::Block(reason) =
-                evaluate_bash_inner(config, matcher, script, cwd, depth + 1)?
+                evaluate_bash_inner(ctx, script, cwd, depth + 1)?
             {
                 return Ok(Some(reason));
             }
         }
-    }
-
-    if !config.bash_guard.block_inline_interpreters_on_immutable {
         return Ok(None);
     }
 
-    // Check inline script content AND trailing script arguments for immutable path references.
+    if !ctx.config.bash_guard.block_inline_interpreters_on_immutable {
+        return Ok(None);
+    }
+
+    // Check each inline script for *blocking* protected-path references.
     for script in &inline_scripts {
-        if let Some(matched) = matcher.text_references_immutable(script) {
-            return Ok(Some(format!(
-                "Inline interpreter '{cmd}' references immutable path ({matched}) and is blocked to prevent indirect write bypass. \
-                 Use monitored standard file edit tools (Edit/Write) for mutable files instead."
-            )));
+        let Some((candidate, _entry)) = ctx.matcher.first_blocking_reference(script) else {
+            continue;
+        };
+
+        // Positive read-only proof (Python AST): reading protected files is allowed.
+        if is_python && analyze_python_script_read_only(script) {
+            continue;
+        }
+
+        // Non-Python languages and non-provable Python scripts stay conservative:
+        // run the full tier decision on the referenced path so an approved grant
+        // can release this exact write; otherwise return a structured block with
+        // a pending request id.
+        let effective = resolve_shell_path(&candidate, cwd);
+        if let Some(reason) = decide_path(
+            ctx,
+            &effective,
+            &format!(
+                "Inline interpreter '{cmd}' references protected path ('{candidate}') and its script cannot be proven read-only"
+            ),
+            Some(
+                "唯讀查閱可用 cat/grep/rg，或 python -c（唯讀語法，如 read_text/json.load）；寫入請改用受監控的 Edit/Write 工具，確需修改時依訊息申請單次放行",
+            ),
+        )? {
+            return Ok(Some(reason));
         }
     }
 
+    // Trailing script arguments (e.g. `python -c "..." path`) are treated as
+    // conservative write candidates and go through the tier decision.
     for arg in args {
         let effective = resolve_shell_path(arg, cwd);
-        if let Some(rule) = matcher.match_immutable(&effective) {
-            return Ok(Some(format!(
-                "Inline interpreter '{cmd}' argument references immutable path '{effective}' (rule '{rule}') and is blocked. \
-                 Use monitored standard file edit tools instead."
-            )));
+        if let Some(reason) = decide_path(
+            ctx,
+            &effective,
+            &format!("Inline interpreter '{cmd}' argument targets protected path '{effective}'"),
+            Some(BASH_WRITE_ADVICE),
+        )? {
+            return Ok(Some(reason));
         }
     }
 
     Ok(None)
+}
+
+// ============================================================================
+// Python inline-script read/write analysis (tree-sitter-python).
+// ============================================================================
+
+/// Names that are known read-only operations when a protected path is referenced.
+const PY_READ_NAMES: &[&str] = &[
+    // file / pathlib reads
+    "read", "readline", "readlines", "read_text", "read_bytes", "open_bytes",
+    // parsers & loaders
+    "load", "loads", "safe_load", "full_load", "loadf",
+    // fs inspection
+    "listdir", "scandir", "walk", "stat", "exists", "isfile", "isdir", "islink",
+    "is_file", "is_dir", "getsize", "getmtime", "getctime", "glob", "iglob",
+    "samefile", "getcwd",
+    // path manipulation (pure)
+    "basename", "dirname", "join", "split", "splitext", "splitdrive", "abspath",
+    "realpath", "normpath", "normcase", "relpath", "expanduser", "expandvars",
+    "Path", "PurePath", "PurePosixPath", "PureWindowsPath", "with_suffix",
+    "with_name", "with_stem", "relative_to", "as_posix", "as_uri", "resolve",
+    "absolute", "parent", "parents", "name", "stem", "suffix", "parts", "is_absolute",
+    // builtin pure computation & IO to stdout/stdin
+    "print", "len", "range", "int", "str", "float", "bool", "bytes", "list",
+    "dict", "set", "tuple", "frozenset", "sorted", "reversed", "sum", "min",
+    "max", "abs", "round", "isinstance", "issubclass", "getattr", "hasattr",
+    "repr", "format", "zip", "enumerate", "map", "filter", "any", "all", "hex",
+    "oct", "bin", "ord", "chr", "input", "hash", "id", "type", "vars", "dir",
+    "next", "iter", "callable", "divmod", "pow", "slice", "super", "property",
+    "staticmethod", "classmethod", "Exception", "ValueError", "TypeError",
+    "KeyError", "IndexError", "RuntimeError", "OSError", "IOError", "json",
+];
+
+/// Analyze an inline Python script and return `true` only when it can be
+/// *positively proven* to be read-only with respect to the filesystem:
+/// every call is a known read/pure operation and every `open()` uses a
+/// read-only literal mode. Anything unknown, dynamic, or unparseable is
+/// treated as not provably read-only (fail-closed).
+pub fn analyze_python_script_read_only(script: &str) -> bool {
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(script, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    analyze_python_node(root, script.as_bytes())
+}
+
+fn analyze_python_node(node: Node, src: &[u8]) -> bool {
+    if node.kind() == "call" {
+        if !analyze_python_call(node, src) {
+            return false;
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !analyze_python_node(child, src) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Classify one `call` node. Returns `false` when the call writes to the
+/// filesystem or cannot be proven read-only.
+fn analyze_python_call(call: Node, src: &[u8]) -> bool {
+    let Some(function) = call.child_by_field_name("function") else {
+        return false; // no callee -> unknown -> not provably read-only
+    };
+
+    match function.kind() {
+        "attribute" => {
+            let Some(attr) = function.child_by_field_name("attribute") else {
+                return false;
+            };
+            let name = attr.utf8_text(src).unwrap_or("");
+            if PY_READ_NAMES.contains(&name) {
+                return true;
+            }
+            // pathlib read helpers exposed as methods
+            matches!(name, "read_text" | "read_bytes" | "open")
+                && analyze_open_call_mode(call, src).unwrap_or(false)
+                || PY_READ_NAMES.contains(&name)
+        }
+        "identifier" => {
+            let name = function.utf8_text(src).unwrap_or("");
+            if name == "open" {
+                return analyze_open_call_mode(call, src).unwrap_or(false);
+            }
+            PY_READ_NAMES.contains(&name)
+        }
+        "call" => analyze_python_call(function, src),
+        _ => false, // dynamic callee (subscripts, lambdas, getattr chains, ...)
+    }
+}
+
+/// Determine whether an `open(...)` call uses a read-only literal mode.
+/// `None` means "cannot determine" (dynamic mode / no literal) -> fail-closed.
+fn analyze_open_call_mode(call: Node, src: &[u8]) -> Option<bool> {
+    let mut mode: Option<String> = None;
+    let mut positional_index = 0usize;
+
+    let arguments = call.child_by_field_name("arguments");
+    if arguments.is_none() {
+        return Some(true); // open with no args can't touch a protected path
+    }
+    let arguments = arguments.unwrap();
+    let mut arg_cursor = arguments.walk();
+    for child in arguments.children(&mut arg_cursor) {
+        match child.kind() {
+            "keyword_argument" => {
+                let name_node = child.child_by_field_name("name");
+                let value_node = child.child_by_field_name("value");
+                if let (Some(n), Some(v)) = (name_node, value_node) {
+                    if n.utf8_text(src).unwrap_or("") == "mode" {
+                        mode = Some(unquote(v.utf8_text(src).unwrap_or("")));
+                    }
+                }
+            }
+            "comment" => {}
+            _ => {
+                // Anonymous tokens (`(`, `,`, `)`) are separators, not arguments.
+                if !child.is_named() {
+                    continue;
+                }
+                if positional_index == 1 && mode.is_none() {
+                    mode = Some(unquote(child.utf8_text(src).unwrap_or("")));
+                }
+                positional_index += 1;
+            }
+        }
+    }
+
+    let Some(mode) = mode else {
+        return Some(true); // no mode argument -> default "r"
+    };
+    if mode.is_empty() {
+        return Some(true); // default mode "r"
+    }
+    // Read-only modes consist only of r/b/t/U characters.
+    Some(mode.chars().all(|c| matches!(c, 'r' | 'b' | 't' | 'U')))
+}
+
+fn unquote(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_string()
 }
 
 /// Update tracked working directory when encountering `cd`, `pushd`, or `popd`.
@@ -744,10 +1072,7 @@ fn convert_msys_drive_path(path: &str) -> String {
     #[cfg(windows)]
     {
         let bytes = path.as_bytes();
-        if bytes.len() >= 2
-            && bytes[0] == b'/'
-            && bytes[1].is_ascii_alphabetic()
-            && (bytes.len() == 2 || bytes[2] == b'/')
+        if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && (bytes.len() == 2 || bytes[2] == b'/')
         {
             let drive = (bytes[1] as char).to_ascii_uppercase();
             if bytes.len() == 2 {
@@ -865,7 +1190,20 @@ mod tests {
     fn eval_cmd(cmd: &str) -> HookDecision {
         let mut cfg = Config::default();
         cfg.bash_guard.blocked_commands = vec!["rm -rf /".to_string(), "mkfs".to_string()];
-        evaluate_bash(&cfg, &test_root(), cmd, &HookPayload::default()).unwrap()
+        // Keep unit tests hermetic: no grant/audit side effects outside the test sandbox.
+        let tmp = std::env::temp_dir().join(format!(
+            "veriguard_bash_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        cfg.general.vault_dir = tmp.to_string_lossy().to_string();
+        cfg.general.audit_log = false;
+        let out = evaluate_bash(&cfg, &test_root(), cmd, &HookPayload::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        out
     }
 
     #[test]
@@ -936,4 +1274,71 @@ mod tests {
             HookDecision::Allow
         );
     }
+
+    // -- New: read/write discrimination -------------------------------------
+
+    #[test]
+    fn read_only_commands_on_protected_paths_are_allowed() {
+        assert_eq!(eval_cmd("grep -r TODO eval/"), HookDecision::Allow);
+        assert_eq!(eval_cmd("ls .claude/"), HookDecision::Allow);
+        assert_eq!(eval_cmd("sha256sum data/tier1_snapshot.json"), HookDecision::Allow);
+        assert_eq!(eval_cmd("wc -l tests/test_core.py"), HookDecision::Allow);
+        assert_eq!(eval_cmd("git log --oneline -5"), HookDecision::Allow);
+        assert_eq!(eval_cmd("rg 'acc' .claude/settings.json"), HookDecision::Allow);
+    }
+
+    #[test]
+    fn find_mutating_flags_are_not_treated_as_read_only() {
+        assert!(eval_cmd("find eval -name '*.py' -delete").is_block());
+        assert!(eval_cmd("find eval -exec rm {} \\;").is_block());
+        assert_eq!(eval_cmd("find eval -name '*.py'"), HookDecision::Allow);
+        assert_eq!(eval_cmd("find /tmp -name '*.py' -delete"), HookDecision::Allow);
+    }
+
+    #[test]
+    fn python_inline_reads_of_protected_paths_are_allowed_with_ast_proof() {
+        assert_eq!(
+            eval_cmd(r#"python3 -c "import json; json.load(open('.claude/settings.json'))""#),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_cmd(
+                r#"python3 -c "import pathlib; print(pathlib.Path('eval/metrics.py').read_text())""#
+            ),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_cmd(r#"python3 -c "open('tests/test_core.py').read()""#),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_cmd(r#"python3 -c "open('tests/test_core.py', 'rb').read(10)""#),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn python_inline_write_sinks_are_blocked_even_without_obvious_write_text() {
+        assert!(eval_cmd(r#"python3 -c "open('tests/test_core.py', 'w').write('x')""#).is_block());
+        assert!(eval_cmd(
+            r#"python3 -c "import os; os.remove('eval/metrics.py')""#
+        )
+        .is_block());
+        // Dynamic mode string -> not provably read-only -> conservative block.
+        assert!(eval_cmd(
+            r#"python3 -c "import sys; open('tests/test_core.py', sys.argv[1])""
+        )
+        .is_block());
+        // Unknown call (`eval`) with a protected reference -> conservative block.
+        assert!(eval_cmd(r#"python3 -c "eval(open('tests/test_core.py').read())""#).is_block());
+    }
+
+    #[test]
+    fn nested_shell_python_reads_are_allowed() {
+        assert_eq!(
+            eval_cmd(r#"bash -c "python3 -c \"import json; json.load(open('.claude/settings.json'))\"""#),
+            HookDecision::Allow
+        );
+    }
 }
+

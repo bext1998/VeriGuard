@@ -904,3 +904,29 @@ span code {
   gap: 0.15rem;
   font-size: 0.84rem;
 }
+
+/* ── 保護與放行 ─────────────────────────────────────────────── */
+.protection-entry-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.protection-entry-list li[data-tier='locked'] {
+  color: var(--destructive);
+}
+
+.protection-entry-list li[data-tier='confirm'] {
+  color: var(--warn);
+}
+
+.grant-item {
+  cursor: pointer;
+}
+
+.grant-item.is-selected {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}

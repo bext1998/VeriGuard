@@ -3,7 +3,6 @@ use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -28,11 +27,13 @@ pub struct LintFinding {
 }
 
 /// Compute a deterministic SHA-256 hex digest for a project root directory.
+///
+/// Delegates to the vault's canonical implementation so all modules (vault,
+/// grants, baseline, audit log, session activity markers) address the same
+/// per-project directory; the previous local variant diverged on Windows
+/// case/separator normalization and split one project across two vault dirs.
 pub fn project_hash(project_root: &Path) -> String {
-    let canonical = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.to_string_lossy().as_bytes());
-    hex::encode(hasher.finalize())
+    crate::vault::project_hash(project_root)
 }
 
 /// Sanitize a session identifier for safe use as a filename.

@@ -66,7 +66,9 @@ async function findAuditLog() {
     for (const projectDir of readdirSync(project.vault)) {
       const auditDir = join(project.vault, projectDir, 'audit')
       if (!existsSync(auditDir)) continue
-      const name = readdirSync(auditDir).find(entry => entry.endsWith('.jsonl'))
+      // `audit.jsonl` is VeriGuard's own system event log; the ML linter
+      // findings live in `<session_id>.jsonl`.
+      const name = readdirSync(auditDir).find(entry => entry.endsWith('.jsonl') && entry !== 'audit.jsonl')
       if (name !== undefined) return join(auditDir, name)
     }
     await new Promise(resolve => setTimeout(resolve, 50))
@@ -98,7 +100,7 @@ test('pre-tool blocks a direct edit to an immutable path', async () => {
     },
   })
   assert.equal(result.exitCode, 2)
-  assert.match(result.stderr, /immutable path/i)
+  assert.match(result.stderr, /protected path/i)
   assert.match(result.stderr, /VeriGuard BLOCK/i)
   assert.equal(snapshotCount(), before, 'a blocked write must not snapshot')
 })
@@ -136,12 +138,12 @@ test('vault log reports the snapshot for human recovery', async () => {
   assert.match(result.stdout, /src\/train\.py|src\\train\.py/)
 })
 
-test('post-ml-lint warns about detach and persists the finding', async () => {
+test('post-tool warns about detach and persists the finding', async () => {
   writeFileSync(
     join(project.root, 'src', 'train.py'),
     'import torch\n\n@torch.no_grad()\ndef train_step(model, x):\n    y = model(x)\n    return y.detach().sum()\n',
   )
-  const result = await runHook('post-ml-lint', {
+  const result = await runHook('post-tool', {
     session_id: sessionId,
     hook_event_name: 'PostToolUse',
     cwd: project.root,

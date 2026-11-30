@@ -588,6 +588,18 @@ fn store_cas_object(objects_dir: &Path, bytes: &[u8]) -> Result<String> {
     Ok(hash)
 }
 
+/// Public wrapper around the CAS object store used by the baseline module:
+/// stores `bytes` under `<vault>/<project>/objects/<sha256>` and returns the hash.
+pub fn store_cas_object_pub(
+    config: &Config,
+    project_root: &Path,
+    bytes: &[u8],
+) -> Result<String> {
+    let objects_dir = project_vault_dir(config, project_root).join("objects");
+    fs::create_dir_all(&objects_dir)?;
+    store_cas_object(&objects_dir, bytes)
+}
+
 fn write_snapshot(
     snapshots_dir: &Path,
     session_id: &str,

@@ -21,7 +21,7 @@ Two settings broaden that scope to every session in the profile: a non-empty `pr
 | --- | --- | --- |
 | Session agent created (`agent/created`) | `session-init` | Captures a baseline vault snapshot for root agents. A failure is logged and reported to the model, but does not erase the session. Subagent sessions are skipped; their edits still get per-edit snapshots. |
 | Before a mutating tool call (`tools/pre-execute`) | `pre-tool` | Blocks edits to immutable paths, destructive shell commands, and inline-interpreter bypasses; snapshots mutable targets before the write. Relative file arguments are resolved against the session working directory first, so the checked path matches the path DSH writes. A conservative PowerShell write-cmdlet/redirection check supplements the POSIX shell parser. |
-| After a successful Python edit (`tools/post-execute`) | `post-ml-lint` | Adds static AST findings to the tool result as a warning. The edit stays applied; the warning asks the model to justify or revert the pattern. |
+| After a successful mutating tool call (`tools/post-execute`) | `post-tool` | Runs the ML AST linter (`.py` edits) and finalizes any single-shot grants: approved writes commit their new content to the baseline, with the full chain audited. The edit stays applied; linter findings are appended as a warning. |
 | Turn about to close (`agent/turn-stopping`) | `audit-intent` | On a block, steers the auditor's reason back into the turn instead of closing it, up to `maxAuditSteers` times per turn. An auditor `WARN` is recorded in the Host log and in `veriguard_status`; it does not hold the turn. |
 
 Exit code `2` is a deterministic block. A `[VeriGuard FAIL-CLOSED]` exit 2 is an internal failure, not a policy block: pre-tool still denies while `failClosed` is true, the post-edit linter reports it as a warning, and the auditor reports that it could not run instead of claiming the work was rejected. Any other non-zero exit, an unreadable binary, or a timeout is handled the same way. The post-edit linter cannot undo an edit that already happened, so its infrastructure failures are tool-result warnings rather than failures.
@@ -42,12 +42,12 @@ The Loader row accepts these fields. Every field is optional; the defaults below
 | `failClosed` | `true` | Block mutating tool calls when VeriGuard cannot run, or when the auditor cannot verify completion. |
 | `sessionInit` | `true` | Run `session-init` for new and resumed root agents. |
 | `preTool` | `true` | Run `pre-tool` before mutating tools. |
-| `mlLint` | `true` | Run `post-ml-lint` after successful edits that name a `.py` path. |
+| `mlLint` | `true` | Run `post-tool` after successful mutating tool calls (the binary runs the Python AST linter only for `.py` edits, and finalizes single-shot grants). |
 | `intentAudit` | `true` | Run `audit-intent` when a turn is about to close. It can add one judge request per turn and sends the contract, diff, latest task prompt, summary, findings, and modified Markdown to the configured provider. |
 | `maxAuditSteers` | `2` | Maximum auditor objections injected per turn. `0` audits without holding the turn. WARN verdicts and block outcomes suppressed by this cap stay in the Host log and `veriguard_status`. |
 | `sessionInitTimeoutMs` | `15000` | `session-init` bound. |
 | `preToolTimeoutMs` | `15000` | `pre-tool` and status-call bound. |
-| `postToolTimeoutMs` | `15000` | `post-ml-lint` bound. |
+| `postToolTimeoutMs` | `15000` | `post-tool` bound. |
 | `auditTimeoutMs` | `60000` | `audit-intent` bound; leave room for the auditor's HTTP timeout. |
 | `maxOutputBytes` | `65536` | Per-stream collected output cap. |
 

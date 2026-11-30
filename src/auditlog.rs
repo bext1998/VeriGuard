@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::Result;
 use crate::vault;
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -43,6 +44,19 @@ pub fn make_event(kind: &str, fields: Value) -> Value {
         }
     }
     event
+}
+
+/// Read the last `n` audit event lines (oldest first) for status displays.
+pub fn tail(config: &Config, project_root: &Path, n: usize) -> Vec<String> {
+    let path = vault::project_vault_dir(config, project_root)
+        .join("audit")
+        .join("audit.jsonl");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].iter().map(|l| l.to_string()).collect()
 }
 
 #[cfg(test)]

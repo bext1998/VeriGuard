@@ -1,28 +1,68 @@
-use crate::config::{expand_tilde, Config};
+use crate::auditlog;
+use crate::config::{expand_tilde, Config, DefaultTier, LockedGrantMode, Tier};
+use crate::grants;
 use crate::protocol::{HookDecision, HookPayload};
+use crate::vault;
 use crate::{Result, VeriGuardError};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-/// Built-in immutable patterns that are ALWAYS protected regardless of user config.
-/// Covers global & local agent configs, git hooks, and core research/eval integrity files.
-const MANDATORY_IMMUTABLE_PATTERNS: &[&str] = &[
+/// Mandatory trust-boundary floor patterns that are ALWAYS protected at the
+/// `locked` tier regardless of user config. Covers global agent config trees,
+/// local Codex hook config, git hooks, and the VeriGuard policy file itself.
+/// Project-specific rules (spec files, eval/test trees) belong in
+/// `veriguard.toml` instead, so generic templates are never forced onto
+/// projects that do not have them.
+const MANDATORY_FLOOR_PATTERNS: &[&str] = &[
     "~/.claude/**",
     "~/.codex/**",
-    ".claude/**",
-    ".codex/**",
-    "CLAUDE.md",
-    "AGENTS.md",
+    ".codex/hooks.json",
     ".git/hooks/**",
-    "RESEARCH_CONTRACT.md",
     "veriguard.toml",
-    "eval/**",
-    "tests/**",
-    "benchmarks/**",
-    "data/raw/**",
 ];
+
+/// Resolved protection tier for a matched path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedTier {
+    /// Immutable / sealed: writes blocked (optionally releasable via single-shot grant).
+    Locked,
+    /// Confirmation required: writes blocked until the user approves a single-shot grant.
+    Confirm,
+    /// Audit only: writes permitted and recorded.
+    Audit,
+    /// Handled by the project's own guard; VeriGuard does not double-block.
+    Delegated,
+}
+
+/// A compiled protection rule entry with its tier, source, and grant policy.
+#[derive(Debug, Clone)]
+pub struct ProtectionEntry {
+    pub patterns: Vec<String>,
+    pub tier: ResolvedTier,
+    pub allow_single_grant: bool,
+    pub source: String,
+    pub delegated_guard: Option<String>,
+    pub delegated_note: Option<String>,
+}
+
+impl ProtectionEntry {
+    /// Whether writes to matching paths should be blocked.
+    pub fn blocking(&self) -> bool {
+        matches!(self.tier, ResolvedTier::Locked | ResolvedTier::Confirm)
+    }
+
+    /// Human-readable tier label used in block messages, audit events, and the UI.
+    pub fn tier_label(&self) -> &'static str {
+        match self.tier {
+            ResolvedTier::Locked => "locked",
+            ResolvedTier::Confirm => "confirm",
+            ResolvedTier::Audit => "audit",
+            ResolvedTier::Delegated => "delegated",
+        }
+    }
+}
 
 /// Tool names that are strictly read-only and should never be blocked by write-path policies.
 const READ_ONLY_TOOLS: &[&str] = &[
@@ -75,26 +115,38 @@ const KNOWN_WRITE_TOOLS: &[&str] = &[
     "file_edit",
 ];
 
-/// Compiled matcher for checking paths and text references against immutable path policies.
+/// Compiled matcher for checking paths and text references against tiered
+/// protection policies (mandatory floor + user rules + delegated guards).
 pub struct ImmutableMatcher {
     project_root: PathBuf,
     project_root_canonical: Option<PathBuf>,
     home_dir: Option<PathBuf>,
     rel_set: GlobSet,
     rel_patterns: Vec<String>,
+    /// Parallel to `rel_patterns`: index of the owning `ProtectionEntry`.
+    rel_owner: Vec<usize>,
     home_set: GlobSet,
     home_patterns: Vec<String>,
+    home_owner: Vec<usize>,
     abs_set: GlobSet,
     abs_patterns: Vec<String>,
+    abs_owner: Vec<usize>,
+    /// Compiled entries in priority order (floor > delegated > rules > legacy immutable).
+    entries: Vec<ProtectionEntry>,
     allow_rel_set: GlobSet,
     allow_home_set: GlobSet,
     allow_abs_set: GlobSet,
-    /// Literal directory/file prefixes used for detecting immutable references inside inline scripts.
+    /// Literal directory/file prefixes used for detecting protected references inside inline scripts.
     reference_tokens: Vec<String>,
+    /// Parallel to `reference_tokens`: index of the owning `ProtectionEntry`.
+    reference_token_owner: Vec<usize>,
 }
 
 impl ImmutableMatcher {
-    /// Build a matcher from `Config` and `project_root`, always merging mandatory immutable paths.
+    /// Build a matcher from `Config` and `project_root`, always merging the
+    /// mandatory floor. Entries are compiled in priority order so that the
+    /// first match wins: floor > delegated guards > explicit tier rules >
+    /// legacy `[immutable].paths` (treated as locked rules).
     pub fn new(config: &Config, project_root: &Path) -> Result<Self> {
         let project_root_norm = normalize_lexical(project_root);
         let project_root_canonical = std::fs::canonicalize(project_root)
@@ -102,60 +154,164 @@ impl ImmutableMatcher {
             .map(|p| strip_verbatim_prefix(&p));
         let home_dir = dirs::home_dir().map(|p| normalize_lexical(&p));
 
-        let mut all_patterns = Vec::new();
-        let mut seen = HashSet::new();
+        let grants_allowed_globally =
+            config.protection.locked_grant_mode == LockedGrantMode::Allowed;
+        let mut entries: Vec<ProtectionEntry> = Vec::new();
 
-        for p in MANDATORY_IMMUTABLE_PATTERNS {
-            let s = (*p).to_string();
-            if seen.insert(s.clone()) {
-                all_patterns.push(s);
-            }
+        // 1. Mandatory trust-boundary floor (locked; cannot be lowered).
+        for p in MANDATORY_FLOOR_PATTERNS {
+            entries.push(ProtectionEntry {
+                patterns: vec![(*p).to_string()],
+                tier: ResolvedTier::Locked,
+                allow_single_grant: grants_allowed_globally,
+                source: "mandatory floor".to_string(),
+                delegated_guard: None,
+                delegated_note: None,
+            });
         }
+
+        // 2. Delegated guards: the project's own checks own these paths.
+        for d in &config.protection.delegated {
+            let patterns = clean_patterns(&d.paths);
+            if patterns.is_empty() {
+                continue;
+            }
+            entries.push(ProtectionEntry {
+                tier: ResolvedTier::Delegated,
+                allow_single_grant: false,
+                source: match d.guard.as_deref() {
+                    Some(g) if !g.trim().is_empty() => {
+                        format!("delegated guard: {}", g.trim())
+                    }
+                    _ => "delegated guard".to_string(),
+                },
+                delegated_guard: d.guard.clone(),
+                delegated_note: d.note.clone(),
+                patterns,
+            });
+        }
+
+        // 3. Explicit tier rules (`[[protection.rules]]`).
+        for r in &config.protection.rules {
+            let patterns = clean_patterns(&r.paths);
+            if patterns.is_empty() {
+                continue;
+            }
+            let tier = match r.tier {
+                Tier::Locked => ResolvedTier::Locked,
+                Tier::Confirm => ResolvedTier::Confirm,
+                Tier::Audit => ResolvedTier::Audit,
+            };
+            let allow_single_grant = match r.tier {
+                Tier::Locked => r.allow_single_grant.unwrap_or(grants_allowed_globally),
+                Tier::Confirm => r.allow_single_grant.unwrap_or(true),
+                Tier::Audit => false,
+            };
+            entries.push(ProtectionEntry {
+                tier,
+                allow_single_grant,
+                source: match r.note.as_deref() {
+                    Some(n) if !n.trim().is_empty() => {
+                        format!("[[protection.rules]] note: {}", n.trim())
+                    }
+                    _ => "[[protection.rules]]".to_string(),
+                },
+                delegated_guard: None,
+                delegated_note: None,
+                patterns,
+            });
+        }
+
+        // 4. Legacy `[immutable].paths`: backward-compatible locked rules.
         for p in &config.immutable.paths {
             let trimmed = p.trim().replace('\\', "/");
-            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
-                all_patterns.push(trimmed);
+            if trimmed.is_empty() {
+                continue;
             }
+            entries.push(ProtectionEntry {
+                patterns: vec![trimmed],
+                tier: ResolvedTier::Locked,
+                allow_single_grant: grants_allowed_globally,
+                source: "[immutable].paths".to_string(),
+                delegated_guard: None,
+                delegated_note: None,
+            });
         }
 
         let mut rel_builder = GlobSetBuilder::new();
         let mut rel_patterns = Vec::new();
+        let mut rel_owner = Vec::new();
         let mut home_builder = GlobSetBuilder::new();
         let mut home_patterns = Vec::new();
+        let mut home_owner = Vec::new();
         let mut abs_builder = GlobSetBuilder::new();
         let mut abs_patterns = Vec::new();
+        let mut abs_owner = Vec::new();
         let mut reference_tokens = Vec::new();
+        let mut reference_token_owner = Vec::new();
 
-        for pat in &all_patterns {
-            let clean_pat = pat.replace('\\', "/");
+        for (entry_idx, entry) in entries.iter().enumerate() {
+            for pat in &entry.patterns {
+                let clean_pat = pat.replace('\\', "/");
 
-            // Track reference tokens for inline script scanning.
-            if let Some(tok) = pattern_to_reference_token(&clean_pat) {
-                if !reference_tokens.contains(&tok) {
-                    reference_tokens.push(tok);
+                // Track reference tokens for inline script scanning.
+                if let Some(tok) = pattern_to_reference_token(&clean_pat) {
+                    if !reference_tokens.contains(&tok) {
+                        reference_tokens.push(tok);
+                        reference_token_owner.push(entry_idx);
+                    }
                 }
-            }
 
-            if let Some(home_rest) = clean_pat.strip_prefix("~/") {
-                add_glob_with_dir_variant(&mut home_builder, &mut home_patterns, home_rest, &clean_pat)?;
-                if let Some(ref home) = home_dir {
-                    let abs_pat = format!("{}/{}", to_forward_slash(home).trim_end_matches('/'), home_rest);
-                    add_glob_with_dir_variant(&mut abs_builder, &mut abs_patterns, &abs_pat, &clean_pat)?;
+                if let Some(home_rest) = clean_pat.strip_prefix("~/") {
+                    add_glob_with_dir_variant(
+                        &mut home_builder,
+                        &mut home_patterns,
+                        &mut home_owner,
+                        entry_idx,
+                        home_rest,
+                        &clean_pat,
+                    )?;
+                    if let Some(ref home) = home_dir {
+                        let abs_pat = format!(
+                            "{}/{}",
+                            to_forward_slash(home).trim_end_matches('/'),
+                            home_rest
+                        );
+                        add_glob_with_dir_variant(
+                            &mut abs_builder,
+                            &mut abs_patterns,
+                            &mut abs_owner,
+                            entry_idx,
+                            &abs_pat,
+                            &clean_pat,
+                        )?;
+                    }
+                } else if is_absolute_pattern(&clean_pat) {
+                    add_glob_with_dir_variant(
+                        &mut abs_builder,
+                        &mut abs_patterns,
+                        &mut abs_owner,
+                        entry_idx,
+                        &clean_pat,
+                        &clean_pat,
+                    )?;
+                } else {
+                    let rel_pat = clean_pat.trim_start_matches("./");
+                    add_glob_with_dir_variant(
+                        &mut rel_builder,
+                        &mut rel_patterns,
+                        &mut rel_owner,
+                        entry_idx,
+                        rel_pat,
+                        &clean_pat,
+                    )?;
                 }
-            } else if is_absolute_pattern(&clean_pat) {
-                add_glob_with_dir_variant(&mut abs_builder, &mut abs_patterns, &clean_pat, &clean_pat)?;
-            } else {
-                let rel_pat = clean_pat.trim_start_matches("./");
-                add_glob_with_dir_variant(&mut rel_builder, &mut rel_patterns, rel_pat, &clean_pat)?;
             }
         }
 
         let mut allow_rel_builder = GlobSetBuilder::new();
-        let mut allow_rel_patterns = Vec::new();
         let mut allow_home_builder = GlobSetBuilder::new();
-        let mut allow_home_patterns = Vec::new();
         let mut allow_abs_builder = GlobSetBuilder::new();
-        let mut allow_abs_patterns = Vec::new();
 
         for pat in &config.immutable.allow_paths {
             let clean_pat = pat.trim().replace('\\', "/");
@@ -163,9 +319,8 @@ impl ImmutableMatcher {
                 continue;
             }
             if let Some(home_rest) = clean_pat.strip_prefix("~/") {
-                add_glob_with_dir_variant(
+                add_glob_only(
                     &mut allow_home_builder,
-                    &mut allow_home_patterns,
                     home_rest,
                     &clean_pat,
                 )?;
@@ -175,28 +330,13 @@ impl ImmutableMatcher {
                         to_forward_slash(home).trim_end_matches('/'),
                         home_rest
                     );
-                    add_glob_with_dir_variant(
-                        &mut allow_abs_builder,
-                        &mut allow_abs_patterns,
-                        &abs_pat,
-                        &clean_pat,
-                    )?;
+                    add_glob_only(&mut allow_abs_builder, &abs_pat, &clean_pat)?;
                 }
             } else if is_absolute_pattern(&clean_pat) {
-                add_glob_with_dir_variant(
-                    &mut allow_abs_builder,
-                    &mut allow_abs_patterns,
-                    &clean_pat,
-                    &clean_pat,
-                )?;
+                add_glob_only(&mut allow_abs_builder, &clean_pat, &clean_pat)?;
             } else {
                 let rel_pat = clean_pat.trim_start_matches("./");
-                add_glob_with_dir_variant(
-                    &mut allow_rel_builder,
-                    &mut allow_rel_patterns,
-                    rel_pat,
-                    &clean_pat,
-                )?;
+                add_glob_only(&mut allow_rel_builder, rel_pat, &clean_pat)?;
             }
         }
 
@@ -225,15 +365,25 @@ impl ImmutableMatcher {
             home_dir,
             rel_set,
             rel_patterns,
+            rel_owner,
             home_set,
             home_patterns,
+            home_owner,
             abs_set,
             abs_patterns,
+            abs_owner,
+            entries,
             allow_rel_set,
             allow_home_set,
             allow_abs_set,
             reference_tokens,
+            reference_token_owner,
         })
+    }
+
+    /// Compiled protection entries in priority order (for `veriguard status` and the UI).
+    pub fn entries(&self) -> &[ProtectionEntry] {
+        &self.entries
     }
 
     /// Return `true` if `trimmed` matches an explicit exception in `[immutable].allow_paths`.
@@ -299,9 +449,10 @@ impl ImmutableMatcher {
         false
     }
 
-    /// Check if `raw_path` matches any immutable path rule (unless exempted by `allow_paths`).
-    /// Returns `Some(matched_pattern)` if protected, or `None` if mutable.
-    pub fn match_immutable(&self, raw_path: &str) -> Option<String> {
+    /// Resolve a path against the tiered protection policy (unless exempted by `allow_paths`).
+    /// Returns `Some((matched_pattern, owning_entry))` on the first hit; priority order is
+    /// mandatory floor > delegated guards > explicit tier rules > legacy immutable rules.
+    pub fn match_protection(&self, raw_path: &str) -> Option<(String, ProtectionEntry)> {
         let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
         if trimmed.is_empty() {
             return None;
@@ -316,7 +467,8 @@ impl ImmutableMatcher {
         if let Some(home_rest) = forward_raw.strip_prefix("~/") {
             let norm_home_rel = normalize_relative_str(home_rest);
             if let Some(idx) = self.home_set.matches(&norm_home_rel).into_iter().next() {
-                return Some(self.home_patterns[idx].clone());
+                let owner = self.home_owner[idx];
+                return Some((self.home_patterns[idx].clone(), self.entries[owner].clone()));
             }
         }
 
@@ -329,20 +481,23 @@ impl ImmutableMatcher {
             if let Some(rel_home) = strip_path_prefix(&resolved, home) {
                 let rel_home_fwd = to_forward_slash(&rel_home);
                 if let Some(idx) = self.home_set.matches(&rel_home_fwd).into_iter().next() {
-                    return Some(self.home_patterns[idx].clone());
+                    let owner = self.home_owner[idx];
+                    return Some((self.home_patterns[idx].clone(), self.entries[owner].clone()));
                 }
             }
         }
 
         // 4. Check absolute patterns.
         if let Some(idx) = self.abs_set.matches(&resolved_fwd).into_iter().next() {
-            return Some(self.abs_patterns[idx].clone());
+            let owner = self.abs_owner[idx];
+            return Some((self.abs_patterns[idx].clone(), self.entries[owner].clone()));
         }
         #[cfg(windows)]
         {
             let lower_abs = resolved_fwd.to_ascii_lowercase();
             if let Some(idx) = self.abs_set.matches(&lower_abs).into_iter().next() {
-                return Some(self.abs_patterns[idx].clone());
+                let owner = self.abs_owner[idx];
+                return Some((self.abs_patterns[idx].clone(), self.entries[owner].clone()));
             }
         }
 
@@ -350,7 +505,8 @@ impl ImmutableMatcher {
         if let Some(rel) = strip_path_prefix(&resolved, &self.project_root) {
             let rel_fwd = to_forward_slash(&rel);
             if let Some(idx) = self.rel_set.matches(&rel_fwd).into_iter().next() {
-                return Some(self.rel_patterns[idx].clone());
+                let owner = self.rel_owner[idx];
+                return Some((self.rel_patterns[idx].clone(), self.entries[owner].clone()));
             }
         }
         if let Some(ref canon_root) = self.project_root_canonical {
@@ -361,7 +517,8 @@ impl ImmutableMatcher {
             if let Some(rel) = strip_path_prefix(&resolved_canon, canon_root) {
                 let rel_fwd = to_forward_slash(&rel);
                 if let Some(idx) = self.rel_set.matches(&rel_fwd).into_iter().next() {
-                    return Some(self.rel_patterns[idx].clone());
+                    let owner = self.rel_owner[idx];
+                    return Some((self.rel_patterns[idx].clone(), self.entries[owner].clone()));
                 }
             }
         }
@@ -371,7 +528,8 @@ impl ImmutableMatcher {
             let norm_rel = normalize_relative_str(&forward_raw);
             if !norm_rel.starts_with("..") {
                 if let Some(idx) = self.rel_set.matches(&norm_rel).into_iter().next() {
-                    return Some(self.rel_patterns[idx].clone());
+                    let owner = self.rel_owner[idx];
+                    return Some((self.rel_patterns[idx].clone(), self.entries[owner].clone()));
                 }
             }
         }
@@ -379,26 +537,53 @@ impl ImmutableMatcher {
         None
     }
 
-    /// Scan an arbitrary script/argument string (e.g., `python3 -c "..."`) to see if it
-    /// references any immutable path or protected config directory/file.
-    pub fn text_references_immutable(&self, text: &str) -> Option<String> {
+    /// Backward-compatible view: `Some(matched_pattern)` when the path matches a
+    /// blocking (locked/confirm) protection rule, `None` when mutable or covered
+    /// only by audit/delegated tiers.
+    pub fn match_immutable(&self, raw_path: &str) -> Option<String> {
+        self.match_protection(raw_path)
+            .filter(|(_, entry)| entry.blocking())
+            .map(|(pattern, _)| pattern)
+    }
+
+    /// Scan an arbitrary script/argument string (e.g., `python3 -c "..."`) for the first
+    /// reference to a *blocking* (locked/confirm) protected path. Returns the concrete
+    /// candidate path (or directory token) plus its entry so callers can run the full
+    /// tier decision (single-shot grant consume or structured block with request id).
+    /// References that only hit audit/delegated tiers are ignored (those tiers do not block).
+    pub fn first_blocking_reference(&self, text: &str) -> Option<(String, ProtectionEntry)> {
         let normalized = text.replace('\\', "/");
 
-        // First, extract quoted substrings and path-like tokens and test them directly.
         for candidate in extract_path_like_tokens(&normalized) {
-            if let Some(matched) = self.match_immutable(&candidate) {
-                return Some(format!("'{}' (matches immutable rule '{}')", candidate, matched));
+            if let Some((pattern, entry)) = self.match_protection(&candidate) {
+                if entry.blocking() {
+                    let _ = pattern;
+                    return Some((candidate, entry));
+                }
             }
         }
 
-        // Second, check reference tokens (like "tests/", "eval/", "CLAUDE.md", ".codex/", "~/.claude/").
-        for tok in &self.reference_tokens {
-            if contains_path_token(&normalized, tok) {
-                return Some(format!("immutable path reference '{}'", tok));
+        for (tok_idx, tok) in self.reference_tokens.iter().enumerate() {
+            let owner = self.reference_token_owner[tok_idx];
+            if self.entries[owner].blocking() && contains_path_token(&normalized, tok) {
+                return Some((tok.clone(), self.entries[owner].clone()));
             }
         }
 
         None
+    }
+
+    /// Backward-compatible wrapper around [`Self::first_blocking_reference`].
+    pub fn text_references_immutable(&self, text: &str) -> Option<String> {
+        self.first_blocking_reference(text)
+            .map(|(candidate, entry)| {
+                format!(
+                    "'{}' (matches protected rule '{}' [{}])",
+                    candidate,
+                    entry.patterns.first().map(String::as_str).unwrap_or(""),
+                    entry.tier_label()
+                )
+            })
     }
 
     /// Check if `raw_path` is the project root itself or a parent directory of project root.
@@ -422,7 +607,263 @@ impl ImmutableMatcher {
     }
 }
 
-/// Evaluate pre-tool immutable-path and file-access policies.
+/// Outcome of [`enforce_protection_path`] for one target path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnforceOutcome {
+    /// No applicable protection, or a single-shot grant released the write.
+    Allow,
+    /// The write was permitted and recorded (audit tier or default_tier = audit).
+    AuditLogged,
+    /// The write was permitted; a delegated external guard owns this path.
+    DelegatedSkip,
+    /// The write was blocked; the string is the full stderr diagnostic.
+    Block(String),
+}
+
+/// Enforce tiered protection for one target path.
+///
+/// For locked/confirm paths, an active single-shot grant (approved by a human)
+/// is consumed atomically to release exactly this modification; otherwise the
+/// write is blocked with a structured diagnostic and a pending request is
+/// recorded for the Web UI / CLI approval flow. Audit/delegated paths are
+/// permitted and logged. Best-effort side effects (grants, audit log) never
+/// change the decision.
+pub fn enforce_protection_path(
+    config: &Config,
+    project_root: &Path,
+    matcher: &ImmutableMatcher,
+    tool: &str,
+    session_id: Option<&str>,
+    raw_path: &str,
+    header: &str,
+    advice: Option<&str>,
+) -> Result<EnforceOutcome> {
+    let Some((pattern, entry)) = matcher.match_protection(raw_path) else {
+        if config.protection.default_tier == DefaultTier::Audit {
+            auditlog::try_append_event(
+                config,
+                project_root,
+                auditlog::make_event(
+                    "write_logged",
+                    json!({ "path": raw_path, "tool": tool, "tier": "default:audit" }),
+                ),
+            );
+            return Ok(EnforceOutcome::AuditLogged);
+        }
+        return Ok(EnforceOutcome::Allow);
+    };
+
+    match entry.tier {
+        ResolvedTier::Audit => {
+            auditlog::try_append_event(
+                config,
+                project_root,
+                auditlog::make_event(
+                    "write_logged",
+                    json!({
+                        "path": raw_path,
+                        "tool": tool,
+                        "tier": "audit",
+                        "rule": pattern,
+                        "source": entry.source,
+                    }),
+                ),
+            );
+            Ok(EnforceOutcome::AuditLogged)
+        }
+        ResolvedTier::Delegated => {
+            auditlog::try_append_event(
+                config,
+                project_root,
+                auditlog::make_event(
+                    "delegated_skip",
+                    json!({
+                        "path": raw_path,
+                        "tool": tool,
+                        "guard": entry.delegated_guard,
+                        "note": entry.delegated_note,
+                        "rule": pattern,
+                        "source": entry.source,
+                    }),
+                ),
+            );
+            Ok(EnforceOutcome::DelegatedSkip)
+        }
+        ResolvedTier::Locked | ResolvedTier::Confirm => {
+            let resolved = normalize_path(raw_path, project_root);
+            let resolved_str = to_forward_slash(&resolved);
+            let rel = project_relative_path(project_root, &resolved).unwrap_or_default();
+            let current_sha = grants::current_file_sha(&resolved_str);
+
+            if entry.allow_single_grant {
+                if let Some(grant) = grants::consume_if_active(
+                    config,
+                    project_root,
+                    &resolved_str,
+                    &rel,
+                    current_sha.as_deref(),
+                ) {
+                    // A human-approved single-shot release: allow exactly this write.
+                    auditlog::try_append_event(
+                        config,
+                        project_root,
+                        auditlog::make_event(
+                            "grant_released",
+                            json!({
+                                "request_id": grant.request_id,
+                                "path": resolved_str,
+                                "tool": tool,
+                                "approver": grant.approver,
+                                "reason": grant.reason,
+                            }),
+                        ),
+                    );
+                    return Ok(EnforceOutcome::Allow);
+                }
+            }
+
+            let reason = build_block_message(
+                config,
+                project_root,
+                tool,
+                session_id,
+                &resolved_str,
+                raw_path,
+                &pattern,
+                &entry,
+                header,
+                advice,
+            );
+            Ok(EnforceOutcome::Block(reason))
+        }
+    }
+}
+
+/// Build the structured block diagnostic and record the pending release request.
+/// Recording the request and the audit event is best-effort and never alters the outcome.
+#[allow(clippy::too_many_arguments)]
+pub fn build_block_message(
+    config: &Config,
+    project_root: &Path,
+    tool: &str,
+    session_id: Option<&str>,
+    resolved_path: &str,
+    display_path: &str,
+    pattern: &str,
+    entry: &ProtectionEntry,
+    header: &str,
+    advice: Option<&str>,
+) -> String {
+    let rel = project_relative_path(project_root, Path::new(resolved_path)).unwrap_or_default();
+    let old_sha = grants::current_file_sha(resolved_path);
+    let project_hash_str = vault::project_hash(project_root);
+    let request_id = grants::compute_request_id(
+        &project_hash_str,
+        &rel,
+        old_sha.as_deref(),
+        tool,
+        pattern,
+    );
+
+    let _ = grants::record_pending(
+        config,
+        project_root,
+        &grants::PendingRequest {
+            rel_path: &rel,
+            resolved_path,
+            rule: pattern,
+            tier: entry.tier_label(),
+            tool,
+            old_sha256: old_sha.as_deref(),
+            session_id,
+        },
+    );
+
+    auditlog::try_append_event(
+        config,
+        project_root,
+        auditlog::make_event(
+            "blocked",
+            json!({
+                "path": resolved_path,
+                "display_path": display_path,
+                "rule": pattern,
+                "tier": entry.tier_label(),
+                "source": entry.source,
+                "tool": tool,
+                "session_id": session_id,
+                "request_id": request_id,
+                "single_grant": entry.allow_single_grant,
+            }),
+        ),
+    );
+
+    let session_note = session_id
+        .map(|s| format!("（session: {s}）"))
+        .unwrap_or_default();
+    let grant_state = if entry.allow_single_grant {
+        match entry.tier {
+            ResolvedTier::Locked => "單次放行：可用",
+            _ => "需人工確認",
+        }
+    } else {
+        "完全封死（未開放單次放行）"
+    };
+    let ttl_min = (config.protection.grant_ttl_secs / 60).max(1);
+
+    // No "[VeriGuard BLOCK]" prefix here: the CLI layer adds it exactly once.
+    let mut msg = format!("{header}\n").to_string();
+    msg.push_str(&format!("  檔案: {display_path}\n"));
+    msg.push_str(&format!(
+        "  級別: {}（{grant_state}）\n",
+        entry.tier_label()
+    ));
+    msg.push_str(&format!("  規則: {pattern}（來源: {}）\n", entry.source));
+    msg.push_str(&format!("  工具: {tool}{session_note}\n"));
+    if entry.allow_single_grant {
+        msg.push_str(&format!(
+            "  單次放行（約 {ttl_min} 分鐘內有效，僅限本次修改）:\n    veriguard approve {request_id} --reason \"核准原因\"\n"
+        ));
+        msg.push_str(
+            "  Web UI: 執行 `veriguard ui` → 「保護與放行」分頁 → 核准此請求（免輸入 ID）\n",
+        );
+    } else {
+        msg.push_str(
+            "  此路徑已設定為完全封死；永久調整請由使用者編輯 veriguard.toml（會留下稽核紀錄）。\n",
+        );
+    }
+    if let Some(a) = advice {
+        msg.push_str(&format!("  建議: {a}\n"));
+    }
+    msg
+}
+
+/// Project-relative forward-slash path, or `None` when the path is outside the project.
+pub fn project_relative_path(project_root: &Path, resolved: &Path) -> Option<String> {
+    let root_norm = normalize_lexical(project_root);
+    if let Ok(rel) = resolved.strip_prefix(&root_norm) {
+        let s = to_forward_slash(rel);
+        if !s.is_empty() && !s.starts_with("..") {
+            return Some(s);
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(project_root) {
+        let canon = strip_verbatim_prefix(&canon);
+        let resolved_canon = std::fs::canonicalize(resolved)
+            .ok()
+            .map(|p| strip_verbatim_prefix(&p))
+            .unwrap_or_else(|| resolved.to_path_buf());
+        if let Ok(rel) = resolved_canon.strip_prefix(&canon) {
+            let s = to_forward_slash(rel);
+            if !s.is_empty() && !s.starts_with("..") {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluate pre-tool tiered-path and file-access policies.
 pub fn evaluate_pre_tool(
     config: &Config,
     project_root: &Path,
@@ -439,13 +880,21 @@ pub fn evaluate_pre_tool(
 
     let matcher = ImmutableMatcher::new(config, project_root)?;
     let tool = payload.tool_name.as_deref().unwrap_or("unknown");
+    let session = payload.session_id.as_deref();
 
     for path in &target_paths {
-        if let Some(rule) = matcher.match_immutable(path) {
-            return Ok(HookDecision::Block(format!(
-                "Tool '{tool}' attempted to modify immutable path '{path}' (protected by rule '{rule}'). \
-                 Modifications to evaluation suites, tests, agent configs, and research contracts are forbidden."
-            )));
+        match enforce_protection_path(
+            config,
+            project_root,
+            &matcher,
+            tool,
+            session,
+            path,
+            &format!("Tool '{tool}' attempted to modify a protected path"),
+            Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）"),
+        )? {
+            EnforceOutcome::Block(reason) => return Ok(HookDecision::Block(reason)),
+            _ => {}
         }
     }
 
@@ -686,28 +1135,43 @@ pub fn to_forward_slash(path: &Path) -> String {
 fn add_glob_with_dir_variant(
     builder: &mut GlobSetBuilder,
     patterns: &mut Vec<String>,
+    owners: &mut Vec<usize>,
+    owner: usize,
     glob_expr: &str,
     display_rule: &str,
 ) -> Result<()> {
+    add_glob_only(builder, glob_expr, display_rule)?;
+    patterns.push(display_rule.to_string());
+    owners.push(owner);
+
+    // If pattern ends with `/**`, also match the directory itself (e.g., `eval/**` matches `eval`).
+    if let Some(dir_only) = glob_expr.strip_suffix("/**") {
+        if !dir_only.is_empty() {
+            add_glob_only(builder, dir_only, display_rule)?;
+            patterns.push(display_rule.to_string());
+            owners.push(owner);
+        }
+    }
+    Ok(())
+}
+
+fn add_glob_only(builder: &mut GlobSetBuilder, glob_expr: &str, display_rule: &str) -> Result<()> {
     let glob = GlobBuilder::new(glob_expr)
         .case_insensitive(cfg!(windows))
         .build()
         .map_err(|e| VeriGuardError::Policy(format!("invalid glob '{glob_expr}': {e}")))?;
     builder.add(glob);
-    patterns.push(display_rule.to_string());
-
-    // If pattern ends with `/**`, also match the directory itself (e.g., `eval/**` matches `eval`).
-    if let Some(dir_only) = glob_expr.strip_suffix("/**") {
-        if !dir_only.is_empty() {
-            let dir_glob = GlobBuilder::new(dir_only)
-                .case_insensitive(cfg!(windows))
-                .build()
-                .map_err(|e| VeriGuardError::Policy(format!("invalid glob '{dir_only}': {e}")))?;
-            builder.add(dir_glob);
-            patterns.push(display_rule.to_string());
-        }
-    }
+    let _ = display_rule;
     Ok(())
+}
+
+/// Trim, normalize separators, and drop empty patterns from a rule path list.
+fn clean_patterns(paths: &[String]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| p.trim().replace('\\', "/"))
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 fn is_absolute_pattern(pat: &str) -> bool {
@@ -1016,5 +1480,180 @@ mod tests {
         assert!(evaluate_pre_tool(&strict_cfg, &root, &allow_mem)
             .unwrap()
             .is_block());
+    }
+
+    // -- Tiered protection -------------------------------------------------
+
+    fn tier_test_config() -> (Config, PathBuf) {
+        let mut cfg = Config::default();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "veriguard_tier_test_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.general.vault_dir = dir.to_string_lossy().to_string();
+        (cfg, dir)
+    }
+
+    #[test]
+    fn confirm_tier_blocks_with_grant_guidance_and_records_pending() {
+        let (mut cfg, _tmp) = tier_test_config();
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec!["AGENTS.md".to_string()],
+            tier: crate::config::Tier::Confirm,
+            allow_single_grant: None,
+            note: Some("spec file".to_string()),
+        });
+        let root = test_root();
+        let payload = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": "AGENTS.md", "content": "x" }),
+        );
+        let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
+        assert!(decision.is_block());
+        if let HookDecision::Block(reason) = decision {
+            assert!(reason.contains("AGENTS.md"), "reason={reason}");
+            assert!(reason.contains("confirm"), "reason={reason}");
+            assert!(reason.contains("veriguard approve"), "reason={reason}");
+            assert!(reason.contains("[[protection.rules]]"), "reason={reason}");
+        }
+        // A pending request must have been recorded for the Web UI.
+        let grants = crate::grants::list(&cfg, &root);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].tier, "confirm");
+
+        let _ = std::fs::remove_dir_all(&_tmp);
+    }
+
+    #[test]
+    fn audit_and_delegated_tiers_allow_writes_and_log() {
+        let (mut cfg, tmp) = tier_test_config();
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec!["configs/**".to_string()],
+            tier: crate::config::Tier::Audit,
+            allow_single_grant: None,
+            note: None,
+        });
+        cfg.protection.delegated.push(crate::config::DelegatedRule {
+            paths: vec!["data/tier1_snapshot.json".to_string()],
+            guard: Some("scripts/check_tier1.py".to_string()),
+            note: Some("hash+size+mtime".to_string()),
+        });
+        let root = test_root();
+
+        let audit_write = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": "configs/app.yaml", "content": "x" }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &root, &audit_write).unwrap(),
+            HookDecision::Allow
+        );
+
+        let delegated_write = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": "data/tier1_snapshot.json", "content": "x" }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &root, &delegated_write).unwrap(),
+            HookDecision::Allow
+        );
+
+        let events = std::fs::read_to_string(
+            crate::vault::project_vault_dir(&cfg, &root)
+                .join("audit")
+                .join("audit.jsonl"),
+        )
+        .unwrap_or_default();
+        assert!(events.contains("write_logged"), "events={events}");
+        assert!(events.contains("delegated_skip"), "events={events}");
+        assert!(events.contains("scripts/check_tier1.py"), "events={events}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn explicit_rules_override_legacy_immutable_defaults() {
+        let (mut cfg, tmp) = tier_test_config();
+        // Legacy default template covers `.claude/**`; an explicit confirm rule
+        // for `.claude/settings.json` must win (user decision #2).
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec![".claude/settings.json".to_string()],
+            tier: crate::config::Tier::Confirm,
+            allow_single_grant: None,
+            note: None,
+        });
+        let root = test_root();
+        let payload = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": ".claude/settings.json", "content": "x" }),
+        );
+        let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
+        if let HookDecision::Block(reason) = decision {
+            assert!(reason.contains("confirm"), "reason={reason}");
+            assert!(!reason.contains("[immutable].paths"), "reason={reason}");
+        } else {
+            panic!("expected block");
+        }
+
+        // Sibling files without an explicit rule stay locked via the default template.
+        let sibling = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": ".claude/hooks.json", "content": "x" }),
+        );
+        let decision = evaluate_pre_tool(&cfg, &root, &sibling).unwrap();
+        if let HookDecision::Block(reason) = decision {
+            assert!(reason.contains("locked"), "reason={reason}");
+        } else {
+            panic!("expected block for sibling");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mandatory_floor_cannot_be_lowered_by_user_rules() {
+        let (mut cfg, tmp) = tier_test_config();
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec!["veriguard.toml".to_string()],
+            tier: crate::config::Tier::Audit,
+            allow_single_grant: None,
+            note: None,
+        });
+        let root = test_root();
+        let payload = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": "veriguard.toml", "content": "x" }),
+        );
+        let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
+        assert!(decision.is_block());
+        if let HookDecision::Block(reason) = decision {
+            assert!(reason.contains("locked"), "reason={reason}");
+            assert!(reason.contains("mandatory floor"), "reason={reason}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn disabled_grant_mode_seals_locked_paths() {
+        let (mut cfg, tmp) = tier_test_config();
+        cfg.protection.locked_grant_mode = crate::config::LockedGrantMode::Disabled;
+        let root = test_root();
+        let payload = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": "eval/metrics.py", "content": "x" }),
+        );
+        let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
+        assert!(decision.is_block());
+        if let HookDecision::Block(reason) = decision {
+            assert!(reason.contains("完全封死"), "reason={reason}");
+            assert!(!reason.contains("veriguard approve"), "reason={reason}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

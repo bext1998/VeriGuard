@@ -7,6 +7,10 @@
     recommendedKeyFile: '~/.config/veriguard/judge.key',
     contractTemplate: '',
     dirty: false,
+    currentConfig: null,
+    grants: [],
+    selectedGrantId: null,
+    scanSuggestions: [],
   };
 
   const PRESETS = {
@@ -119,6 +123,9 @@
 
   function collectConfigFromForm() {
     const keyFileRaw = $('auditor-key-file').value.trim();
+    const protectionRules = parseProtectionJson('protection-rules-json', 'rules');
+    const protectionDelegated = parseProtectionJson('protection-delegated-json', 'delegated');
+    const grantTtl = Number.parseInt($('protection-grant-ttl').value, 10);
     const endpointRaw = $('auditor-endpoint').value.trim();
     const sessionLogRaw = $('general-session-log-dir').value.trim();
     const timeoutParsed = Number.parseInt($('auditor-timeout').value, 10);
@@ -129,10 +136,18 @@
         desktop_alert: $('general-desktop-alert').checked,
         vault_dir: $('general-vault-dir').value.trim(),
         session_log_dir: sessionLogRaw === '' ? null : sessionLogRaw,
+        audit_log: state.currentConfig?.general?.audit_log ?? true,
       },
       immutable: {
         paths: splitLines($('immutable-paths').value),
         allow_paths: splitLines($('immutable-allow-paths').value),
+      },
+      protection: {
+        locked_grant_mode: $('protection-locked-grant-mode').value || 'allowed',
+        grant_ttl_secs: Number.isFinite(grantTtl) ? grantTtl : 900,
+        default_tier: $('protection-default-tier').value || 'none',
+        rules: protectionRules,
+        delegated: protectionDelegated,
       },
       bash_guard: {
         block_force_git: $('bash-force-git').checked,
@@ -197,7 +212,29 @@
     $('auditor-key-file').value = cfg.cross_auditor.api_key_file || '';
     $('auditor-key-env').value = cfg.cross_auditor.api_key_env || 'VERIGUARD_JUDGE_KEY';
 
+    const protection = cfg.protection || {};
+    $('protection-locked-grant-mode').value = protection.locked_grant_mode || 'allowed';
+    $('protection-grant-ttl').value = String(protection.grant_ttl_secs ?? 900);
+    $('protection-default-tier').value = protection.default_tier || 'none';
+    $('protection-rules-json').value = JSON.stringify(protection.rules || [], null, 2);
+    $('protection-delegated-json').value = JSON.stringify(protection.delegated || [], null, 2);
+
     updateEndpointRequirement();
+  }
+
+  function parseProtectionJson(id, label) {
+    const raw = $(id).value.trim();
+    if (raw === '') return [];
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`[protection] ${label} 不是有效的 JSON：${err.message}`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error(`[protection] ${label} 必須是 JSON 陣列`);
+    }
+    return parsed;
   }
 
   function renderKeyStatus(keyStatus) {
@@ -275,6 +312,238 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // tiered protection + single-shot grants + project scan
+  // ---------------------------------------------------------------------------
+
+  function grantStateLabel(stateKey) {
+    const map = {
+      pending: '待核准',
+      approved: '已核准',
+      consumed: '已消耗（待收斂）',
+      consumed_no_effect: '已消耗（無變更）',
+      finalized: '已完成（基準已更新）',
+      rejected: '已拒絕/撤銷',
+      expired: '已過期',
+    };
+    return map[stateKey] || stateKey || '';
+  }
+
+  function renderProtectionPanel(data) {
+    renderGrantsList(data.grants || []);
+    renderAuditTail(data.audit_tail || []);
+    renderProtectionEntries(data.protection_entries || []);
+  }
+
+  function renderAuditTail(lines) {
+    const pre = $('audit-tail');
+    pre.textContent = lines.length === 0 ? '（無）' : lines.join('\n');
+  }
+
+  function renderProtectionEntries(entries) {
+    const container = $('protection-entries');
+    container.textContent = '';
+    if (entries.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted-text';
+      empty.textContent = '（無規則；核心信任邊界仍由 mandatory floor 保護）';
+      container.append(empty);
+      return;
+    }
+    const list = document.createElement('ul');
+    list.className = 'protection-entry-list';
+    for (const entry of entries) {
+      const item = document.createElement('li');
+      const tier = entry.tier || '';
+      const grantNote = entry.allow_single_grant ? '放行：可' : '放行：否';
+      item.textContent = '[' + tier + '] ' + entry.patterns.join(', ') + '（' + grantNote + '；來源: ' + entry.source + '）';
+      item.dataset.tier = tier;
+      list.append(item);
+    }
+    container.append(list);
+  }
+
+  function renderGrantsList(records) {
+    state.grants = records || [];
+    const container = $('grants-list');
+    container.textContent = '';
+    if (state.grants.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted-text';
+      empty.textContent = '目前沒有任何放行請求。被擋下的受保護修改會自動出現在這裡。';
+      container.append(empty);
+      return;
+    }
+
+    for (const grant of state.grants) {
+      const card = document.createElement('div');
+      card.className = 'vault-item grant-item';
+      card.dataset.requestId = grant.request_id;
+      card.tabIndex = 0;
+      if (state.selectedGrantId === grant.request_id) card.classList.add('is-selected');
+
+      const meta = document.createElement('div');
+      meta.className = 'vault-meta';
+      const title = document.createElement('strong');
+      title.textContent = grantStateLabel(grant.state) + ' · ' + grant.request_id;
+      const sub = document.createElement('span');
+      sub.className = 'muted-text';
+      const display = grant.rel_path || grant.path || '';
+      sub.textContent = display + ' ｜ tier=' + grant.tier + ' ｜ 規則=' + grant.rule + ' ｜ 工具=' + grant.tool;
+      meta.append(title, sub);
+
+      if (grant.reason) {
+        const reason = document.createElement('div');
+        reason.className = 'muted-text';
+        reason.textContent = '核准原因：' + grant.reason + '（核准人：' + (grant.approver || '-') + '）';
+        meta.append(reason);
+      }
+
+      const select = () => {
+        state.selectedGrantId = grant.request_id;
+        container.querySelectorAll('.grant-item').forEach((el) => el.classList.remove('is-selected'));
+        card.classList.add('is-selected');
+      };
+      card.addEventListener('click', select);
+
+      const actions = document.createElement('div');
+      actions.className = 'action-row';
+      if (grant.state === 'pending' || grant.state === 'expired') {
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'btn btn-primary btn-sm';
+        approveBtn.textContent = '核准';
+        approveBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          select();
+          await approveSelectedGrant();
+        });
+        actions.append(approveBtn);
+      }
+      if (grant.state === 'pending' || grant.state === 'approved') {
+        const revokeBtn = document.createElement('button');
+        revokeBtn.type = 'button';
+        revokeBtn.className = 'btn btn-outline btn-sm';
+        revokeBtn.textContent = '撤銷';
+        revokeBtn.addEventListener('click', async (e) => {
+          e.stopPropagation();
+          select();
+          await revokeSelectedGrant();
+        });
+        actions.append(revokeBtn);
+      }
+
+      card.append(meta, actions);
+      container.append(card);
+    }
+  }
+
+  async function refreshGrants() {
+    try {
+      const data = await api('/api/grants');
+      renderGrantsList(data.grants || []);
+      renderAuditTail(data.audit_tail || []);
+    } catch (err) {
+      showToast('重新整理放行請求失敗：' + err.message, false);
+    }
+  }
+
+  async function approveSelectedGrant() {
+    const id = state.selectedGrantId;
+    if (!id) {
+      showToast('請先在清單中點選一筆放行請求。', false);
+      return;
+    }
+    try {
+      const res = await api('/api/grants/approve', {
+        method: 'POST',
+        body: {
+          request_id: id,
+          reason: $('grant-approve-reason').value.trim() || null,
+        },
+      });
+      showToast(res.message || '已核准單次放行。', true);
+      await refreshGrants();
+    } catch (err) {
+      showToast('核准失敗：' + err.message, false);
+      await refreshGrants();
+    }
+  }
+
+  async function revokeSelectedGrant() {
+    const id = state.selectedGrantId;
+    if (!id) {
+      showToast('請先在清單中點選一筆放行請求。', false);
+      return;
+    }
+    try {
+      const res = await api('/api/grants/revoke', { method: 'POST', body: { request_id: id } });
+      showToast(res.message || '已撤銷。', true);
+      await refreshGrants();
+    } catch (err) {
+      showToast('撤銷失敗：' + err.message, false);
+    }
+  }
+
+  function renderScanResults(suggestions) {
+    state.scanSuggestions = suggestions || [];
+    const container = $('scan-results');
+    container.textContent = '';
+    $('btn-apply-scan').disabled = state.scanSuggestions.length === 0;
+    if (state.scanSuggestions.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'muted-text';
+      empty.textContent = '未偵測到需要保護的專案檔案（核心信任邊界仍由 mandatory floor 保護）。';
+      container.append(empty);
+      return;
+    }
+    const tierMap = { locked: 'locked（封死）', confirm: 'confirm（需確認）', audit: 'audit（只記錄）' };
+    for (let i = 0; i < state.scanSuggestions.length; i += 1) {
+      const suggestion = state.scanSuggestions[i];
+      const row = document.createElement('div');
+      row.className = 'vault-item';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = true;
+      checkbox.id = 'scan-suggestion-' + i;
+      const label = document.createElement('label');
+      label.htmlFor = checkbox.id;
+      label.textContent = '[' + (tierMap[suggestion.recommended_tier] || suggestion.recommended_tier) + '] '
+        + suggestion.paths.join(', ') + ' — ' + suggestion.reason + '（證據：' + suggestion.kind + '）';
+      row.append(checkbox, label);
+      container.append(row);
+    }
+  }
+
+  async function runScan() {
+    try {
+      const data = await api('/api/scan');
+      renderScanResults(data.suggestions || []);
+      showToast('掃描完成：' + (data.suggestions || []).length + ' 項建議。', true);
+    } catch (err) {
+      showToast('掃描失敗：' + err.message, false);
+    }
+  }
+
+  async function applyScanSelection() {
+    const indices = [];
+    for (let i = 0; i < state.scanSuggestions.length; i += 1) {
+      const box = $('scan-suggestion-' + i);
+      if (box && box.checked) indices.push(i);
+    }
+    if (indices.length === 0) {
+      showToast('請先勾選要套用的建議。', false);
+      return;
+    }
+    try {
+      const res = await api('/api/scan/apply', { method: 'POST', body: { indices } });
+      showToast(res.message || '已套用掃描建議。', true);
+      await loadState();
+    } catch (err) {
+      showToast('套用建議失敗：' + err.message, false);
+    }
+  }
+
   async function copyText(text, btn) {
     try {
       await navigator.clipboard.writeText(text);
@@ -297,6 +566,7 @@
 
       $('project-meta').textContent = `專案：${data.project_root} ｜ 設定檔：${data.config_path}`;
       const pill = $('config-status-pill');
+      state.currentConfig = data.config;
       if (data.config_exists) {
         pill.className = 'pill pill-ok';
         pill.textContent = '已載入 veriguard.toml';
@@ -314,6 +584,8 @@
         ? `目前契約檔：${data.contract.path}`
         : `尚未建立 ${data.contract?.path || 'RESEARCH_CONTRACT.md'}，可點擊「載入內建範本」後儲存。`;
       $('contract-editor').value = data.contract?.content || '';
+
+      renderProtectionPanel(data);
 
       setDirty(false);
     } catch (err) {
@@ -374,6 +646,7 @@
   const panels = {
     auditor: $('panel-auditor'),
     guards: $('panel-guards'),
+    protection: $('panel-protection'),
     contract: $('panel-contract'),
     integrations: $('panel-integrations'),
   };
@@ -387,7 +660,7 @@
     for (const [key, panel] of Object.entries(panels)) {
       panel.hidden = key !== name;
     }
-    $('save-bar').hidden = name !== 'auditor' && name !== 'guards';
+    $('save-bar').hidden = name !== 'auditor' && name !== 'guards' && name !== 'protection';
   }
 
   for (const tab of tabs) {
@@ -560,6 +833,13 @@
       if (target) copyText(target.textContent, btn);
     });
   });
+
+  // Protection & grants
+  $('btn-refresh-grants').addEventListener('click', () => refreshGrants());
+  $('btn-approve-grant').addEventListener('click', () => approveSelectedGrant());
+  $('btn-revoke-grant').addEventListener('click', () => revokeSelectedGrant());
+  $('btn-run-scan').addEventListener('click', () => runScan());
+  $('btn-apply-scan').addEventListener('click', () => applyScanSelection());
 
   // Topbar actions
   $('btn-reload').addEventListener('click', () => loadState());

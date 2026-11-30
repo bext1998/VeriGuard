@@ -1,11 +1,14 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use veriguard::config::Config;
 use veriguard::protocol::{HookDecision, HookPayload};
 use veriguard::ui_server::{self, UiServerOptions};
-use veriguard::{auditor, bash_guard, ml_linter, notify, policy, vault, Result};
+use veriguard::{
+    auditor, auditlog, bash_guard, grants, ml_linter, notify, policy, scanner, vault,
+    Result,
+};
 
 /// Global fail-closed state. Defaults to `true` before configuration is loaded
 /// so any startup, CLI, config, or panic failure deterministically exits with 2.
@@ -53,6 +56,46 @@ enum Commands {
     /// Run post-edit ML/Python AST linter (reads Hook JSON from stdin)
     PostMlLint,
 
+    /// Run post-tool finalization (ML lint + grant finalize + baseline update; reads Hook JSON from stdin)
+    PostTool,
+
+    /// Approve a pending single-shot release request (releases only that exact modification)
+    Approve {
+        /// 16-hex request id from the block diagnostic (or shown in `veriguard ui`)
+        request_id: String,
+        /// Why the release is being approved (recorded in the audit log)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Free-form approver identity recorded in the audit log
+        #[arg(long)]
+        grantor: Option<String>,
+    },
+
+    /// List or revoke single-shot release grants
+    Grants {
+        #[command(subcommand)]
+        action: Option<GrantsAction>,
+    },
+
+    /// Scan the project and suggest a tiered protection checklist tailored to what exists
+    Scan {
+        /// Output machine-readable JSON instead of a checklist
+        #[arg(long)]
+        json: bool,
+        /// Merge the suggestions into veriguard.toml (tiered rules only; floor is unaffected)
+        #[arg(long)]
+        apply: bool,
+    },
+
+    /// Show protection tiers, delegated guards, pending grants, and recent audit events
+    Status {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect or restore pre-edit snapshots from the VeriGuard vault
+
     /// Run cross-model intent/contract auditor (reads Hook JSON from stdin)
     AuditIntent,
 
@@ -71,6 +114,21 @@ enum Commands {
         /// Do not open the system browser automatically (useful in SSH or dsh-TUI sessions)
         #[arg(long, default_value_t = false)]
         no_open: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GrantsAction {
+    /// List grant records (default)
+    List {
+        /// Maximum number of entries to display
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Revoke a pending or approved grant
+    Revoke {
+        /// Request id to revoke
+        request_id: String,
     },
 }
 
@@ -267,6 +325,7 @@ fn run_antigravity(cli: Cli) -> i32 {
                 d
             }
         }
+        Commands::PostTool => run_post_tool(&config, &project_root, &payload),
         Commands::AuditIntent => {
             if !config.cross_auditor.enabled {
                 Ok(HookDecision::Allow)
@@ -278,7 +337,8 @@ fn run_antigravity(cli: Cli) -> i32 {
                 d
             }
         }
-        Commands::Vault { .. } | Commands::Ui { .. } => Ok(HookDecision::Allow),
+        Commands::Vault { .. } | Commands::Ui { .. } | Commands::Approve { .. } | Commands::Grants { .. }
+        | Commands::Scan { .. } | Commands::Status { .. } => Ok(HookDecision::Allow),
     };
 
     match result {
@@ -331,7 +391,9 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
                 }
             }
         },
-        Commands::SessionInit | Commands::PostMlLint | Commands::Vault { .. } | Commands::Ui { .. } => {
+        Commands::SessionInit | Commands::PostMlLint | Commands::PostTool | Commands::Vault { .. }
+        | Commands::Ui { .. } | Commands::Approve { .. } | Commands::Grants { .. }
+        | Commands::Scan { .. } | Commands::Status { .. } => {
             json!({})
         }
     };
@@ -360,7 +422,9 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
                 "errorMessage": { "userMessage": reason }
             }]
         }),
-        Commands::PostMlLint | Commands::Vault { .. } | Commands::Ui { .. } => json!({}),
+        Commands::PostMlLint | Commands::PostTool | Commands::Vault { .. } | Commands::Ui { .. }
+        | Commands::Approve { .. } | Commands::Grants { .. } | Commands::Scan { .. }
+        | Commands::Status { .. } => json!({}),
     };
     println!("{out}");
 }
@@ -409,6 +473,59 @@ fn run_pre_tool(
             payload.session_id.as_deref(),
             payload.tool_name.as_deref().unwrap_or("tool"),
         );
+    }
+
+    if warnings.is_empty() {
+        Ok(HookDecision::Allow)
+    } else {
+        Ok(HookDecision::Warn(warnings.join("\n")))
+    }
+}
+
+/// Post-tool finalization: ML lint (same semantics as `post-ml-lint`) plus
+/// consumption of single-shot grants: when a human-approved edit landed, the
+/// new content is committed to the baseline so later sessions/checks see the
+/// approved state instead of a tamper warning.
+fn run_post_tool(
+    config: &Config,
+    project_root: &std::path::Path,
+    payload: &HookPayload,
+) -> Result<HookDecision> {
+    let mut warnings = Vec::new();
+
+    if auditor::is_auditable_tool_payload(payload) {
+        let _ = auditor::record_session_activity(
+            config,
+            project_root,
+            payload.session_id.as_deref(),
+            payload.tool_name.as_deref().unwrap_or("post-tool"),
+        );
+    }
+
+    if config.ml_linter.enabled {
+        let decision = ml_linter::lint_post_tool(config, project_root, payload)?;
+        match decision {
+            HookDecision::Block(ref reason) => {
+                notify::send_desktop_alert(
+                    config.general.desktop_alert,
+                    "VeriGuard: ML Linter Blocked",
+                    reason,
+                );
+                return Ok(decision);
+            }
+            HookDecision::Warn(w) => warnings.push(w),
+            HookDecision::Allow => {}
+        }
+    }
+
+    // Grant finalization is post-hoc: IO problems surface as warnings, never
+    // re-block, since the approved edit has already been applied.
+    match grants::finalize_after_tool(config, project_root, payload) {
+        Ok(notes) => warnings.extend(notes),
+        Err(err) => warnings.push(format!(
+            "[VeriGuard] grant finalization could not run: {err}. The edit already applied; \
+             do not assume the baseline was updated; check `veriguard status`."
+        )),
     }
 
     if warnings.is_empty() {
@@ -482,6 +599,40 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             maybe_alert(&config, "ML Linter Blocked", &decision);
             Ok(decision)
         }
+        Commands::PostTool => {
+            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            run_post_tool(&config, &project_root, &payload)
+        }
+        Commands::Approve {
+            request_id,
+            reason,
+            grantor,
+        } => {
+            run_approve(
+                &config,
+                &project_root,
+                &request_id,
+                reason.as_deref(),
+                grantor.as_deref(),
+            )?;
+            Ok(HookDecision::Allow)
+        }
+        Commands::Grants { action } => {
+            run_grants(&config, &project_root, action)?;
+            Ok(HookDecision::Allow)
+        }
+        Commands::Scan { json: json_flag, apply } => {
+            let config_path = cli
+                .config
+                .clone()
+                .unwrap_or_else(|| project_root.join("veriguard.toml"));
+            run_scan(&config, &project_root, &config_path, json_flag, apply)?;
+            Ok(HookDecision::Allow)
+        }
+        Commands::Status { json: json_flag } => {
+            run_status(&config, &project_root, json_flag)?;
+            Ok(HookDecision::Allow)
+        }
         Commands::AuditIntent => {
             let payload = HookPayload::from_reader(std::io::stdin().lock())?;
             if !config.cross_auditor.enabled {
@@ -514,4 +665,208 @@ fn maybe_alert(config: &Config, title: &str, decision: &HookDecision) {
             reason,
         );
     }
+}
+
+fn run_approve(
+    config: &Config,
+    project_root: &std::path::Path,
+    request_id: &str,
+    reason: Option<&str>,
+    grantor: Option<&str>,
+) -> Result<()> {
+    let record = grants::approve(config, project_root, request_id, reason, grantor)?;
+    let expires = record
+        .expires_at
+        .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_default();
+    println!(
+        "已核准單次放行 {id}\n  檔案: {path}\n  級別: {tier}（規則: {rule}）\n  有效至: {expires}\n下一次代理重試完全相同的修改時將自動放行；完成後自動更新基準。",
+        id = record.request_id,
+        path = if record.rel_path.is_empty() { record.path.as_str() } else { record.rel_path.as_str() },
+        tier = record.tier,
+        rule = record.rule,
+    );
+    Ok(())
+}
+
+fn run_grants(
+    config: &Config,
+    project_root: &std::path::Path,
+    action: Option<GrantsAction>,
+) -> Result<()> {
+    grants::expire_stale(config, project_root);
+    match action {
+        Some(GrantsAction::Revoke { request_id }) => {
+            let record = grants::revoke(config, project_root, &request_id)?;
+            println!("已撤銷放行請求 {}: {}", record.request_id, record.path);
+        }
+        other => {
+            let limit = match other {
+                Some(GrantsAction::List { limit }) => limit,
+                _ => None,
+            };
+            let records = grants::list(config, project_root);
+            if records.is_empty() {
+                println!("目前沒有任何放行請求/紀錄。");
+                return Ok(());
+            }
+            let max = limit.unwrap_or(records.len());
+            println!("放行請求與紀錄（新→舊，前 {max} 筆）：");
+            for record in records.iter().take(max) {
+                println!(
+                    "  [{state}] {id}  tier={tier}  rule={rule}  tool={tool}",
+                    state = format_state(record.state),
+                    id = record.request_id,
+                    tier = record.tier,
+                    rule = record.rule,
+                    tool = record.tool,
+                );
+                let display = if record.rel_path.is_empty() {
+                    record.path.clone()
+                } else {
+                    record.rel_path.clone()
+                };
+                println!("      檔案: {display}");
+                if let Some(ref approver) = record.approver {
+                    println!("      核准人: {approver}");
+                }
+                if let Some(ref reason) = record.reason {
+                    println!("      原因: {reason}");
+                }
+                if let Some(exp) = record.expires_at {
+                    println!("      有效至: {}", exp.format("%Y-%m-%d %H:%M:%S UTC"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_state(state: grants::GrantState) -> String {
+    match state {
+        grants::GrantState::Pending => "待核准".to_string(),
+        grants::GrantState::Approved => "已核准".to_string(),
+        grants::GrantState::Consumed => "已消耗（待收斂）".to_string(),
+        grants::GrantState::ConsumedNoEffect => "已消耗（無變更）".to_string(),
+        grants::GrantState::Finalized => "已完成（基準已更新）".to_string(),
+        grants::GrantState::Rejected => "已拒絕/撤銷".to_string(),
+        grants::GrantState::Expired => "已過期".to_string(),
+    }
+}
+
+fn run_scan(
+    config: &Config,
+    project_root: &std::path::Path,
+    config_path: &std::path::Path,
+    json_flag: bool,
+    apply: bool,
+) -> Result<()> {
+    let scan = scanner::scan_project(project_root)?;
+    if json_flag {
+        println!("{}", serde_json::to_string_pretty(&scan)?);
+    } else {
+        print!("{}", scanner::render_checklist(&scan));
+    }
+    if !apply {
+        return Ok(());
+    }
+    let mut cfg = config.clone();
+    let applied = scanner::apply_suggestions(&mut cfg, &scan.suggestions);
+    cfg.validate()
+        .map_err(|errs| veriguard::VeriGuardError::Config(errs.join("; ")))?;
+    cfg.save(config_path)?;
+    auditlog::try_append_event(
+        config,
+        project_root,
+        auditlog::make_event(
+            "protection_updated",
+            json!({ "source": "scan --apply", "applied": applied, "config_path": config_path.display().to_string() }),
+        ),
+    );
+    println!(
+        "已套用 {applied} 條掃描建議至 {}（原有規則保留）",
+        config_path.display()
+    );
+    Ok(())
+}
+
+fn run_status(
+    config: &Config,
+    project_root: &std::path::Path,
+    json_flag: bool,
+) -> Result<()> {
+    grants::expire_stale(config, project_root);
+    let matcher = policy::ImmutableMatcher::new(config, project_root)?;
+    let grants_list = grants::list(config, project_root);
+    let audit_tail = auditlog::tail(config, project_root, 10);
+
+    if json_flag {
+        let entries: Vec<Value> = matcher
+            .entries()
+            .iter()
+            .map(|e| {
+                json!({
+                    "patterns": e.patterns,
+                    "tier": e.tier_label(),
+                    "allow_single_grant": e.allow_single_grant,
+                    "source": e.source,
+                    "delegated_guard": e.delegated_guard,
+                    "delegated_note": e.delegated_note,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "project_root": project_root.display().to_string(),
+                "protection": entries,
+                "grants": grants_list,
+                "audit_tail": audit_tail,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("VeriGuard 保護狀態：{}", project_root.display());
+    println!("\n保護規則（優先序由上至下）：");
+    for entry in matcher.entries() {
+        println!(
+            "  [{}] {}（放行: {}；來源: {}）",
+            entry.tier_label(),
+            entry.patterns.join(", "),
+            if entry.allow_single_grant { "可" } else { "否" },
+            entry.source,
+        );
+        if let Some(ref guard) = entry.delegated_guard {
+            println!("    分工 guard: {guard}");
+        }
+    }
+    println!(
+        "\n未列出路徑預設: {:?}（none = 僅 Vault 預寫快照，無額外訊息）",
+        config.protection.default_tier
+    );
+    println!("\n放行請求（前 10 筆）：");
+    if grants_list.is_empty() {
+        println!("  （無）");
+    }
+    for record in grants_list.iter().take(10) {
+        let display = if record.rel_path.is_empty() {
+            record.path.clone()
+        } else {
+            record.rel_path.clone()
+        };
+        println!(
+            "  [{state}] {id}  {display}",
+            state = format_state(record.state),
+            id = record.request_id,
+        );
+    }
+    println!("\n近期稽核事件（前 10 筆）：");
+    if audit_tail.is_empty() {
+        println!("  （無）");
+    }
+    for line in audit_tail {
+        println!("  {line}");
+    }
+    Ok(())
 }

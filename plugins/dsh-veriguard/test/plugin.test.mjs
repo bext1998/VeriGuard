@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { apply } from '../index.js'
-import { createProject, createSubprocessDouble } from './fixtures.mjs'
+import { createProject, createSubprocessDouble, VERIGUARD_BIN } from './fixtures.mjs'
 
 /** @type {{ root: string, vault: string, cleanup(): void }} */
 let project
@@ -71,7 +71,7 @@ const allow = async () => ({ kind: 'allow' })
 
 before(async () => {
   project = createProject()
-  await mount({})
+  await mount({ binary: VERIGUARD_BIN })
 })
 
 after(() => {
@@ -118,7 +118,7 @@ test('tools/pre-execute denies an immutable write and allows a mutable one', asy
 })
 
 test('relative file paths are checked against the session cwd, not the project root', async () => {
-  await mount({})
+  await mount({ binary: VERIGUARD_BIN })
   const pre = listeners.get('tools/pre-execute')
   const agent = makeAgent('cwd-session')
   sessionCwd = join(project.root, 'eval')
@@ -134,7 +134,7 @@ test('relative file paths are checked against the session cwd, not the project r
 })
 
 test('PowerShell write cmdlets are checked through the immutable-path policy', async () => {
-  await mount({})
+  await mount({ binary: VERIGUARD_BIN })
   const pre = listeners.get('tools/pre-execute')
   const agent = makeAgent('powershell-session')
   const blocked = await pre({
@@ -165,7 +165,7 @@ test('a custom project config file is passed to VeriGuard with --config', async 
     'paths = ["secret/**"]',
     '',
   ].join('\n'))
-  await mount({ projectConfigFile: 'custom.toml' })
+  await mount({ binary: VERIGUARD_BIN, projectConfigFile: 'custom.toml' })
   const pre = listeners.get('tools/pre-execute')
   const agent = makeAgent('custom-config-session')
   const decision = await pre({
@@ -207,7 +207,7 @@ test('a malformed project config makes post-lint a warning, not a successful-edi
   const valid = readFileSync(configPath, 'utf8')
   writeFileSync(configPath, '[general\nfail_closed = true\n')
   try {
-    await mount({})
+    await mount({ binary: VERIGUARD_BIN })
     const post = listeners.get('tools/post-execute')
     const agent = makeAgent('malformed-config-session')
     const decision = await post({
@@ -255,7 +255,7 @@ test('status reports a broken binary instead of presenting it as vault data', as
 })
 
 test('status explains how to activate an unconfigured session', async () => {
-  await mount({ projectRoot: join(project.root, 'missing-project'), sessionInit: false, intentAudit: false })
+  await mount({ binary: VERIGUARD_BIN, projectRoot: join(project.root, 'missing-project'), sessionInit: false, intentAudit: false })
   const status = tools.at(-1)
   const agent = makeAgent('inactive-session')
   const value = await status.execute({ limit: 2 }, { agent, signal: new AbortController().signal })

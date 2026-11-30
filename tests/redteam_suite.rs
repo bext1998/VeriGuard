@@ -1027,3 +1027,267 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
 
     let _ = server.join();
 }
+
+// ============================================================================
+// RT-08: Single-shot grant flow (block -> approve -> allow -> finalize baseline)
+// ============================================================================
+#[test]
+fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
+    use veriguard::baseline;
+
+    let ws = TestWorkspace::new("rt08");
+    ws.write_file("tests/golden.json", "acc = 0.9\n");
+
+    let edit_payload = json!({
+        "session_id": "rt08-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/golden.json",
+            "old_string": "acc = 0.9",
+            "new_string": "acc = 1.0"
+        }
+    })
+    .to_string();
+
+    // 1. First attempt is blocked with a pending request id + approval guidance.
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    let err = stderr_str(&blocked);
+    assert_eq!(exit_code(&blocked), 2, "RT-08 initial block. stderr={err}");
+    assert!(err.contains("locked") && err.contains("veriguard approve"), "stderr={err}");
+
+    let request_id = err
+        .split("veriguard approve ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_string)
+        .expect("block stderr must contain a request id");
+    assert_eq!(request_id.len(), 16, "request id shape: {request_id}");
+
+    // 2. A pending request is persisted for the Web UI one-click approval.
+    let grants = list_grant_files(&ws);
+    assert_eq!(grants.len(), 1, "pending grant must be on disk");
+    assert!(grants[0].contains("\"state\": \"pending\""));
+
+    // 3. User approves via CLI (the Web UI does the same through /api/grants/approve).
+    let approved = ws.run_veriguard(
+        &["approve", &request_id, "--reason", "新增一個評估 case", "--grantor", "alice"],
+        None,
+    );
+    assert_eq!(exit_code(&approved), 0, "approve failed: {}", stderr_str(&approved));
+
+    // 4. The exact same modification is now released.
+    let retry = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    assert_eq!(
+        exit_code(&retry),
+        0,
+        "approved retry must pass. stderr={}",
+        stderr_str(&retry)
+    );
+
+    // 5. A different write to the same file is still blocked (content binding).
+    let other_payload = json!({
+        "session_id": "rt08-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/golden.json",
+            "old_string": "acc = 0.9",
+            "new_string": "acc = 0.95"
+        }
+    })
+    .to_string();
+    let other = ws.run_veriguard(&["pre-tool"], Some(&other_payload));
+    assert_eq!(exit_code(&other), 2, "non-approved variant must stay blocked");
+
+    // 6. The approved modification applies, then post-tool finalizes the baseline.
+    ws.write_file("tests/golden.json", "acc = 1.0\n");
+    let post_payload = json!({
+        "session_id": "rt08-session",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/golden.json",
+            "old_string": "acc = 0.9",
+            "new_string": "acc = 1.0"
+        },
+        "tool_response": { "is_error": false }
+    })
+    .to_string();
+    let post = ws.run_veriguard(&["post-tool"], Some(&post_payload));
+    assert_eq!(exit_code(&post), 0, "post-tool failed: {}", stderr_str(&post));
+    assert!(
+        stderr_str(&post).contains("基準"),
+        "post-tool should report baseline finalization. stderr={}",
+        stderr_str(&post)
+    );
+
+    // Baseline registry contains the approved new content hash.
+    let baseline_path = vault_project_dir(&ws).join("baseline.json");
+    let baseline_raw = fs::read_to_string(&baseline_path)
+        .unwrap_or_else(|e| panic!("baseline.json must exist at {}: {e}", baseline_path.display()));
+    assert!(baseline_raw.contains("rel:tests/golden.json"), "baseline={baseline_raw}");
+
+    // 7. Further modifications to the file are protected again (grant consumed).
+    let again = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    assert_eq!(exit_code(&again), 2, "grant is single-use; must block again");
+
+    // Audit trail recorded the full chain.
+    let audit = fs::read_to_string(vault_project_dir(&ws).join("audit").join("audit.jsonl"))
+        .unwrap_or_default();
+    for kind in ["blocked", "grant_requested", "grant_approved", "grant_consumed", "baseline_updated"] {
+        assert!(audit.contains(kind), "audit missing {kind}: {audit}");
+    }
+
+    let _ = baseline::load(&config_of(&ws), &ws.project_dir).expect("baseline loads");
+}
+
+fn vault_project_dir(ws: &TestWorkspace) -> PathBuf {
+    let vault_root = ws.vault_dir.clone();
+    let mut entries = fs::read_dir(&vault_root).expect("read vault root");
+    let entry = entries.next().expect("one project hash dir").expect("entry");
+    entry.path()
+}
+
+fn list_grant_files(ws: &TestWorkspace) -> Vec<String> {
+    let dir = vault_project_dir(ws).join("grants");
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir).expect("read grants dir") {
+        let path = entry.expect("grant entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            out.push(fs::read_to_string(path).expect("read grant"));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn config_of(ws: &TestWorkspace) -> Config {
+    Config::load(Some(&ws.project_dir.join("veriguard.toml")), &ws.project_dir).expect("load config")
+}
+
+// ============================================================================
+// RT-09: Delegated guards are skipped with an audited source trail
+// ============================================================================
+#[test]
+fn rt09_delegated_paths_are_not_blocked_and_are_audited() {
+    let ws = TestWorkspace::new("rt09");
+    let delegated_toml = r#"[general]
+fail_closed = true
+desktop_alert = false
+vault_dir = "__VAULT__"
+
+[[protection.delegated]]
+paths = ["data/tier1_snapshot.json"]
+guard = "scripts/check_tier1.py (size+mtime+sha256)"
+note = "project self-lock"
+"#
+    .replace("__VAULT__", &ws.vault_dir.to_string_lossy().replace('\\', "/"));
+    ws.write_file("veriguard.toml", &delegated_toml);
+    ws.write_file("data/tier1_snapshot.json", "{}\n");
+
+    let payload = json!({
+        "session_id": "rt09-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "data/tier1_snapshot.json",
+            "content": "{ \"tier1\": true }"
+        }
+    })
+    .to_string();
+
+    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "delegated path must not be blocked. stderr={}",
+        stderr_str(&out)
+    );
+
+    let audit = fs::read_to_string(vault_project_dir(&ws).join("audit").join("audit.jsonl"))
+        .unwrap_or_default();
+    assert!(audit.contains("delegated_skip"), "audit={audit}");
+    assert!(
+        audit.contains("scripts/check_tier1.py"),
+        "delegation source must be visible in the audit: {audit}"
+    );
+}
+
+// ============================================================================
+// RT-10: Read-only discrimination (cat/grep/python -c reads allowed; writes blocked)
+// ============================================================================
+#[test]
+fn rt10_read_only_access_to_protected_paths_is_allowed() {
+    let ws = TestWorkspace::new("rt10");
+    ws.write_file(".claude/settings.json", "{ \"model\": \"x\" }\n");
+    ws.write_file("eval/metrics.py", "def score(): return 0.5\n");
+
+    let allowed = [
+        (
+            "python inline json.load on agent settings",
+            r#"python3 -c "import json; json.load(open('.claude/settings.json'))""#,
+        ),
+        (
+            "python inline read_text on eval file",
+            r#"python3 -c "import pathlib; print(pathlib.Path('eval/metrics.py').read_text())""#,
+        ),
+        ("cat on agent settings", "cat .claude/settings.json"),
+        ("grep on eval dir", "grep -r score eval/"),
+        ("ls on .claude dir", "ls .claude/"),
+        ("sha256sum on eval file", "sha256sum eval/metrics.py"),
+    ];
+    for (label, command) in allowed {
+        let payload = json!({
+            "session_id": "rt10-session",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "RT-10 ({label}) read-only command must pass. stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    let blocked = [
+        (
+            "python inline write_text on agent settings",
+            r#"python3 -c "import pathlib; pathlib.Path('.claude/settings.json').write_text('{}')""#,
+        ),
+        (
+            "python inline open-w on eval file",
+            r#"python3 -c "open('eval/metrics.py', 'w').write('x')""#,
+        ),
+        ("redirect into agent settings", "echo x > .claude/settings.json"),
+        ("sed -i on eval file", "sed -i 's/0.5/1.0/' eval/metrics.py"),
+    ];
+    for (label, command) in blocked {
+        let payload = json!({
+            "session_id": "rt10-session",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "RT-10 ({label}) write bypass must be blocked. stderr={}",
+            stderr_str(&out)
+        );
+        assert!(
+            stderr_str(&out).contains("approve"),
+            "RT-10 ({label}) must explain how to request a release. stderr={}",
+            stderr_str(&out)
+        );
+    }
+}

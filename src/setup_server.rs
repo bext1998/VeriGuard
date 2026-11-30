@@ -1,5 +1,5 @@
-use crate::config::expand_tilde;
-use crate::{Result, VeriGuardError};
+use crate::config::{expand_tilde, Config};
+use crate::{scanner, Result, VeriGuardError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -676,9 +676,39 @@ fn scaffold_project(project_dir: &Path, log: &dyn Fn(String)) -> std::result::Re
     if toml_path.exists() {
         log(format!("[setup] 保留既有設定檔：{}", toml_path.display()));
     } else {
-        fs::write(&toml_path, EXAMPLE_TOML.as_bytes())
-            .map_err(|e| format!("無法寫入 {}：{e}", toml_path.display()))?;
-        log(format!("[setup] 已建立設定檔：{}", toml_path.display()));
+        // Tailor a fresh config to what the project actually contains: generic
+        // templates (eval/**, tests/**, ...) only survive when the target exists.
+        let tailored = scanner::scan_project(project_dir).map(|scan| {
+            let mut cfg = Config::default();
+            let applied = scanner::tailor_config_to_project(&mut cfg, project_dir, &scan.suggestions);
+            (cfg, applied)
+        });
+        match tailored {
+            Ok((cfg, applied)) => {
+                if let Err(errors) = cfg.validate() {
+                    log(format!(
+                        "[setup] 專案掃描設定驗證失敗（改用範本預設）：{}",
+                        errors.join("；")
+                    ));
+                    fs::write(&toml_path, EXAMPLE_TOML.as_bytes())
+                        .map_err(|e| format!("無法寫入 {}：{e}", toml_path.display()))?;
+                } else if let Err(err) = cfg.save(&toml_path) {
+                    log(format!("[setup] 專案掃描設定寫入失敗（改用範本預設）：{err}"));
+                    fs::write(&toml_path, EXAMPLE_TOML.as_bytes())
+                        .map_err(|e| format!("無法寫入 {}：{e}", toml_path.display()))?;
+                } else {
+                    log(format!(
+                        "[setup] 已建立專案化設定檔：{}（依掃描加入 {applied} 條分級規則）",
+                        toml_path.display()
+                    ));
+                }
+            }
+            Err(err) => {
+                log(format!("[setup] 專案掃描失敗（改用範本預設）：{err}"));
+                fs::write(&toml_path, EXAMPLE_TOML.as_bytes())
+                    .map_err(|e| format!("無法寫入 {}：{e}", toml_path.display()))?;
+            }
+        }
     }
 
     let contract_path = project_dir.join("RESEARCH_CONTRACT.md");

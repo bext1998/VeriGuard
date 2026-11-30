@@ -96,6 +96,7 @@ The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
 1. Copy [`configs/veriguard.example.toml`](configs/veriguard.example.toml) to `veriguard.toml` in your project root:
    - `[general]`: `fail_closed`, `desktop_alert`, `vault_dir`, `session_log_dir`
    - `[immutable]`: `paths` (glob patterns for protected evaluation, test, contract, and agent-config files)
+   - `[protection]`: tiered rules (`locked` / `confirm` / `audit` / `delegated`), `locked_grant_mode`, `grant_ttl_secs`, `default_tier` — see the section above
    - `[bash_guard]`: `block_force_git`, `block_inline_interpreters_on_immutable`, `blocked_commands`
    - `[ml_linter]`: `enabled`, `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`
    - `[cross_auditor]`: `enabled`, `contract_file`, `provider`, `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs`
@@ -117,6 +118,77 @@ veriguard vault restore <snapshot-id>
 ```
 
 You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand.
+
+---
+
+## Tiered Protection & Single-Shot Release (v1.1)
+
+Instead of only a flat `[immutable]` blocklist, VeriGuard supports three protection tiers plus an external-guard delegation list in `veriguard.toml`:
+
+| Tier | Behavior |
+| --- | --- |
+| `locked` | Writes are blocked (exit 2); optionally releasable via a single-shot approval. |
+| `confirm` | Writes are blocked until the user approves a single-shot grant. |
+| `audit` | Writes are permitted and recorded in the audit log. |
+| `delegated` | Handled by the project's own guard (e.g. a hash-locked golden snapshot); VeriGuard skips and audits the delegation source. |
+
+```toml
+[protection]
+locked_grant_mode = "allowed"   # "disabled" seals locked paths completely
+grant_ttl_secs = 900
+default_tier = "none"           # unlisted paths: only the pre-edit vault snapshot applies
+
+[[protection.rules]]
+paths = ["RESEARCH_CONTRACT.md", "golden/**"]
+tier = "locked"
+
+[[protection.rules]]
+paths = ["AGENTS.md", ".claude/settings.json"]
+tier = "confirm"
+
+[[protection.delegated]]
+paths = ["data/tier1_snapshot.json"]
+guard = "scripts/check_tier1.py (size+mtime+sha256)"
+```
+
+Trust-boundary core paths (`~/.claude/**`, `~/.codex/**`, `.codex/hooks.json`, `.git/hooks/**`, `veriguard.toml`) form a **mandatory floor**: always locked, never downgradeable.
+
+### Single-Shot Release Flow
+
+When a protected write is blocked, the diagnostic includes the protection tier, the matched rule and its source, and a **request id**; the request is also recorded on disk so the Web UI can show it with one-click approval:
+
+1. Agent's write is blocked (exit 2) → a `pending` grant is recorded automatically.
+2. Approve it via the Web UI (`veriguard ui` → 「保護與放行」 tab → 核准) or CLI:
+   ```bash
+   veriguard approve <request-id> --reason "why this one change is needed"
+   veriguard grants list          # inspect / revoke
+   veriguard grants revoke <id>
+   ```
+3. The agent retries the **exact same modification** — the pre-tool check consumes the grant and releases only that write (content-hash bound: any other change stays blocked).
+4. `post-tool` finalizes: the new content is committed to the CAS vault and the baseline registry (`baseline.json`), and the full chain (blocked → requested → approved → consumed → baseline updated) is written to the audit log with the approver, reason, and timestamps.
+
+### Read/Write Discrimination in Bash
+
+`bash_guard` classifies commands semantically: read-only tools (`cat`, `grep`, `rg`, `ls`, `sha256sum`, read-only `git`, …) may reference protected paths; inline interpreters are analyzed with `tree-sitter` — a `python -c` script is allowed when it is **provably read-only** (e.g. `json.load(open(...))`, `read_text()`), and blocked conservatively for write sinks, dynamic modes, or unknown calls. Write semantics (`sed -i`, `>` redirects, `tee`, `rm`, destructive `git`, mutating `find -delete/-exec`) remain fail-closed (RT-02).
+
+### Project-Tailored Protection List
+
+```bash
+veriguard scan          # checklist of suggestions based on what actually exists
+veriguard scan --json   # machine-readable
+veriguard scan --apply  # merge suggestions into veriguard.toml (existing rules kept)
+```
+
+The setup wizard (`veriguard-setup`) and the Web UI run the same scan: generic templates (`eval/**`, `tests/**`, `benchmarks/**`) are only applied when the target actually exists in the project.
+
+### Status & Audit
+
+```bash
+veriguard status            # tiers, delegated guards, pending grants, recent audit events
+veriguard status --json
+```
+
+The audit log (JSONL, `<vault>/<project>/audit/audit.jsonl`, disable via `[general] audit_log = false`) records: `blocked`, `grant_requested`, `grant_approved`, `grant_consumed`, `grant_finalized`, `baseline_updated`, `write_logged`, `delegated_skip`, and `protection_updated`.
 
 ---
 

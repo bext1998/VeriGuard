@@ -1,8 +1,12 @@
 use crate::auditor;
-use crate::config::{expand_tilde, recommended_key_file_path, Config};
-use crate::policy::{normalize_lexical, strip_verbatim_prefix};
+use crate::config::{
+    expand_tilde, recommended_key_file_path, Config,
+};
+use crate::grants;
+use crate::policy::{normalize_lexical, strip_verbatim_prefix, ImmutableMatcher};
+use crate::scanner;
 use crate::vault;
-use crate::{Result, VeriGuardError};
+use crate::{auditlog, Result, VeriGuardError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -194,6 +198,11 @@ impl UiServer {
             ("POST", "/api/key-file") => self.api_write_key_file(&req.body),
             ("POST", "/api/test-connection") => self.api_test_connection(&req.body),
             ("POST", "/api/contract") => self.api_save_contract(&req.body),
+            ("GET", "/api/grants") => self.api_list_grants(),
+            ("POST", "/api/grants/approve") => self.api_approve_grant(&req.body),
+            ("POST", "/api/grants/revoke") => self.api_revoke_grant(&req.body),
+            ("GET", "/api/scan") => self.api_scan(),
+            ("POST", "/api/scan/apply") => self.api_scan_apply(&req.body),
             ("POST", "/api/shutdown") => {
                 self.shutdown.store(true, Ordering::SeqCst);
                 json_ok(json!({ "ok": true, "message": "server shutting down" }))
@@ -234,6 +243,27 @@ impl UiServer {
             .take(20)
             .collect::<Vec<_>>();
 
+        grants::expire_stale(&config, &self.project_root);
+        let grant_records = grants::list(&config, &self.project_root);
+        let audit_tail = auditlog::tail(&config, &self.project_root, 10);
+        let protection_entries = ImmutableMatcher::new(&config, &self.project_root)
+            .map(|m| {
+                m.entries()
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "patterns": e.patterns,
+                            "tier": e.tier_label(),
+                            "allow_single_grant": e.allow_single_grant,
+                            "source": e.source,
+                            "delegated_guard": e.delegated_guard,
+                            "delegated_note": e.delegated_note,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
         let binary_path = std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "veriguard".to_string());
@@ -254,6 +284,9 @@ impl UiServer {
                 "template": CONTRACT_TEMPLATE,
             },
             "snapshots": snapshots,
+            "grants": grant_records,
+            "audit_tail": audit_tail,
+            "protection_entries": protection_entries,
         }))
     }
 
@@ -399,6 +432,138 @@ impl UiServer {
             "ok": true,
             "path": target.display().to_string(),
             "message": format!("已儲存契約檔：{}", target.display()),
+        }))
+    }
+
+    fn api_list_grants(&self) -> HttpResponse {
+        let (config, _) = match self.load_current_config() {
+            Ok(v) => v,
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+        };
+        grants::expire_stale(&config, &self.project_root);
+        json_ok(json!({
+            "grants": grants::list(&config, &self.project_root),
+            "audit_tail": auditlog::tail(&config, &self.project_root, 10),
+        }))
+    }
+
+    fn api_approve_grant(&self, body: &[u8]) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct ApproveRequest {
+            request_id: String,
+            #[serde(default)]
+            reason: Option<String>,
+            #[serde(default)]
+            grantor: Option<String>,
+        }
+        let req: ApproveRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => return json_error(400, "Bad Request", &format!("請求格式錯誤：{err}")),
+        };
+        let (config, _) = match self.load_current_config() {
+            Ok(v) => v,
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+        };
+        let grantor = req
+            .grantor
+            .filter(|g| !g.trim().is_empty())
+            .or_else(|| Some("web-ui".to_string()));
+        match grants::approve(
+            &config,
+            &self.project_root,
+            req.request_id.trim(),
+            req.reason.as_deref(),
+            grantor.as_deref(),
+        ) {
+            Ok(record) => json_ok(json!({
+                "ok": true,
+                "message": format!(
+                    "已核准單次放行 {}（僅限本次修改）；下一次代理重試時自動放行，完成後自動更新基準。",
+                    record.request_id
+                ),
+                "grant": record,
+            })),
+            Err(err) => json_error(400, "Bad Request", &err.to_string()),
+        }
+    }
+
+    fn api_revoke_grant(&self, body: &[u8]) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct RevokeRequest {
+            request_id: String,
+        }
+        let req: RevokeRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => return json_error(400, "Bad Request", &format!("請求格式錯誤：{err}")),
+        };
+        let (config, _) = match self.load_current_config() {
+            Ok(v) => v,
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+        };
+        match grants::revoke(&config, &self.project_root, req.request_id.trim()) {
+            Ok(record) => json_ok(json!({
+                "ok": true,
+                "message": format!("已撤銷放行請求 {}", record.request_id),
+            })),
+            Err(err) => json_error(400, "Bad Request", &err.to_string()),
+        }
+    }
+
+    fn api_scan(&self) -> HttpResponse {
+        match scanner::scan_project(&self.project_root) {
+            Ok(scan) => serde_json::to_value(&scan)
+                .map(json_ok)
+                .unwrap_or_else(|_| json_ok(json!({}))),
+            Err(err) => json_error(500, "Internal Server Error", &err.to_string()),
+        }
+    }
+
+    fn api_scan_apply(&self, body: &[u8]) -> HttpResponse {
+        #[derive(Deserialize)]
+        struct ScanApplyRequest {
+            /// Indices into the suggestion list returned by `GET /api/scan`.
+            indices: Vec<usize>,
+        }
+        let req: ScanApplyRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(err) => return json_error(400, "Bad Request", &format!("請求格式錯誤：{err}")),
+        };
+        let scan = match scanner::scan_project(&self.project_root) {
+            Ok(s) => s,
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+        };
+        let selected: Vec<scanner::Suggestion> = req
+            .indices
+            .iter()
+            .filter_map(|i| scan.suggestions.get(*i).cloned())
+            .collect();
+        if selected.is_empty() {
+            return json_error(400, "Bad Request", "未選取任何建議");
+        }
+
+        let (mut config, _) = match self.load_current_config() {
+            Ok(v) => v,
+            Err(err) => return json_error(500, "Internal Server Error", &err.to_string()),
+        };
+        let applied = scanner::apply_suggestions(&mut config, &selected);
+        if let Err(errors) = config.validate() {
+            return json_error(400, "Bad Request", &errors.join("；"));
+        }
+        if let Err(err) = config.save(&self.config_path) {
+            return json_error(500, "Internal Server Error", &format!("寫入設定檔失敗：{err}"));
+        }
+        auditlog::try_append_event(
+            &config,
+            &self.project_root,
+            auditlog::make_event(
+                "protection_updated",
+                json!({ "source": "web-ui scan", "applied": applied }),
+            ),
+        );
+        json_ok(json!({
+            "ok": true,
+            "applied": applied,
+            "message": format!("已套用 {applied} 條掃描建議至 {}", self.config_path.display()),
         }))
     }
 }
@@ -663,6 +828,104 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}/v1/chat/completions"), handle)
+    }
+
+    #[test]
+    fn ui_server_grants_scan_and_approval_flow() {
+        let project_dir = unique_temp_dir("veriguard_ui_grants");
+        let config_path = project_dir.join("veriguard.toml");
+        fs::write(&config_path, "[general]\nfail_closed = true\n").expect("seed config");
+        fs::create_dir_all(project_dir.join("eval")).expect("seed eval dir");
+        fs::write(project_dir.join("eval/metrics.py"), "x").expect("seed eval file");
+        fs::create_dir_all(project_dir.join("tests")).expect("seed tests dir");
+        fs::write(project_dir.join("tests/golden.json"), "{\"acc\": 0.9}\n").expect("seed golden");
+
+        let server = UiServer::bind(&UiServerOptions {
+            project_root: project_dir.clone(),
+            config_path: config_path.clone(),
+            port: 0,
+            open_browser: false,
+        })
+        .expect("bind ui server");
+        let base_url = server.url();
+        let token = server.token().to_string();
+        let server_thread = thread::spawn(move || server.run_until_shutdown());
+
+        let get = |path: &str| -> Value {
+            ureq::get(&format!("{base_url}{}", path.trim_start_matches('/')))
+                .set("X-VeriGuard-Token", &token)
+                .call()
+                .expect("GET")
+                .into_json()
+                .expect("json")
+        };
+        let post = |path: &str, body: Value| -> Value {
+            ureq::post(&format!("{base_url}{}", path.trim_start_matches('/')))
+                .set("X-VeriGuard-Token", &token)
+                .send_json(body)
+                .expect("POST")
+                .into_json()
+                .expect("json")
+        };
+        let post_status = |path: &str, body: Value| -> u16 {
+            match ureq::post(&format!("{base_url}{}", path.trim_start_matches('/')))
+                .set("X-VeriGuard-Token", &token)
+                .send_json(body)
+            {
+                Err(ureq::Error::Status(code, _)) => code,
+                other => panic!("expected HTTP error status, got {other:?}"),
+            }
+        };
+
+        // 1. Scan returns project-specific suggestions (eval exists, nonexistent trees absent).
+        let scan = get("/api/scan");
+        let suggestions = scan["suggestions"].as_array().expect("suggestions");
+        let suggested_paths: Vec<&str> = suggestions
+            .iter()
+            .flat_map(|s| s["paths"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()))
+            .collect();
+        assert!(suggested_paths.iter().any(|p| *p == "eval/**"));
+        assert!(!suggested_paths.iter().any(|p| *p == "benchmarks/**"));
+
+        // 2. Applying the golden suggestion records a locked tier rule.
+        let golden_idx = suggestions
+            .iter()
+            .position(|s| {
+                s["paths"].as_array().unwrap().iter().any(|p| p.as_str() == Some("eval/**"))
+            })
+            .expect("eval suggestion index");
+        let applied = post("/api/scan/apply", json!({ "indices": [golden_idx] }));
+        assert_eq!(applied["ok"], Value::Bool(true));
+        let reloaded = Config::load(Some(&config_path), &project_dir).expect("reload");
+        assert!(reloaded
+            .protection
+            .rules
+            .iter()
+            .any(|r| r.tier == crate::config::Tier::Locked
+                && r.paths.iter().any(|p| p == "eval/**")));
+
+        // 3. State exposes grants + protection entries.
+        let state = get("/api/state");
+        assert!(state["protection_entries"].as_array().expect("entries").len() > 0);
+        assert_eq!(state["grants"].as_array().map(Vec::len), Some(0));
+
+        // 4. Approving an unknown request id returns a 400 (not a panic/fail-open).
+        assert_eq!(
+            post_status("/api/grants/approve", json!({ "request_id": "0123456789abcdef" })),
+            400
+        );
+
+        // 5. Revoke of an unknown id also 400s.
+        assert_eq!(
+            post_status("/api/grants/revoke", json!({ "request_id": "0123456789abcdef" })),
+            400
+        );
+
+        let shut: Value = post("/api/shutdown", json!({}));
+        assert_eq!(shut["ok"], Value::Bool(true));
+        server_thread.join().expect("join").expect("server exited cleanly");
+
+        let _ = fs::remove_dir_all(&project_dir);
     }
 
     #[test]

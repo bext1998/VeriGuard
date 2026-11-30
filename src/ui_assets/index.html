@@ -69,6 +69,18 @@
             </button>
           </li>
           <li>
+            <button type="button" class="nav-btn" role="tab" id="tab-protection" aria-selected="false" aria-controls="panel-protection" data-tab="protection">
+              <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="18" height="11" x="3" y="11" rx="2"/>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+              <span class="nav-text">
+                <span class="nav-title">保護與放行</span>
+                <span class="nav-desc">分級保護、單次放行與掃描</span>
+              </span>
+            </button>
+          </li>
+          <li>
             <button type="button" class="nav-btn" role="tab" id="tab-contract" aria-selected="false" aria-controls="panel-contract" data-tab="contract">
               <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/>
@@ -518,6 +530,105 @@
                   </div>
                 </div>
               </fieldset>
+            </div>
+          </div>
+        </section>
+
+        <!-- 分頁 2.5：保護與放行 -->
+        <section id="panel-protection" class="tab-panel" role="tabpanel" aria-labelledby="tab-protection" hidden>
+          <div class="page-header">
+            <div>
+              <h2 id="protection-heading">保護與放行</h2>
+              <p class="page-desc">分級保護（locked / confirm / audit / delegated）、單次放行請求，以及專案掃描建議。被擋下的寫入會自動出現在下方「放行請求」清單，點擊核准即可單次放行。</p>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;width:100%">
+                <div>
+                  <h3>放行請求（Pending / Approved Grants）</h3>
+                  <p class="card-desc">代理被擋下的每一筆修改都會自動建立請求；核准後僅放行「同一檔、同一內容狀態」的下一次修改，完成後自動更新基準並留下稽核紀錄。</p>
+                </div>
+                <button type="button" id="btn-refresh-grants" class="btn btn-outline btn-sm">重新整理</button>
+              </div>
+            </div>
+            <div class="card-content">
+              <div id="grants-list" aria-live="polite"><p class="muted-text">載入中…</p></div>
+              <div class="separator"></div>
+              <div class="field">
+                <label for="grant-approve-reason">核准原因（寫入稽核紀錄）</label>
+                <input type="text" id="grant-approve-reason" name="grant_reason" placeholder="例如：需要新增一個評估 case，已與 PI 確認">
+              </div>
+              <p class="muted-text">核准時請先在清單中選取請求（點擊卡片），再點「核准所選請求」。</p>
+              <div class="action-row">
+                <button type="button" id="btn-approve-grant" class="btn btn-primary btn-sm">核准所選請求</button>
+                <button type="button" id="btn-revoke-grant" class="btn btn-outline btn-sm">撤銷所選請求</button>
+              </div>
+              <div class="separator"></div>
+              <div class="field field-last">
+                <label>近期稽核事件（audit log）</label>
+                <pre id="audit-tail" class="audit-pre" style="max-height:200px;overflow:auto;font-size:12px;white-space:pre-wrap">（無）</pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>專案掃描與保護建議</h3>
+              <p class="card-desc">掃描專案實際存在的 golden／快照／預測檔、評估測試目錄與規範設定檔，提出分級建議；不會建議不存在的通用範本。</p>
+            </div>
+            <div class="card-content">
+              <div class="action-row">
+                <button type="button" id="btn-run-scan" class="btn btn-outline btn-sm">掃描專案</button>
+                <button type="button" id="btn-apply-scan" class="btn btn-primary btn-sm" disabled>套用所選建議</button>
+              </div>
+              <div id="scan-results" class="field-last"><p class="muted-text">尚未掃描。</p></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>分級保護設定（[protection]）</h3>
+              <p class="card-desc">與 [immutable] 並行的新分級規則；明確規則優先於 legacy [immutable] 預設。核心信任邊界（~/.claude/**、~/.codex/**、.codex/hooks.json、.git/hooks/**、veriguard.toml）為 mandatory floor，恆為 locked 且不可降級。</p>
+            </div>
+            <div class="card-content">
+              <div class="field">
+                <label for="protection-locked-grant-mode">locked 路徑單次放行（locked_grant_mode）</label>
+                <select id="protection-locked-grant-mode" name="locked_grant_mode">
+                  <option value="allowed">allowed（允許單次放行）</option>
+                  <option value="disabled">disabled（完全封死）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="protection-grant-ttl">放行有效時間（grant_ttl_secs，30 ~ 86400 秒）</label>
+                <input type="number" id="protection-grant-ttl" name="grant_ttl_secs" min="30" max="86400" value="900">
+              </div>
+              <div class="field">
+                <label for="protection-default-tier">未列出路徑預設（default_tier）</label>
+                <select id="protection-default-tier" name="default_tier">
+                  <option value="none">none（僅 Vault 預寫快照，無額外訊息）</option>
+                  <option value="audit">audit（寫入並記錄稽核）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="protection-rules-json">分級規則（[[protection.rules]]，JSON 陣列）</label>
+                <textarea id="protection-rules-json" name="protection_rules" rows="7" spellcheck="false" placeholder='[{"paths":["golden/**"],"tier":"locked","allow_single_grant":true,"note":"評估基準"}]'></textarea>
+              </div>
+              <div class="field field-last">
+                <label for="protection-delegated-json">外部分工清單（[[protection.delegated]]，JSON 陣列）</label>
+                <textarea id="protection-delegated-json" name="protection_delegated" rows="5" spellcheck="false" placeholder='[{"paths":["data/tier1_snapshot.json"],"guard":"scripts/check_tier1.py","note":"已由專案自身雜湊鎖定負責"}]'></textarea>
+              </div>
+            </div>
+          </div>
+
+          <div class="card field-last">
+            <div class="card-header">
+              <h3>目前生效的保護規則（唯讀）</h3>
+              <p class="card-desc">優先序由上至下：floor > delegated > 明確規則 > legacy [immutable]；同一層內先列者優先。</p>
+            </div>
+            <div class="card-content field-last">
+              <div id="protection-entries"><p class="muted-text">載入中…</p></div>
             </div>
           </div>
         </section>

@@ -1,11 +1,15 @@
 pub mod auditor;
 pub mod bash_guard;
+pub mod baseline;
 pub mod config;
+pub mod grants;
 pub mod ml_linter;
 pub mod notify;
 pub mod policy;
 pub mod protocol;
+pub mod scanner;
 pub mod setup_server;
+pub mod auditlog;
 pub mod ui_server;
 pub mod vault;
 
