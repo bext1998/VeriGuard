@@ -1,0 +1,23 @@
+# Normalize line endings so Windows and POSIX checkouts produce identical diffs.
+* text=auto eol=lf
+
+# PowerShell scripts are edited and run natively on Windows.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell scripts must keep LF to stay executable on POSIX.
+*.sh text eol=lf
+
+# Keep the lockfile stable across platforms.
+Cargo.lock text eol=lf
+
+# Binary assets.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.gz binary
+*.zip binary
+*.exe binary

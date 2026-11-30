@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    name: Rust / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets
+
+      - name: Version consistency
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/check-version.sh
+
+      - name: Build
+        run: cargo build --all-targets --locked
+
+      - name: Test
+        run: cargo test --all-targets --locked --no-fail-fast
+
+  plugin-js:
+    name: dsh plugin / node (windows)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: plugin-js
+
+      - name: Build veriguard (debug)
+        run: cargo build --bin veriguard
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run plugin tests
+        working-directory: plugins/dsh-veriguard
+        shell: bash
+        env:
+          VERIGUARD_TEST_BIN: ${{ github.workspace }}/target/debug/veriguard.exe
+        run: node --test test/*.test.mjs
+
+  installer:
+    name: Standalone installer / windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: installer
+
+      - name: Build embedded setup wizard
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+
+      - name: Smoke test release binaries
+        shell: pwsh
+        run: |
+          $veriguard = "./target/release/veriguard.exe"
+          $setup = "./target/release/veriguard-setup.exe"
+          foreach ($bin in @($veriguard, $setup)) {
+            if (-not (Test-Path $bin)) { throw "missing artifact: $bin" }
+          }
+          $version = & $veriguard --version
+          if ($LASTEXITCODE -ne 0) { throw "veriguard --version failed" }
+          Write-Host "built: $version"
+          $help = & $veriguard --help
+          if ($LASTEXITCODE -ne 0) { throw "veriguard --help failed" }
+          $sizeMb = [math]::Round((Get-Item $setup).Length / 1MB, 2)
+          if ($sizeMb -lt 1) { throw "veriguard-setup.exe looks too small ($sizeMb MB): embedded binary missing?" }
+          Write-Host "veriguard-setup.exe = $sizeMb MB"

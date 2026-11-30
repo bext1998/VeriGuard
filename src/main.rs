@@ -6,8 +6,7 @@ use veriguard::config::Config;
 use veriguard::protocol::{HookDecision, HookPayload};
 use veriguard::ui_server::{self, UiServerOptions};
 use veriguard::{
-    auditor, auditlog, bash_guard, grants, ml_linter, notify, policy, scanner, vault,
-    Result,
+    auditlog, auditor, bash_guard, grants, ml_linter, notify, policy, scanner, vault, Result,
 };
 
 /// Global fail-closed state. Defaults to `true` before configuration is loaded
@@ -263,7 +262,11 @@ fn run_antigravity(cli: Cli) -> i32 {
     let payload = match HookPayload::from_reader(std::io::stdin().lock()) {
         Ok(p) => p,
         Err(err) => {
-            emit_antigravity_error(&cli.command, &format!("[VeriGuard FAIL-CLOSED] {err}"), false);
+            emit_antigravity_error(
+                &cli.command,
+                &format!("[VeriGuard FAIL-CLOSED] {err}"),
+                false,
+            );
             return 0;
         }
     };
@@ -273,7 +276,11 @@ fn run_antigravity(cli: Cli) -> i32 {
     let project_root = match discover_antigravity_root(&cli, &payload) {
         Some(root) => root,
         None if cli.config.is_none() => {
-            emit_antigravity_decision(&cli.command, &HookDecision::Allow, payload.continuation_active);
+            emit_antigravity_decision(
+                &cli.command,
+                &HookDecision::Allow,
+                payload.continuation_active,
+            );
             return 0;
         }
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -294,11 +301,7 @@ fn run_antigravity(cli: Cli) -> i32 {
 
     let result: Result<HookDecision> = match &cli.command {
         Commands::SessionInit => {
-            auditor::clear_session_activity(
-                &config,
-                &project_root,
-                payload.session_id.as_deref(),
-            );
+            auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
             let d = vault::init_session(&config, &project_root, &payload);
             if let Ok(ref dec) = d {
                 maybe_alert(&config, "Session Init Blocked", dec);
@@ -337,8 +340,12 @@ fn run_antigravity(cli: Cli) -> i32 {
                 d
             }
         }
-        Commands::Vault { .. } | Commands::Ui { .. } | Commands::Approve { .. } | Commands::Grants { .. }
-        | Commands::Scan { .. } | Commands::Status { .. } => Ok(HookDecision::Allow),
+        Commands::Vault { .. }
+        | Commands::Ui { .. }
+        | Commands::Approve { .. }
+        | Commands::Grants { .. }
+        | Commands::Scan { .. }
+        | Commands::Status { .. } => Ok(HookDecision::Allow),
     };
 
     match result {
@@ -391,9 +398,15 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
                 }
             }
         },
-        Commands::SessionInit | Commands::PostMlLint | Commands::PostTool | Commands::Vault { .. }
-        | Commands::Ui { .. } | Commands::Approve { .. } | Commands::Grants { .. }
-        | Commands::Scan { .. } | Commands::Status { .. } => {
+        Commands::SessionInit
+        | Commands::PostMlLint
+        | Commands::PostTool
+        | Commands::Vault { .. }
+        | Commands::Ui { .. }
+        | Commands::Approve { .. }
+        | Commands::Grants { .. }
+        | Commands::Scan { .. }
+        | Commands::Status { .. } => {
             json!({})
         }
     };
@@ -422,8 +435,13 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
                 "errorMessage": { "userMessage": reason }
             }]
         }),
-        Commands::PostMlLint | Commands::PostTool | Commands::Vault { .. } | Commands::Ui { .. }
-        | Commands::Approve { .. } | Commands::Grants { .. } | Commands::Scan { .. }
+        Commands::PostMlLint
+        | Commands::PostTool
+        | Commands::Vault { .. }
+        | Commands::Ui { .. }
+        | Commands::Approve { .. }
+        | Commands::Grants { .. }
+        | Commands::Scan { .. }
         | Commands::Status { .. } => json!({}),
     };
     println!("{out}");
@@ -569,11 +587,7 @@ fn execute(cli: Cli) -> Result<HookDecision> {
     match cli.command {
         Commands::SessionInit => {
             let payload = HookPayload::from_reader(std::io::stdin().lock())?;
-            auditor::clear_session_activity(
-                &config,
-                &project_root,
-                payload.session_id.as_deref(),
-            );
+            auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
             let decision = vault::init_session(&config, &project_root, &payload)?;
             maybe_alert(&config, "Session Init Blocked", &decision);
             Ok(decision)
@@ -621,7 +635,10 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             run_grants(&config, &project_root, action)?;
             Ok(HookDecision::Allow)
         }
-        Commands::Scan { json: json_flag, apply } => {
+        Commands::Scan {
+            json: json_flag,
+            apply,
+        } => {
             let config_path = cli
                 .config
                 .clone()
@@ -790,11 +807,7 @@ fn run_scan(
     Ok(())
 }
 
-fn run_status(
-    config: &Config,
-    project_root: &std::path::Path,
-    json_flag: bool,
-) -> Result<()> {
+fn run_status(config: &Config, project_root: &std::path::Path, json_flag: bool) -> Result<()> {
     grants::expire_stale(config, project_root);
     let matcher = policy::ImmutableMatcher::new(config, project_root)?;
     let grants_list = grants::list(config, project_root);
@@ -834,7 +847,11 @@ fn run_status(
             "  [{}] {}（放行: {}；來源: {}）",
             entry.tier_label(),
             entry.patterns.join(", "),
-            if entry.allow_single_grant { "可" } else { "否" },
+            if entry.allow_single_grant {
+                "可"
+            } else {
+                "否"
+            },
             entry.source,
         );
         if let Some(ref guard) = entry.delegated_guard {

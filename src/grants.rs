@@ -1,12 +1,12 @@
 use crate::config::Config;
 use crate::vault;
+use crate::{baseline, protocol::HookPayload, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use crate::{baseline, protocol::HookPayload, Result};
 
 /// Maximum file size (16 MiB) hashed when fingerprinting grant targets.
 const MAX_GRANT_HASH_BYTES: u64 = 16 * 1024 * 1024;
@@ -130,7 +130,11 @@ pub fn current_file_sha(path_str: &str) -> Option<String> {
 }
 
 /// Persist a grant record atomically (tmp file + rename, with a plain-write fallback).
-fn write_grant(config: &Config, project_root: &Path, record: &GrantRecord) -> std::result::Result<(), String> {
+fn write_grant(
+    config: &Config,
+    project_root: &Path,
+    record: &GrantRecord,
+) -> std::result::Result<(), String> {
     let dir = grants_dir(config, project_root);
     fs::create_dir_all(&dir).map_err(|e| format!("create grants dir: {e}"))?;
     let body = serde_json::to_string_pretty(record).map_err(|e| format!("serialize grant: {e}"))?;
@@ -465,7 +469,11 @@ pub fn mark_finalized(
 }
 
 /// Revoke a pending/approved grant.
-pub fn revoke(config: &Config, project_root: &Path, request_id: &str) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
+pub fn revoke(
+    config: &Config,
+    project_root: &Path,
+    request_id: &str,
+) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
     let mut record = load_grant(config, project_root, request_id).ok_or_else(|| {
         crate::VeriGuardError::Vault(format!("grant request '{request_id}' not found"))
     })?;
@@ -502,7 +510,11 @@ pub fn list(config: &Config, project_root: &Path) -> Vec<GrantRecord> {
             }
         }
     }
-    records.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.request_id.cmp(&a.request_id)));
+    records.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.request_id.cmp(&a.request_id))
+    });
     records
 }
 
@@ -567,8 +579,7 @@ pub fn finalize_after_tool(
     for raw in &targets {
         let resolved = crate::policy::normalize_path(raw, project_root);
         let resolved_str = resolved.to_string_lossy().replace('\\', "/");
-        let rel =
-            crate::policy::project_relative_path(project_root, &resolved).unwrap_or_default();
+        let rel = crate::policy::project_relative_path(project_root, &resolved).unwrap_or_default();
 
         for record in list(config, project_root) {
             if record.state != GrantState::Consumed {
@@ -657,11 +668,7 @@ mod tests {
         (cfg, project, base)
     }
 
-    fn pending_info<'a>(
-        rel: &'a str,
-        path: &'a str,
-        sha: Option<&'a str>,
-    ) -> PendingRequest<'a> {
+    fn pending_info<'a>(rel: &'a str, path: &'a str, sha: Option<&'a str>) -> PendingRequest<'a> {
         PendingRequest {
             rel_path: rel,
             resolved_path: path,
@@ -683,22 +690,45 @@ mod tests {
         let resolved = file.to_string_lossy().replace('\\', "/");
 
         // 1. Block -> pending request recorded.
-        let pending = record_pending(&cfg, &project, &pending_info("tests/golden.json", &resolved, Some(&old_sha)))
-            .expect("pending recorded");
+        let pending = record_pending(
+            &cfg,
+            &project,
+            &pending_info("tests/golden.json", &resolved, Some(&old_sha)),
+        )
+        .expect("pending recorded");
         assert_eq!(pending.state, GrantState::Pending);
 
         // 2. Approve (idempotent refresh allowed).
-        let approved = approve(&cfg, &project, &pending.request_id, Some("新增 case"), Some("alice"))
-            .expect("approved");
+        let approved = approve(
+            &cfg,
+            &project,
+            &pending.request_id,
+            Some("新增 case"),
+            Some("alice"),
+        )
+        .expect("approved");
         assert_eq!(approved.state, GrantState::Approved);
         assert_eq!(approved.approver.as_deref(), Some("alice"));
 
         // 3. Retry consumes the grant.
-        let consumed = consume_if_active(&cfg, &project, &resolved, "tests/golden.json", Some(&old_sha))
-            .expect("grant consumed");
+        let consumed = consume_if_active(
+            &cfg,
+            &project,
+            &resolved,
+            "tests/golden.json",
+            Some(&old_sha),
+        )
+        .expect("grant consumed");
         assert_eq!(consumed.state, GrantState::Consumed);
         // Second retry must not double-use the grant.
-        assert!(consume_if_active(&cfg, &project, &resolved, "tests/golden.json", Some(&old_sha)).is_none());
+        assert!(consume_if_active(
+            &cfg,
+            &project,
+            &resolved,
+            "tests/golden.json",
+            Some(&old_sha)
+        )
+        .is_none());
 
         // 4. The write applies; finalize commits the new baseline.
         fs::write(&file, "acc = 1.0\n").unwrap();
@@ -732,7 +762,12 @@ mod tests {
                 .join("audit.jsonl"),
         )
         .unwrap();
-        for kind in ["grant_requested", "grant_approved", "grant_consumed", "baseline_updated"] {
+        for kind in [
+            "grant_requested",
+            "grant_approved",
+            "grant_consumed",
+            "baseline_updated",
+        ] {
             assert!(audit.contains(kind), "missing {kind} in {audit}");
         }
 
@@ -747,7 +782,12 @@ mod tests {
         fs::write(&file, "v1\n").unwrap();
         let old_sha = current_file_sha(file.to_str().unwrap()).unwrap();
         let resolved = file.to_string_lossy().replace('\\', "/");
-        let pending = record_pending(&cfg, &project, &pending_info("tests/x.json", &resolved, Some(&old_sha))).unwrap();
+        let pending = record_pending(
+            &cfg,
+            &project,
+            &pending_info("tests/x.json", &resolved, Some(&old_sha)),
+        )
+        .unwrap();
 
         // The agent changed the file after the block; approval must be refused.
         fs::write(&file, "v2\n").unwrap();
@@ -764,17 +804,26 @@ mod tests {
         fs::write(&file, "old\n").unwrap();
         let old_sha = current_file_sha(file.to_str().unwrap()).unwrap();
         let resolved = file.to_string_lossy().replace('\\', "/");
-        let pending = record_pending(&cfg, &project, &pending_info("tests/y.json", &resolved, Some(&old_sha))).unwrap();
+        let pending = record_pending(
+            &cfg,
+            &project,
+            &pending_info("tests/y.json", &resolved, Some(&old_sha)),
+        )
+        .unwrap();
         approve(&cfg, &project, &pending.request_id, None, None).unwrap();
 
         // Agent writes different content before retrying: the grant must NOT release.
         fs::write(&file, "tampered\n").unwrap();
         let new_sha = current_file_sha(file.to_str().unwrap()).unwrap();
-        assert!(consume_if_active(&cfg, &project, &resolved, "tests/y.json", Some(&new_sha)).is_none());
+        assert!(
+            consume_if_active(&cfg, &project, &resolved, "tests/y.json", Some(&new_sha)).is_none()
+        );
 
         // Reverting to the blocked state releases it.
         fs::write(&file, "old\n").unwrap();
-        assert!(consume_if_active(&cfg, &project, &resolved, "tests/y.json", Some(&old_sha)).is_some());
+        assert!(
+            consume_if_active(&cfg, &project, &resolved, "tests/y.json", Some(&old_sha)).is_some()
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

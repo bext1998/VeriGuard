@@ -68,9 +68,8 @@ impl HookPayload {
                 "empty hook JSON payload on stdin".to_string(),
             ));
         }
-        let value: Value = serde_json::from_str(trimmed).map_err(|e| {
-            VeriGuardError::Protocol(format!("invalid hook JSON payload: {}", e))
-        })?;
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|e| VeriGuardError::Protocol(format!("invalid hook JSON payload: {}", e)))?;
         if !value.is_object() {
             return Err(VeriGuardError::Protocol(
                 "hook JSON payload must be a JSON object".to_string(),
@@ -282,8 +281,10 @@ mod tests {
 
     #[test]
     fn extracts_command_from_string_or_array() {
-        let p1 = HookPayload::from_json_str(r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#)
-            .unwrap();
+        let p1 = HookPayload::from_json_str(
+            r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#,
+        )
+        .unwrap();
         assert_eq!(p1.extract_command().as_deref(), Some("git status"));
         assert!(p1.is_bash_tool());
 
@@ -291,10 +292,7 @@ mod tests {
             r#"{"tool_name":"shell","tool_input":{"cmd":["python3","-c","print(1)"]}}"#,
         )
         .unwrap();
-        assert_eq!(
-            p2.extract_command().as_deref(),
-            Some("python3 -c print(1)")
-        );
+        assert_eq!(p2.extract_command().as_deref(), Some("python3 -c print(1)"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::config::Config;
-use crate::Result;
 use crate::vault;
+use crate::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -64,10 +64,7 @@ pub fn load(config: &Config, project_root: &Path) -> Result<Baseline> {
         crate::VeriGuardError::Vault(format!("failed to read {}: {e}", path.display()))
     })?;
     serde_json::from_str(&raw).map_err(|e| {
-        crate::VeriGuardError::Vault(format!(
-            "corrupt baseline {}: {e}",
-            path.display()
-        ))
+        crate::VeriGuardError::Vault(format!("corrupt baseline {}: {e}", path.display()))
     })
 }
 
@@ -116,7 +113,9 @@ pub fn commit_approved_content(
 ) -> Result<String> {
     let path = Path::new(resolved_path);
     let bytes = fs::read(path).map_err(|e| {
-        crate::VeriGuardError::Vault(format!("failed to read approved content {resolved_path}: {e}"))
+        crate::VeriGuardError::Vault(format!(
+            "failed to read approved content {resolved_path}: {e}"
+        ))
     })?;
     let stored_hash = vault::store_cas_object_pub(config, project_root, &bytes)?;
     if stored_hash != new_sha256 {
@@ -208,14 +207,26 @@ mod tests {
         let loaded = load(&cfg, &project).unwrap();
         assert_eq!(loaded.entries["rel:tests/golden.json"].sha256, "abc123");
         assert_eq!(
-            loaded.entries["rel:tests/golden.json"].approved_by.as_deref(),
+            loaded.entries["rel:tests/golden.json"]
+                .approved_by
+                .as_deref(),
             Some("alice")
         );
 
-        // Out-of-project key normalization is case-insensitive on Windows.
+        // Out-of-project key normalization: separators always, letter case only
+        // on case-insensitive Windows file systems (POSIX paths are distinct).
         let k1 = baseline_key("", "C:/Users/x/.claude/CLAUDE.md");
-        let k2 = baseline_key("", "c:\\users\\x\\.claude\\CLAUDE.md");
-        assert_eq!(k1, k2);
+        let k2 = baseline_key("", "C:\\Users\\x\\.claude\\CLAUDE.md");
+        assert_eq!(
+            k1, k2,
+            "separator normalization must be platform independent"
+        );
+        let k3 = baseline_key("", "c:\\users\\x\\.claude\\CLAUDE.md");
+        if cfg!(windows) {
+            assert_eq!(k1, k3, "Windows keys are case-insensitive");
+        } else {
+            assert_ne!(k1, k3, "POSIX keys stay case-sensitive");
+        }
         assert_eq!(baseline_key("a/b.txt", "ignored"), "rel:a/b.txt");
 
         let _ = fs::remove_dir_all(&base);

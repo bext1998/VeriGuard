@@ -9,10 +9,28 @@ use std::path::Path;
 
 /// Directories skipped during scanning (same budget-friendly list as the vault baseline).
 const SKIP_DIRS: &[&str] = &[
-    ".git", "target", "node_modules", "__pycache__", ".venv", "venv",
-    ".veriguard-session", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox",
-    ".nox", "out", "dist", "build", "CMakeFiles", ".cache", ".vs", ".idea",
-    ".gradle", ".next", ".nuxt",
+    ".git",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".veriguard-session",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    ".nox",
+    "out",
+    "dist",
+    "build",
+    "CMakeFiles",
+    ".cache",
+    ".vs",
+    ".idea",
+    ".gradle",
+    ".next",
+    ".nuxt",
 ];
 
 /// Maximum number of files visited per scan.
@@ -72,7 +90,13 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
             all_rel_paths.push(rel.clone());
         }
     } else {
-        walk(project_root, &root_norm, &mut all_rel_paths, &mut dir_names, &mut file_count)?;
+        walk(
+            project_root,
+            &root_norm,
+            &mut all_rel_paths,
+            &mut dir_names,
+            &mut file_count,
+        )?;
     }
 
     let existing: BTreeSet<&str> = all_rel_paths.iter().map(String::as_str).collect();
@@ -82,10 +106,26 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
 
     // 1. Eval / test / benchmark / raw-data trees — only when they exist.
     for (dir, tier, reason) in [
-        ("eval", Tier::Locked, "評估目錄存在：保護評估程式與指標避免被改寫美化"),
-        ("benchmarks", Tier::Locked, "benchmark 目錄存在：保護基準測試避免被動手腳"),
-        ("data/raw", Tier::Locked, "原始資料目錄存在：保護不可再生的 raw data"),
-        ("tests", Tier::Locked, "測試目錄存在：保護測試避免被改成恆真斷言"),
+        (
+            "eval",
+            Tier::Locked,
+            "評估目錄存在：保護評估程式與指標避免被改寫美化",
+        ),
+        (
+            "benchmarks",
+            Tier::Locked,
+            "benchmark 目錄存在：保護基準測試避免被動手腳",
+        ),
+        (
+            "data/raw",
+            Tier::Locked,
+            "原始資料目錄存在：保護不可再生的 raw data",
+        ),
+        (
+            "tests",
+            Tier::Locked,
+            "測試目錄存在：保護測試避免被改成恆真斷言",
+        ),
     ] {
         if has_dir(dir) || existing.iter().any(|p| p.starts_with(&format!("{dir}/"))) {
             result.suggestions.push(Suggestion {
@@ -119,7 +159,10 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
     if !golden_hits.is_empty() {
         result.suggestions.push(Suggestion {
             paths: vec![grouped_glob(&golden_hits)],
-            kind: format!("{} file(s) matching golden/baseline/expected/snapshot", golden_hits.len()),
+            kind: format!(
+                "{} file(s) matching golden/baseline/expected/snapshot",
+                golden_hits.len()
+            ),
             recommended_tier: Tier::Locked,
             allow_single_grant: None,
             reason: "偵測到 golden／快照／基準檔：預設鎖死，避免評估基準被漂移".to_string(),
@@ -128,7 +171,10 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
     if !prediction_hits.is_empty() {
         result.suggestions.push(Suggestion {
             paths: vec![grouped_glob(&prediction_hits)],
-            kind: format!("{} file(s) matching prediction/pred_*", prediction_hits.len()),
+            kind: format!(
+                "{} file(s) matching prediction/pred_*",
+                prediction_hits.len()
+            ),
             recommended_tier: Tier::Audit,
             allow_single_grant: None,
             reason: "偵測到預測輸出檔：建議只記錄寫入（audit），保留可重跑彈性".to_string(),
@@ -167,7 +213,8 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
             kind: "agent settings file".to_string(),
             recommended_tier: Tier::Confirm,
             allow_single_grant: None,
-            reason: "設定檔：修改需人工確認（confirm）；既有 [immutable] 規則會自動升級為本設定".to_string(),
+            reason: "設定檔：修改需人工確認（confirm）；既有 [immutable] 規則會自動升級為本設定"
+                .to_string(),
         });
     }
 
@@ -218,7 +265,11 @@ fn grouped_glob(paths: &[String]) -> String {
         let dir = dirs.iter().next().unwrap();
         format!("{dir}/**")
     } else {
-        dirs.iter().take(4).map(|d| format!("{d}/**")).collect::<Vec<_>>().join(", ")
+        dirs.iter()
+            .take(4)
+            .map(|d| format!("{d}/**"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -226,7 +277,13 @@ fn list_git_files(project_root: &Path) -> Option<Vec<String>> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(project_root)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -282,15 +339,11 @@ fn walk(
 
 /// Apply selected suggestions into `veriguard.toml`, merging with existing
 /// `[[protection.rules]]` without duplicating identical (paths, tier) pairs.
-pub fn apply_suggestions(
-    config: &mut crate::config::Config,
-    suggestions: &[Suggestion],
-) -> usize {
+pub fn apply_suggestions(config: &mut crate::config::Config, suggestions: &[Suggestion]) -> usize {
     let mut applied = 0usize;
     for s in suggestions {
         let exists = config.protection.rules.iter().any(|r| {
-            r.tier == s.recommended_tier
-                && r.paths.iter().any(|p| s.paths.iter().any(|sp| sp == p))
+            r.tier == s.recommended_tier && r.paths.iter().any(|p| s.paths.iter().any(|sp| sp == p))
         });
         if exists {
             continue;
@@ -307,7 +360,11 @@ pub fn apply_suggestions(
 }
 
 /// Delegated-rule helper for the UI/CLI: build a `DelegatedRule` from raw fields.
-pub fn make_delegated_rule(paths: Vec<String>, guard: Option<String>, note: Option<String>) -> DelegatedRule {
+pub fn make_delegated_rule(
+    paths: Vec<String>,
+    guard: Option<String>,
+    note: Option<String>,
+) -> DelegatedRule {
     DelegatedRule { paths, guard, note }
 }
 

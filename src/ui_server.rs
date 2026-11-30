@@ -1,7 +1,5 @@
 use crate::auditor;
-use crate::config::{
-    expand_tilde, recommended_key_file_path, Config,
-};
+use crate::config::{expand_tilde, recommended_key_file_path, Config};
 use crate::grants;
 use crate::policy::{normalize_lexical, strip_verbatim_prefix, ImmutableMatcher};
 use crate::scanner;
@@ -550,7 +548,11 @@ impl UiServer {
             return json_error(400, "Bad Request", &errors.join("；"));
         }
         if let Err(err) = config.save(&self.config_path) {
-            return json_error(500, "Internal Server Error", &format!("寫入設定檔失敗：{err}"));
+            return json_error(
+                500,
+                "Internal Server Error",
+                &format!("寫入設定檔失敗：{err}"),
+            );
         }
         auditlog::try_append_event(
             &config,
@@ -636,13 +638,48 @@ fn resolve_project_relative_file(
     Ok(project_root.join(p))
 }
 
+/// Canonicalize `path`, falling back to canonicalizing its nearest existing
+/// ancestor and re-appending the remaining components.
+///
+/// Guard checks compare a target path that usually does **not** exist yet (the
+/// key file the user is about to create) against a directory that does. A plain
+/// `fs::canonicalize` on the target therefore fails and the lexical fallback
+/// keeps whatever spelling the caller used. Whenever that spelling differs from
+/// the canonical directory - Windows 8.3 short names, junctions or reparse
+/// points (GitHub Actions runners keep `TEMP` under `D:\_temp`), or a different
+/// drive-letter case - the prefix comparison breaks and the guard silently
+/// allows writing a plaintext API key inside the repository.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return strip_verbatim_prefix(&canon);
+    }
+
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path.to_path_buf();
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() || parent == cursor {
+            break;
+        }
+        cursor = parent.to_path_buf();
+        if let Ok(canon) = fs::canonicalize(&cursor) {
+            let mut out = strip_verbatim_prefix(&canon);
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+    }
+
+    normalize_lexical(path)
+}
+
 fn is_inside_directory(candidate: &Path, dir: &Path) -> bool {
-    let dir_norm = fs::canonicalize(dir)
-        .map(|p| strip_verbatim_prefix(&p))
-        .unwrap_or_else(|_| normalize_lexical(dir));
-    let cand_norm = fs::canonicalize(candidate)
-        .map(|p| strip_verbatim_prefix(&p))
-        .unwrap_or_else(|_| normalize_lexical(candidate));
+    let dir_norm = canonicalize_best_effort(dir);
+    let cand_norm = canonicalize_best_effort(candidate);
 
     if cfg!(windows) {
         let dir_s = dir_norm.to_string_lossy().to_ascii_lowercase();
@@ -679,8 +716,14 @@ fn generate_session_token(addr: SocketAddr) -> String {
     hasher.update(addr.to_string().as_bytes());
     let stack_probe: usize = 0;
     hasher.update((&stack_probe as *const usize as usize).to_le_bytes());
-    if let Ok(extra) = fs::read("/dev/urandom").map(|v| v.into_iter().take(32).collect::<Vec<_>>()) {
-        hasher.update(&extra);
+    // `/dev/urandom` is an infinite character device: it never reaches EOF, so
+    // `fs::read` would grow the buffer until the process is OOM-killed. Read
+    // exactly 32 bytes instead (and stay quiet on platforms without the node).
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let mut extra = [0u8; 32];
+        if f.read_exact(&mut extra).is_ok() {
+            hasher.update(extra);
+        }
     }
     hex::encode(hasher.finalize())
 }
@@ -696,7 +739,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpRequest>, HttpResponse> {
+fn read_http_request(
+    stream: &mut TcpStream,
+) -> std::result::Result<Option<HttpRequest>, HttpResponse> {
     let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     match reader.read_line(&mut request_line) {
@@ -705,7 +750,9 @@ fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpR
         Err(_) => return Ok(None),
     }
 
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
     let method = match parts.next() {
         Some(m) => m.to_string(),
         None => return Err(json_error(400, "Bad Request", "malformed request line")),
@@ -727,7 +774,11 @@ fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpR
         }
         header_bytes += n;
         if header_bytes > MAX_HEADER_BYTES {
-            return Err(json_error(431, "Request Header Fields Too Large", "headers too large"));
+            return Err(json_error(
+                431,
+                "Request Header Fields Too Large",
+                "headers too large",
+            ));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -744,7 +795,11 @@ fn read_http_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpR
         .unwrap_or(0);
 
     if content_length > MAX_BODY_BYTES {
-        return Err(json_error(413, "Payload Too Large", "request body exceeds 2 MiB limit"));
+        return Err(json_error(
+            413,
+            "Payload Too Large",
+            "request body exceeds 2 MiB limit",
+        ));
     }
 
     let mut body = vec![0u8; content_length];
@@ -800,6 +855,18 @@ mod tests {
     use super::*;
     use crate::config::AuditorProvider;
 
+    /// HTTP client with explicit timeouts: the in-process server is single
+    /// threaded, so an unanswered request must fail the test instead of
+    /// blocking the CI runner forever.
+    fn test_http_agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(10))
+            .timeout_write(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+    }
+
     fn unique_temp_dir(prefix: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -827,7 +894,10 @@ mod tests {
                 let _ = stream.flush();
             }
         });
-        (format!("http://127.0.0.1:{port}/v1/chat/completions"), handle)
+        (
+            format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            handle,
+        )
     }
 
     #[test]
@@ -850,9 +920,10 @@ mod tests {
         let base_url = server.url();
         let token = server.token().to_string();
         let server_thread = thread::spawn(move || server.run_until_shutdown());
+        let http = test_http_agent();
 
         let get = |path: &str| -> Value {
-            ureq::get(&format!("{base_url}{}", path.trim_start_matches('/')))
+            http.get(&format!("{base_url}{}", path.trim_start_matches('/')))
                 .set("X-VeriGuard-Token", &token)
                 .call()
                 .expect("GET")
@@ -860,7 +931,7 @@ mod tests {
                 .expect("json")
         };
         let post = |path: &str, body: Value| -> Value {
-            ureq::post(&format!("{base_url}{}", path.trim_start_matches('/')))
+            http.post(&format!("{base_url}{}", path.trim_start_matches('/')))
                 .set("X-VeriGuard-Token", &token)
                 .send_json(body)
                 .expect("POST")
@@ -868,7 +939,8 @@ mod tests {
                 .expect("json")
         };
         let post_status = |path: &str, body: Value| -> u16 {
-            match ureq::post(&format!("{base_url}{}", path.trim_start_matches('/')))
+            match http
+                .post(&format!("{base_url}{}", path.trim_start_matches('/')))
                 .set("X-VeriGuard-Token", &token)
                 .send_json(body)
             {
@@ -882,7 +954,13 @@ mod tests {
         let suggestions = scan["suggestions"].as_array().expect("suggestions");
         let suggested_paths: Vec<&str> = suggestions
             .iter()
-            .flat_map(|s| s["paths"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()))
+            .flat_map(|s| {
+                s["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.as_str().unwrap())
+            })
             .collect();
         assert!(suggested_paths.iter().any(|p| *p == "eval/**"));
         assert!(!suggested_paths.iter().any(|p| *p == "benchmarks/**"));
@@ -891,39 +969,55 @@ mod tests {
         let golden_idx = suggestions
             .iter()
             .position(|s| {
-                s["paths"].as_array().unwrap().iter().any(|p| p.as_str() == Some("eval/**"))
+                s["paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.as_str() == Some("eval/**"))
             })
             .expect("eval suggestion index");
         let applied = post("/api/scan/apply", json!({ "indices": [golden_idx] }));
         assert_eq!(applied["ok"], Value::Bool(true));
         let reloaded = Config::load(Some(&config_path), &project_dir).expect("reload");
-        assert!(reloaded
-            .protection
-            .rules
-            .iter()
-            .any(|r| r.tier == crate::config::Tier::Locked
-                && r.paths.iter().any(|p| p == "eval/**")));
+        assert!(reloaded.protection.rules.iter().any(
+            |r| r.tier == crate::config::Tier::Locked && r.paths.iter().any(|p| p == "eval/**")
+        ));
 
         // 3. State exposes grants + protection entries.
         let state = get("/api/state");
-        assert!(state["protection_entries"].as_array().expect("entries").len() > 0);
+        assert!(
+            state["protection_entries"]
+                .as_array()
+                .expect("entries")
+                .len()
+                > 0
+        );
         assert_eq!(state["grants"].as_array().map(Vec::len), Some(0));
 
         // 4. Approving an unknown request id returns a 400 (not a panic/fail-open).
         assert_eq!(
-            post_status("/api/grants/approve", json!({ "request_id": "0123456789abcdef" })),
+            post_status(
+                "/api/grants/approve",
+                json!({ "request_id": "0123456789abcdef" })
+            ),
             400
         );
 
         // 5. Revoke of an unknown id also 400s.
         assert_eq!(
-            post_status("/api/grants/revoke", json!({ "request_id": "0123456789abcdef" })),
+            post_status(
+                "/api/grants/revoke",
+                json!({ "request_id": "0123456789abcdef" })
+            ),
             400
         );
 
         let shut: Value = post("/api/shutdown", json!({}));
         assert_eq!(shut["ok"], Value::Bool(true));
-        server_thread.join().expect("join").expect("server exited cleanly");
+        server_thread
+            .join()
+            .expect("join")
+            .expect("server exited cleanly");
 
         let _ = fs::remove_dir_all(&project_dir);
     }
@@ -945,23 +1039,25 @@ mod tests {
         let base_url = server.url();
         let token = server.token().to_string();
         let server_thread = thread::spawn(move || server.run_until_shutdown());
+        let http = test_http_agent();
 
         // 1. HTML index includes embedded session token & CSP header
-        let index_resp = ureq::get(&base_url).call().expect("GET /");
+        let index_resp = http.get(&base_url).call().expect("GET /");
         assert_eq!(index_resp.status(), 200);
         assert!(index_resp.header("Content-Security-Policy").is_some());
         let html = index_resp.into_string().expect("html body");
         assert!(html.contains(&token));
 
         // 2. API rejects missing token with 403
-        let unauth = ureq::get(&format!("{base_url}api/state")).call();
+        let unauth = http.get(&format!("{base_url}api/state")).call();
         match unauth {
             Err(ureq::Error::Status(code, _)) => assert_eq!(code, 403),
             other => panic!("expected 403 for missing token, got {other:?}"),
         }
 
         // 3. API state returns defaults when veriguard.toml does not exist yet
-        let state: Value = ureq::get(&format!("{base_url}api/state"))
+        let state: Value = http
+            .get(&format!("{base_url}api/state"))
             .set("X-VeriGuard-Token", &token)
             .call()
             .expect("GET /api/state")
@@ -971,7 +1067,8 @@ mod tests {
 
         // 4. Writing key file inside project_root is rejected (prevents accidental git commit)
         let inside_key = project_dir.join("leak.key");
-        let bad_key_res = ureq::post(&format!("{base_url}api/key-file"))
+        let bad_key_res = http
+            .post(&format!("{base_url}api/key-file"))
             .set("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "path": inside_key.display().to_string(),
@@ -984,7 +1081,8 @@ mod tests {
 
         // 5. Writing key file outside project_root succeeds
         let outside_key = external_dir.join("judge.key");
-        let ok_key: Value = ureq::post(&format!("{base_url}api/key-file"))
+        let ok_key: Value = http
+            .post(&format!("{base_url}api/key-file"))
             .set("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "path": outside_key.display().to_string(),
@@ -1008,7 +1106,8 @@ mod tests {
         let (mock_endpoint, mock_handle) = spawn_mock_judge_server();
         cfg.cross_auditor.endpoint_override = Some(mock_endpoint);
 
-        let save_res: Value = ureq::post(&format!("{base_url}api/config"))
+        let save_res: Value = http
+            .post(&format!("{base_url}api/config"))
             .set("X-VeriGuard-Token", &token)
             .send_json(serde_json::to_value(&cfg).expect("cfg value"))
             .expect("POST /api/config")
@@ -1020,7 +1119,8 @@ mod tests {
         assert_eq!(reloaded, cfg);
 
         // 7. Test connection against local mock judge server
-        let test_res: Value = ureq::post(&format!("{base_url}api/test-connection"))
+        let test_res: Value = http
+            .post(&format!("{base_url}api/test-connection"))
             .set("X-VeriGuard-Token", &token)
             .send_json(serde_json::to_value(&cfg).expect("cfg value"))
             .expect("POST /api/test-connection")
@@ -1031,7 +1131,8 @@ mod tests {
         let _ = mock_handle.join();
 
         // 8. Contract path traversal rejected; valid contract saved
-        let bad_contract = ureq::post(&format!("{base_url}api/contract"))
+        let bad_contract = http
+            .post(&format!("{base_url}api/contract"))
             .set("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "contract_file": "../escape.md",
@@ -1042,7 +1143,8 @@ mod tests {
             other => panic!("expected 400 for contract traversal, got {other:?}"),
         }
 
-        let ok_contract: Value = ureq::post(&format!("{base_url}api/contract"))
+        let ok_contract: Value = http
+            .post(&format!("{base_url}api/contract"))
             .set("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "contract_file": "RESEARCH_CONTRACT.md",
@@ -1058,7 +1160,8 @@ mod tests {
         );
 
         // 9. Graceful shutdown
-        let shut: Value = ureq::post(&format!("{base_url}api/shutdown"))
+        let shut: Value = http
+            .post(&format!("{base_url}api/shutdown"))
             .set("X-VeriGuard-Token", &token)
             .send_json(json!({}))
             .expect("POST /api/shutdown")
