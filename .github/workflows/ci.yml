@@ -79,9 +79,10 @@ jobs:
 
       - name: Run plugin tests
         working-directory: plugins/dsh-veriguard
+        shell: bash
         env:
-          VERIGUARD_TEST_BIN: ${{ github.workspace }}/target/debug/veriguard
-        run: node --test "test/*.test.mjs"
+          VERIGUARD_TEST_BIN: ${{ github.workspace }}/target/debug/veriguard.exe
+        run: node --test test/*.test.mjs
 
   installer:
     name: Standalone installer / windows
