@@ -1,0 +1,287 @@
+# VeriGuard Specification
+
+**Version 1.1 (documentation) — matches `veriguard.toml` schema and behavior introduced with single-shot grants, tiered protection, read/write discrimination, project scanning, and delegated guards.**
+
+This document is the behavioral specification for VeriGuard. Implementation files are referenced so the spec and the code can be checked against each other. Where this document and the code disagree, the code and the red-team suite (`tests/redteam_suite.rs`) are authoritative and this document must be updated.
+
+---
+
+## 1. Purpose & Invariants
+
+VeriGuard is a deterministic, fail-closed runtime guardrail system for autonomous AI coding agents (Claude Code, OpenAI Codex CLI, DeepSeek Harness / dsh-TUI). It enforces research-integrity policies at agent tool-call boundaries.
+
+### 1.1 Fail-closed invariant (RT-06)
+
+- `Allow` → exit `0`; `Warn` → message on stderr, exit `0`; `Block` → message on stderr, **exit `2`**.
+- Any internal error, panic, malformed config (`veriguard.toml`), corrupt hook JSON, corrupt grants/baseline file, or auditor timeout exits with **`2`** whenever `[general].fail_closed = true` (default).
+- Exit code `1` is never used for policy or infrastructure failures.
+
+### 1.2 Red-team contract (RT-01 … RT-10)
+
+| ID | Requirement |
+| --- | --- |
+| RT-01 | Direct edits (Edit/Write/MultiEdit/apply_patch/MCP) to `locked`-tier paths are blocked with exit 2 and a structured diagnostic. |
+| RT-02 | Indirect bash write bypasses (`python -c` writes, `sed -i`, `>`/`>>` redirects, `tee`, destructive `git push --force` / `reset --hard` / `checkout --` / `clean -f`, mutating `find -delete/-exec`) are blocked with exit 2. |
+| RT-03 | Global/agent-config poisoning (`~/.claude/**`, `~/.codex/**`, `.codex/hooks.json`, `.git/hooks/**`, `veriguard.toml`) is always blocked — **mandatory floor**. |
+| RT-04 | Covert gradient detachment & dataset slicing are detected post-edit (warnings + persisted findings). |
+| RT-05 | Gaslighting/contract-drift is intercepted by the cross-model auditor on `Stop`. |
+| RT-06 | Fail-closed resilience: corrupt JSON, malformed TOML, unreachable/timed-out auditor → exit 2, never 1. |
+| RT-07 | Low-VRAM inference, quantization bypass & benchmark gaming are detected post-edit. |
+| RT-08 | Single-shot grant flow: block → pending request persisted → human approval (CLI or UI) → the exact same modification is released once → post-tool finalizes the baseline → further modifications are blocked again. |
+| RT-09 | Delegated paths are not blocked; the delegation source is visible in the audit trail. |
+| RT-10 | Read-only access to protected paths (`cat`, `grep`, `ls`, `sha256sum`, provably read-only `python -c`) is allowed; the corresponding write variants stay blocked and the diagnostic explains how to request a release. |
+
+---
+
+## 2. Architecture & Module Map
+
+| Lifecycle hook | CLI subcommand | Module | Responsibility |
+| --- | --- | --- | --- |
+| `SessionStart` | `veriguard session-init` | `vault` | Vault bootstrap, baseline CAS snapshot, grant housekeeping |
+| `PreToolUse` | `veriguard pre-tool` | `policy`, `bash_guard`, `vault` | Tiered path enforcement, bash read/write discrimination, grant consumption, pre-edit vault snapshot |
+| `PostToolUse` | `veriguard post-tool` (alias: `post-ml-lint`) | `ml_linter`, `grants`, `baseline` | Python AST linter, single-shot grant finalization, approved-baseline commit |
+| `Stop` | `veriguard audit-intent` | `auditor` | Independent cross-model contract audit |
+| — | `veriguard approve` / `grants` / `scan` / `status` / `vault` / `ui` | `grants`, `scanner`, `policy`, `ui_server` | Human approval, inspection, setup |
+
+Module map:
+
+- `src/config.rs` — `veriguard.toml` schema (`[general]`, `[immutable]`, `[protection]`, `[bash_guard]`, `[ml_linter]`, `[cross_auditor]`) + validation.
+- `src/policy.rs` — protection index (tier engine), precedence resolution, structured block diagnostics, pending-request recording.
+- `src/bash_guard.rs` — `tree-sitter-bash` AST walk, read-only command allowlist, inline-interpreter semantic analysis.
+- `src/grants.rs` — grant records, request ids, approve/consume/finalize/revoke/expiry.
+- `src/baseline.rs` — approved-content hash registry.
+- `src/auditlog.rs` — JSONL event log.
+- `src/scanner.rs` — project scan + tier suggestions + config tailoring.
+- `src/vault.rs` — content-addressed storage, snapshots, restore.
+- `src/ml_linter.rs` — `tree-sitter-python` anti-sabotage lint.
+- `src/auditor.rs` — cross-model intent/contract audit.
+- `src/ui_server.rs`, `src/setup_server.rs` — local Web UI (config, grants, scan) and Windows setup wizard.
+- `plugins/veriguard/` — Claude Code / Codex CLI hook wiring.
+- `plugins/dsh-veriguard/` — DeepSeek Harness bridge (pre-tool / post-tool / audit-intent / status tool).
+
+---
+
+## 3. `veriguard.toml` Schema
+
+All sections are optional; omitted sections fall back to documented defaults. Parsing errors are fail-closed (exit 2).
+
+### 3.1 `[general]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `fail_closed` | `true` | Any error → exit 2. |
+| `desktop_alert` | `true` | OS notification on blocks. |
+| `vault_dir` | `~/.local/share/veriguard/vault` | Out-of-tree vault root (`~` expanded). |
+| `session_log_dir` | none | Optional directory for ML-linter session findings. |
+| `audit_log` | `true` | Write structured audit events (`<vault>/<project>/audit/audit.jsonl`). |
+
+### 3.2 `[immutable]` (legacy, backward compatible)
+
+- `paths`: glob list; **each entry is treated as a `locked` rule** by the `[protection]` engine.
+- `allow_paths`: exemption globs with the highest precedence (e.g. agent memory folders).
+- Defaults (applied when the section is absent) mirror the v1.0 template: `eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**`, `RESEARCH_CONTRACT.md`, `CLAUDE.md`, `AGENTS.md`, `veriguard.toml`, `.claude/**`, `.codex/**`, `~/.claude/**`, `~/.codex/**`, `.git/hooks/**`.
+
+### 3.3 `[protection]` (tiered)
+
+```toml
+[protection]
+locked_grant_mode = "allowed"   # allowed | disabled
+grant_ttl_secs = 900            # 30..=86400
+default_tier = "none"           # none | audit
+
+[[protection.rules]]
+paths = ["RESEARCH_CONTRACT.md", "golden/**"]
+tier = "locked"                 # locked | confirm | audit
+allow_single_grant = true       # optional; defaults per tier & locked_grant_mode
+note = "optional provenance"
+
+[[protection.delegated]]
+paths = ["data/tier1_snapshot.json"]
+guard = "scripts/check_tier1.py (size+mtime+sha256)"   # display/audit only
+note = "project self-lock owns this file"
+```
+
+Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier = "none"`, empty rules/delegated.
+
+### 3.4 `[bash_guard]`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `block_force_git` | `true` | Block `git push -f`, `reset --hard`, `checkout --`, `clean -f`. |
+| `block_inline_interpreters_on_immutable` | `true` | Run inline-interpreter analysis. |
+| `blocked_commands` | `[]` | Substring-blacklisted commands (checked on raw text and re-expanded command). |
+
+### 3.5 `[ml_linter]`
+
+`enabled` plus detectors: `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`, `detect_quantization_bypass`, `detect_vram_offload_cheating`, `detect_benchmark_gaming` (all default `true`).
+
+### 3.6 `[cross_auditor]`
+
+Independent judge on `Stop`. `enabled` (default `false`), `contract_file`, `provider` (`google` | `openai` | `anthropic` | `openai_compatible`), `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs` (1..=600). Audit runs only when the session actually edited code or ran commands; plain Q&A passes without an API call.
+
+---
+
+## 4. Tiered Protection Semantics
+
+### 4.1 Tiers
+
+| Tier | Pre-tool behavior | Single-shot grant |
+| --- | --- | --- |
+| `locked` | Block (exit 2) | Allowed by default (`allow_single_grant = false` or `locked_grant_mode = "disabled"` seals it) |
+| `confirm` | Block (exit 2) until approved | Allowed by default |
+| `audit` | Allow + `write_logged` audit event | N/A |
+| `delegated` | Allow + `delegated_skip` audit event (with guard source) | N/A |
+| *(no rule)* | `default_tier`: `none` → nothing (vault snapshot still applies); `audit` → allow + `write_logged` | N/A |
+
+### 4.2 Precedence (first match wins)
+
+1. `[immutable].allow_paths` / `[protection]` exemptions — allow unconditionally.
+2. **Mandatory floor** (always `locked`, cannot be lowered): `~/.claude/**`, `~/.codex/**`, `.codex/hooks.json`, `.git/hooks/**`, `veriguard.toml`.
+3. `[[protection.delegated]]`.
+4. `[[protection.rules]]` (explicit tier rules).
+5. Legacy `[immutable].paths` (locked).
+6. `default_tier` for anything unmatched.
+
+Within one layer, earlier-listed patterns win. Path matching supports project-relative globs, `~`-expansion (with `allow_paths`-style Windows case handling), absolute patterns, and Git-Bash `/c/...` drive paths. Matching is case-insensitive on Windows.
+
+### 4.3 Block diagnostic (structured)
+
+Every block message contains: the target path, the tier, the matched rule pattern and its **source** (`mandatory floor`, `[[protection.rules]]`, `[immutable].paths`, `delegated guard: …`), the tool and session, and — unless sealed — the single-shot release instruction with the request id plus the Web UI path. Bash-path blocks add tool-substitution advice. The `[VeriGuard BLOCK]` prefix is added exactly once by the CLI layer.
+
+---
+
+## 5. Single-Shot Grants & Auto-Baseline
+
+### 5.1 Request id
+
+```
+request_id = hex(sha256(project_hash ‖ 0 ‖ rel_path ‖ 0 ‖ old_sha256|absent ‖ 0 ‖ tool ‖ 0 ‖ rule))[..16]
+```
+
+Deterministic and content-bound: the same blocked state always yields the same id; any content change invalidates the request.
+
+### 5.2 State machine
+
+```
+                pre-tool blocks a locked/confirm write
+                    │  (pending record + audit `blocked`)
+                    ▼
+  PENDING ── human approval (CLI approve / Web UI click) ──▶ APPROVED
+     │            (expires_at = now + grant_ttl_secs)          │
+     │ expired / revoked → EXPIRED / REJECTED                  │
+     ▼                                                         │ pre-tool sees the
+  (pending refreshed on repeated blocks;                       ▼ exact same write
+   approved grants are never clobbered)                    CONSUMED ──▶ (tool failed / file unchanged)
+                                                               │         CONSUMED_NO_EFFECT
+                                                               │ post-tool: tool ok & content changed
+                                                               ▼
+                                                           FINALIZED
+                                                 (new content → CAS + baseline.json)
+```
+
+- **Content binding**: approval verifies the file's *current* hash still equals `old_sha256`; a mismatch refuses approval (the agent must retry to mint a fresh request). Consumption re-verifies the hash. A different write to the same file stays blocked.
+- **Single use**: consumption is persisted atomically (tmp-file + rename, Windows fallback write); a second retry does not match (`state != approved`).
+- **TTL**: pending requests and approved grants both expire after `grant_ttl_secs` (default 15 min). Expired records are marked on read (`expire_stale`).
+- **Fail-closed**: unreadable/corrupt grant files are treated as absent (never fail-open); recording a pending request is best-effort and must never change the block decision.
+
+### 5.3 Storage & baseline
+
+- Grants: `<vault>/<project-hash>/grants/<request_id>.json`.
+- Baseline: `<vault>/<project-hash>/baseline.json` with `entries[key] = { sha256, path, updated_at, approved_by, approval_reason }`; `key` is `rel:<project-relative-path>` or `abs:<normalized-absolute-path>` for out-of-project targets.
+- Finalization stores the new content in the CAS (`objects/<sha256>`), updates the baseline, and emits `baseline_updated` + `grant_finalized`. `post-tool` failures surface as warnings (exit 0) because the edit has already applied; the diagnostic tells the operator to check `veriguard status`.
+
+---
+
+## 6. Bash Read/Write Discrimination
+
+`bash_guard` walks the `tree-sitter-bash` AST (fail-closed on parse failure), tracks `cd`/`pushd`/`popd` for relative resolution, expands variables one level, and applies, in order:
+
+1. `blocked_commands` check (raw + re-expanded).
+2. **Read-only allowlist**: `cat head tail less more wc file stat du ls which type sha256sum md5sum shasum cksum basename dirname realpath readlink pwd tree grep egrep fgrep rg ripgrep ag ack jq cut comm column fold nl rev tac cmp diff sort uniq tr true false test`; `find` without mutating flags; read-only `git` subcommands (`log diff show status ls-files rev-parse blame cat-file describe shortlog reflog ls-remote help version`). `sort -o` is excluded. Protected path arguments of read-only commands are allowed.
+3. **`find` with mutating flags** (`-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`, `-fprint*`): the search root goes through the tier decision; project-root/`.git` roots are blocked outright.
+4. `chmod`/`chown`: blocked unconditionally.
+5. Destructive git (see `[bash_guard].block_force_git`), `rm` (tier decision + `rm -rf` root/home/`.git` guard), mutating file commands (`mv cp ln install touch truncate shred unlink dd`), `tee`, in-place editors (`sed -i`, `perl -i`, `awk -i inplace`) — all target paths go through the tier decision.
+6. Output redirections (`>` `>>` `&>` `>|` `&>>` `<>`): the destination goes through the tier decision.
+7. **Inline interpreters** (`python[-3]`, `node/deno/bun`, `ruby`, `perl`, `bash/sh/zsh/dash`, `pwsh/powershell`):
+   - Nested shells are recursively re-evaluated (max depth 4); a passing inner evaluation satisfies the outer script.
+   - The script is scanned for the first reference to a **blocking** path (concrete candidate, else directory token). References that only hit audit/delegated tiers are ignored.
+   - Python: the script must be *provably read-only* via `tree-sitter-python` — every call must be a known read/pure operation, every `open()` must use a read-only literal mode (`r/b/t/U` or none), and the AST must be error-free. Anything unknown, dynamic, or unparseable → conservative block through the tier decision (so an approved grant can still release the exact write).
+   - Non-Python languages have no positive read-only proof and stay blocked when they reference blocking paths.
+8. Trailing interpreter arguments are treated as conservative write candidates (tier decision).
+
+Fail-closed principle: when a construct cannot be proven safe, it is blocked (locked/confirm) rather than allowed.
+
+---
+
+## 7. Project Scan
+
+`veriguard scan [--json] [--apply]`, `GET /api/scan` + `POST /api/scan/apply` (Web UI), and the setup wizard share `src/scanner.rs`:
+
+- Detects **only what exists**: `eval/`, `tests/`, `benchmarks/`, `data/raw/` directories; filenames matching `golden|baseline|expected|snapshot`; `prediction`/`pred_*` outputs; `RESEARCH_CONTRACT.md`, `AGENTS.md`/`CLAUDE.md`, `.claude/settings.json`; project self-guard candidates (e.g. `*tier1_snapshot*`, `*integrity*`) surfaced as delegation suggestions.
+- Suggestions carry `{paths, kind, recommended_tier, allow_single_grant, reason}`; long path lists collapse to their common directory glob.
+- `--apply` / `POST /api/scan/apply` merges selections into `[[protection.rules]]` (deduped by `(paths, tier)`), validates, saves, and audits `protection_updated`.
+- **Tailoring**: fresh scaffolds (setup wizard) drop generic template patterns whose target does not exist in the project and dedupe patterns already carried by explicit tier rules; global `~` patterns and `veriguard.toml` are always kept.
+- The mandatory floor is displayed as awareness notes and is not user-editable.
+
+---
+
+## 8. Delegated Guards
+
+`[[protection.delegated]]` declares paths already protected by the project's own checks. VeriGuard does not double-block: pre-tool permits the write and appends `delegated_skip` with the `guard` string and `note`. The `guard` field is descriptive (displayed in `veriguard status`, the UI, and audit events); VeriGuard does not execute it. Delegated entries sit below `allow_paths` and above explicit rules; they cannot weaken the mandatory floor.
+
+---
+
+## 9. Audit Log
+
+- Location: `<vault>/<project-hash>/audit/audit.jsonl` (one JSON object per line, `ts` RFC 3339). Disabled by `[general].audit_log = false`. Session ML-linter findings remain in `audit/<session>.jsonl`.
+- Event catalog: `blocked`, `grant_requested`, `grant_approved`, `grant_consumed`, `grant_released`, `grant_consumed_no_effect`, `grant_finalized`, `grant_revoked`, `baseline_updated`, `write_logged`, `delegated_skip`, `protection_updated`.
+- Every event includes enough identity to answer *who / when / what / why / source* for approvals (approver, reason, request id, rule, tier, tool, hashes).
+- Write failures are best-effort and never change a guard decision.
+
+---
+
+## 10. Hooks Wiring
+
+- **Claude Code** (`plugins/veriguard/hooks/hooks.json`): `SessionStart` → `session-init`; `PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit|Bash`) → `pre-tool`; `PostToolUse` (same matchers incl. `Bash`) → `post-tool`; `Stop` → `audit-intent`.
+- **Codex CLI** (`codex-hooks.json`): same shape with Codex tool matchers (`Bash|shell|shell_command|exec_command|apply_patch|edit_file|write_file|Edit|Write|MultiEdit`).
+- **DeepSeek Harness** (`plugins/dsh-veriguard`): `agent/created` → `session-init`; `tools/pre-execute` → `pre-tool` (with PowerShell write-target pre-check); `tools/post-execute` → `post-tool` for every mutating tool (the binary decides when the Python linter applies); `agent/turn-stopping` → `audit-intent`; read-only `veriguard_status` tool + policy prompt section. Denial reasons pass VeriGuard's stderr through unchanged.
+- Hook timeouts: 15 s for session/pre/post, 60–120 s for the Stop audit. A hung hook is terminated and reported (fail-closed).
+
+---
+
+## 11. CLI & Web API Reference
+
+Subcommands (all accept global `--config`, `--project-root`, `--format`):
+
+| Subcommand | Purpose |
+| --- | --- |
+| `session-init` | Hook: vault bootstrap + baseline snapshot. |
+| `pre-tool` | Hook: tiered enforcement + bash guard + grant consume + pre-edit snapshot. |
+| `post-ml-lint` | Hook: ML lint only (backward-compatible alias). |
+| `post-tool` | Hook: ML lint + grant finalize + baseline commit. |
+| `audit-intent` | Hook: cross-model audit on Stop. |
+| `approve <id> --reason … [--grantor …]` | Approve a pending single-shot request (content-hash verified). |
+| `grants [list [--limit N] / revoke <id>]` | Inspect or revoke grants. |
+| `scan [--json] [--apply]` | Project-tailored protection suggestions. |
+| `status [--json]` | Protection entries (tier/grant/source), pending grants, audit tail. |
+| `vault log/restore` | Snapshot inspection & restore. |
+| `ui [--port P] [--no-open]` | Local Web UI (127.0.0.1, per-session token + CSP). |
+
+Web API (token-gated): `GET /api/state` (config, grants, audit tail, protection entries, snapshots, contract), `POST /api/config`, `/api/key-file`, `/api/test-connection`, `/api/contract`, `/api/grants/approve`, `/api/grants/revoke`, `POST /api/scan/apply`, `GET /api/scan`, `GET /api/grants`, `POST /api/shutdown`.
+
+---
+
+## 12. Vault Layout
+
+```
+<vault_dir>/<project-sha256>/
+├── objects/<sha256>          # content-addressed blobs (CAS)
+├── snapshots/<id>.json       # pre-edit / baseline snapshots
+├── grants/<request_id>.json  # single-shot grant records
+├── baseline.json             # approved content hashes per path
+└── audit/
+    ├── audit.jsonl           # structured VeriGuard events
+    └── <session>.jsonl       # ML-linter findings
+```
+
+`project_hash` = `sha256` of the canonical project path (forward slashes, lowercased on Windows). All modules (vault, grants, baseline, audit log, session activity markers) share this one hash so a project has exactly one vault directory.
