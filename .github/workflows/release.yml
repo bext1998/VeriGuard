@@ -39,11 +39,11 @@ jobs:
             setup: true
             apt: gcc-aarch64-linux-gnu
             linker: aarch64-linux-gnu-gcc
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             setup: true
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             archive: tar.gz
             setup: true

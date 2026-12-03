@@ -932,13 +932,17 @@ fn detect_repo_root() -> Option<PathBuf> {
 }
 
 fn hidden_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(program);
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 fn run_cli(program: &str, args: &[&str]) -> std::result::Result<Output, String> {

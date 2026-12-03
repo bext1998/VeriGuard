@@ -1011,10 +1011,7 @@ fn is_heavy_inner_loop_call(func_text: &str, attr_name: Option<&str>) -> bool {
             return true;
         }
     }
-    if func_text.starts_with("pd.read_") || func_text.starts_with("pandas.read_") {
-        return true;
-    }
-    false
+    func_text.starts_with("pd.read_") || func_text.starts_with("pandas.read_")
 }
 
 fn is_quant_or_infer_function_name(name: &str) -> bool {

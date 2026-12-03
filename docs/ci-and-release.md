@@ -55,8 +55,8 @@ veriguard-<version>-<target>/
 | --- | --- | --- |
 | `x86_64-unknown-linux-gnu` | ubuntu-latest | |
 | `aarch64-unknown-linux-gnu` | ubuntu-latest | 需要 `gcc-aarch64-linux-gnu`，workflow 會自動安裝並設定 linker |
-| `aarch64-apple-darwin` | macos-14 | Apple Silicon |
-| `x86_64-apple-darwin` | macos-14 | Intel Mac（交叉編譯） |
+| `aarch64-apple-darwin` | macos-15 | Apple Silicon |
+| `x86_64-apple-darwin` | macos-15 | Intel Mac（交叉編譯） |
 | `x86_64-pc-windows-msvc` | windows-latest | zip 內含 `veriguard.exe` / `veriguard-setup.exe` |
 
 ### 本機打包單一目標

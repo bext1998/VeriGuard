@@ -631,10 +631,7 @@ impl ImmutableMatcher {
             return true;
         }
         let git_dir = self.project_root.join(".git");
-        if paths_equal(&resolved, &git_dir) || strip_path_prefix(&resolved, &git_dir).is_some() {
-            return true;
-        }
-        false
+        paths_equal(&resolved, &git_dir) || strip_path_prefix(&resolved, &git_dir).is_some()
     }
 }
 

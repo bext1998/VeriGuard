@@ -27,6 +27,29 @@ fn release_workflow_uses_least_privilege_and_validates_tags() {
         release.contains("^v[0-9]+\\.[0-9]+\\.[0-9]+"),
         "release tag format must be validated with a regex"
     );
+    assert!(
+        !release.contains("macos-14"),
+        "unsupported macos-14 runner must be removed from release.yml"
+    );
+    assert_eq!(
+        release.matches("os: macos-15").count(),
+        2,
+        "both Apple targets must use a supported macOS runner"
+    );
+
+    let ci =
+        fs::read_to_string(manifest.join(".github/workflows/ci.yml")).expect("read CI workflow");
+    assert!(
+        ci.contains("macos-latest"),
+        "CI must use a supported macOS runner"
+    );
+    assert!(!ci.contains("macos-14"));
+
+    let docs = fs::read_to_string(manifest.join("docs/ci-and-release.md")).expect("read CI docs");
+    assert!(
+        docs.contains("macos-15") && !docs.contains("macos-14"),
+        "CI/release docs must match the supported macOS runner"
+    );
 }
 
 #[test]
