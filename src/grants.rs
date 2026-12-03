@@ -197,6 +197,26 @@ pub fn record_pending_with_ttl(
     pending: &PendingRequest<'_>,
     ttl_secs: Option<u64>,
 ) -> Option<GrantRecord> {
+    record_pending_with_ttl_impl(config, project_root, pending, ttl_secs, false)
+}
+
+/// Variant for callers already holding `vault::lock_project_vault`.
+pub fn record_pending_with_ttl_locked(
+    config: &Config,
+    project_root: &Path,
+    pending: &PendingRequest<'_>,
+    ttl_secs: Option<u64>,
+) -> Option<GrantRecord> {
+    record_pending_with_ttl_impl(config, project_root, pending, ttl_secs, true)
+}
+
+fn record_pending_with_ttl_impl(
+    config: &Config,
+    project_root: &Path,
+    pending: &PendingRequest<'_>,
+    ttl_secs: Option<u64>,
+    lock_held: bool,
+) -> Option<GrantRecord> {
     let now = Utc::now();
     let project_hash_str = vault::project_hash(project_root);
     let request_id = compute_request_id(
@@ -206,7 +226,9 @@ pub fn record_pending_with_ttl(
         pending.tool,
         pending.rule,
     );
-    let ttl = ttl_secs.unwrap_or(config.protection.grant_ttl_secs);
+    let ttl = ttl_secs
+        .unwrap_or(config.protection.grant_ttl_secs)
+        .min(config.protection.grant_ttl_secs);
     let pending_ttl = Duration::seconds(ttl as i64);
     let expires = now + pending_ttl;
 
@@ -271,7 +293,12 @@ pub fn record_pending_with_ttl(
         },
     };
 
-    if write_grant(config, project_root, &record).is_err() {
+    let write_result = if lock_held {
+        write_grant_locked(config, project_root, &record)
+    } else {
+        write_grant(config, project_root, &record)
+    };
+    if write_result.is_err() {
         return None;
     }
     crate::auditlog::try_append_event(
@@ -318,6 +345,46 @@ pub fn approve_with_caller(
     grantor: Option<&str>,
     caller: &str,
 ) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
+    approve_with_caller_impl(
+        config,
+        project_root,
+        request_id,
+        reason,
+        grantor,
+        caller,
+        false,
+    )
+}
+
+/// Variant for callers already holding `vault::lock_project_vault`.
+pub fn approve_with_caller_locked(
+    config: &Config,
+    project_root: &Path,
+    request_id: &str,
+    reason: Option<&str>,
+    grantor: Option<&str>,
+    caller: &str,
+) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
+    approve_with_caller_impl(
+        config,
+        project_root,
+        request_id,
+        reason,
+        grantor,
+        caller,
+        true,
+    )
+}
+
+fn approve_with_caller_impl(
+    config: &Config,
+    project_root: &Path,
+    request_id: &str,
+    reason: Option<&str>,
+    grantor: Option<&str>,
+    caller: &str,
+    lock_held: bool,
+) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
     let now = Utc::now();
     let mut record = load_grant(config, project_root, request_id).ok_or_else(|| {
         crate::VeriGuardError::Vault(format!("grant request '{request_id}' not found"))
@@ -360,9 +427,15 @@ pub fn approve_with_caller(
     record.approved_at = Some(now);
     let ttl = record
         .requested_ttl_secs
-        .unwrap_or(config.protection.grant_ttl_secs);
+        .unwrap_or(config.protection.grant_ttl_secs)
+        .min(config.protection.grant_ttl_secs);
     record.expires_at = Some(now + Duration::seconds(ttl as i64));
-    write_grant(config, project_root, &record).map_err(|e| {
+    let write_result = if lock_held {
+        write_grant_locked(config, project_root, &record)
+    } else {
+        write_grant(config, project_root, &record)
+    };
+    write_result.map_err(|e| {
         crate::VeriGuardError::Vault(format!("failed to persist approved grant: {e}"))
     })?;
 
@@ -565,9 +638,44 @@ pub fn self_grant_count(config: &Config, project_root: &Path, session_id: &str) 
         .count()
 }
 
+/// Count self-approved (`caller=agent`) grants across all sessions whose
+/// approval time falls inside the rolling `window_secs` window.
+pub fn self_grant_count_window(config: &Config, project_root: &Path, window_secs: u64) -> usize {
+    let cutoff = Utc::now() - Duration::seconds(window_secs as i64);
+    list(config, project_root)
+        .into_iter()
+        .filter(|record| {
+            record.caller.as_deref() == Some("agent")
+                && matches!(
+                    record.state,
+                    GrantState::Approved
+                        | GrantState::Consumed
+                        | GrantState::ConsumedNoEffect
+                        | GrantState::Finalized
+                )
+                && record.approved_at.map(|ts| ts >= cutoff).unwrap_or(false)
+        })
+        .count()
+}
+
 /// Path of the human approval token inside the project vault.
 pub fn approve_token_path(config: &Config, project_root: &Path) -> PathBuf {
     vault::project_vault_dir(config, project_root).join("approve.token")
+}
+
+/// Whether a usable approval-token file exists (regular, non-empty). The path
+/// itself is intentionally not exposed by status/JSON.
+pub fn approve_token_configured(config: &Config, project_root: &Path) -> bool {
+    let path = approve_token_path(config, project_root);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    fs::read_to_string(&path)
+        .map(|token| !token.trim().is_empty())
+        .unwrap_or(false)
 }
 
 /// Constant-time comparison of a candidate token against the vault token file.

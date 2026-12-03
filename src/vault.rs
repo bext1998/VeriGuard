@@ -197,11 +197,11 @@ fn ensure_vault_layout_safe(vault_root: &Path) -> Result<()> {
 }
 
 /// Exclusive per-project vault lock. Dropping the guard releases the OS lock.
-pub(crate) struct ProjectVaultLock {
+pub struct ProjectVaultLock {
     _file: fs::File,
 }
 
-pub(crate) fn lock_project_vault(config: &Config, project_root: &Path) -> Result<ProjectVaultLock> {
+pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<ProjectVaultLock> {
     let vault_root = project_vault_dir(config, project_root);
     fs::create_dir_all(&vault_root)?;
     ensure_vault_layout_safe(&vault_root)?;

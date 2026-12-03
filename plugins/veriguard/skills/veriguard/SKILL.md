@@ -16,7 +16,8 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
    shell execution of both. Only when the diagnostic contains a
    `veriguard approve <16-hex-id> --reason "..."` line should you extract that id (it has
    no `request_id:` label) and give it to the human (or use capped `grants request` when
-   the project explicitly allows it).
+   the project explicitly allows it). Never read, copy, or search for `approve.token`; it is a
+   mandatory-floor secret and read tools plus shell reads are blocked.
 2. **Never bypass a protected path** with `chmod`, `sed -i`, `tee`, shell redirects,
    inline interpreters, force-push, or a new filename. Do not edit `veriguard.toml` or
    agent hook/config files to weaken protection.

@@ -105,13 +105,17 @@ api_key_env = "VERIGUARD_JUDGE_KEY"
 
     /// Create the project-vault approval token and return it. Non-TTY tests
     /// must use this legitimate path instead of bypassing the human gate.
+    fn approve_token_path(&self) -> PathBuf {
+        self.vault_dir
+            .join(veriguard::vault::project_hash(&self.project_dir))
+            .join("approve.token")
+    }
+
     fn write_approve_token(&self) -> String {
-        let project_vault = self
-            .vault_dir
-            .join(veriguard::vault::project_hash(&self.project_dir));
-        fs::create_dir_all(&project_vault).expect("create project vault");
+        let path = self.approve_token_path();
+        fs::create_dir_all(path.parent().expect("token parent")).expect("create project vault");
         let token = "0123456789abcdef".repeat(4);
-        fs::write(project_vault.join("approve.token"), &token).expect("write approve token");
+        fs::write(&path, &token).expect("write approve token");
         token
     }
 
@@ -1769,6 +1773,75 @@ fn cli_approval_requires_tty_or_token_and_shell_cannot_self_approve() {
     }
 
     let token = ws.write_approve_token();
+    let token_path = ws.approve_token_path();
+    let token_path_str = token_path.to_string_lossy().to_string();
+
+    // Read/Edit/Write tools must not access the approval token.
+    let read_payload = json!({
+        "session_id": "gate-read",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": { "file_path": token_path_str }
+    })
+    .to_string();
+    let read = ws.run_veriguard(&["pre-tool"], Some(&read_payload));
+    assert_eq!(exit_code(&read), 2, "Read of token must be blocked");
+    assert!(stderr_str(&read).contains("approval token"));
+
+    for tool in ["Edit", "Write"] {
+        let write_payload = json!({
+            "session_id": "gate-write",
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": {
+                "file_path": token_path_str,
+                "old_string": "x",
+                "new_string": "y",
+                "content": "y"
+            }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&write_payload));
+        assert_eq!(exit_code(&out), 2, "{tool} of token must be blocked");
+    }
+
+    for command in [
+        format!("cat \"{token_path_str}\""),
+        format!("head -c 8 \"{token_path_str}\""),
+        format!("grep . \"{token_path_str}\""),
+        format!("python3 -c \"print(open('{token_path_str}').read())\""),
+        "python3 -c \"import subprocess; subprocess.run(['veriguard','approve','0123456789abcdef'])\""
+            .to_string(),
+        "node -e \"require('child_process').execSync('veriguard grants revoke --last')\""
+            .to_string(),
+    ] {
+        let bash = json!({
+            "session_id": "gate-read",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&bash));
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "token/approval access must be blocked: {command}. stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    let status = ws.run_veriguard(&["status", "--json"], None);
+    assert_eq!(exit_code(&status), 0);
+    let status_json: Value = serde_json::from_str(&stdout_str(&status)).expect("status JSON");
+    assert_eq!(status_json["approve_token_configured"], Value::Bool(true));
+    assert!(
+        status_json.get("approve_token_path").is_none()
+            && !stdout_str(&status).contains(&token_path_str),
+        "status must not expose the approval token path: {}",
+        stdout_str(&status)
+    );
+
     let approved = ws.run_veriguard_with_env(
         &["approve", &request_id, "--reason", "reviewed", "--json"],
         None,
@@ -2078,6 +2151,83 @@ fn cli_first_approval_ux_supports_pending_list_dry_run_and_completions() {
             "completions {shell} must mention pending request ids: {text}"
         );
     }
+}
+
+// ============================================================================
+// #16: TTL cap + project-wide self-grant window (session rotation)
+// ============================================================================
+#[test]
+fn self_grant_ttl_and_project_window_caps_prevent_session_rotation() {
+    let ws = TestWorkspace::new("self_grant_window");
+    let vault = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            r#"[general]
+fail_closed = true
+desktop_alert = false
+vault_dir = "{vault}"
+
+[protection]
+agent_self_grant = "capped"
+grant_ttl_secs = 300
+max_self_grants_per_session = 2
+max_self_grants_per_window = 2
+locked_grant_mode = "allowed"
+
+[[protection.rules]]
+paths = ["src/model/**"]
+tier = "locked"
+allow_single_grant = true
+allow_agent_self_grant = true
+"#
+        ),
+    );
+    for path in ["src/model/a.py", "src/model/b.py", "src/model/c.py"] {
+        ws.write_file(path, "x = 1\n");
+    }
+    let request = |path: &str, session: &str, ttl: u64| {
+        ws.run_veriguard(
+            &[
+                "grants",
+                "request",
+                "--path",
+                path,
+                "--ttl",
+                &ttl.to_string(),
+                "--uses",
+                "1",
+                "--session-id",
+                session,
+                "--json",
+            ],
+            None,
+        )
+    };
+    let over_ttl = request("src/model/a.py", "rotate-a", 301);
+    assert_eq!(
+        exit_code(&over_ttl),
+        2,
+        "--ttl above grant_ttl_secs must be rejected"
+    );
+
+    let first = request("src/model/a.py", "rotate-a", 300);
+    assert_eq!(exit_code(&first), 0);
+    let second = request("src/model/b.py", "rotate-b", 300);
+    assert_eq!(exit_code(&second), 0);
+
+    // A third session would reset the per-session counter, but the project
+    // window cap (2) must still force pending_human.
+    let third = request("src/model/c.py", "rotate-c", 300);
+    assert_eq!(
+        exit_code(&third),
+        3,
+        "session rotation must not reset the project-wide cap. stdout={} stderr={}",
+        stdout_str(&third),
+        stderr_str(&third)
+    );
+    let parsed: Value = serde_json::from_str(&stdout_str(&third)).expect("pending JSON");
+    assert_eq!(parsed["status"], "pending_human");
 }
 
 // ============================================================================

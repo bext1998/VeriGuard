@@ -516,7 +516,7 @@ fn help_schema() -> Value {
             "Hook subcommands read one Hook JSON object from stdin.",
             "--format antigravity only changes hook subcommands; other commands ignore it with a warning.",
             "On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line; if present give that id to a human (never self-approve). A sealed path (完全封死) has no approve line and no request id: ask the user to change veriguard.toml. delegated/audit tiers do not block.",
-            "`approve` and `grants revoke` require an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN; bash_guard blocks shell execution of both. The token file path is printed by `veriguard status` and is never included in block stderr.",
+            "`approve` and `grants revoke` require an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN; bash_guard blocks shell execution of both. The token file is a mandatory-floor secret; its path is not exposed by status (status reports approve_token_configured only) and it is never included in block stderr. Same-user local file tokens are a boundary, not a strong isolation boundary; use a TTY or the in-memory Web UI token for strong isolation.",
             "`grants request` exits 0 (approved), 3 (pending_human), or 2 (denied). Agent self-approval is off by default; capped mode requires agent_self_grant=\"capped\" and a rule with allow_agent_self_grant=true. The mandatory floor, eval/tests/benchmarks, .claude/.codex/.git, veriguard.toml, and locked_grant_mode=disabled can never be self-granted.",
             "Use `veriguard grants list --pending --json`, `veriguard approve --last --dry-run`, `veriguard grants wait <id>`, and `veriguard completions <shell>` for CLI-first approval. Pending request ids are also available via the completion helper.",
             "The CLI name is `veriguard`; there is no `vg` alias."
@@ -1073,11 +1073,11 @@ fn require_human_gate(
     if grants::valid_approve_token(config, project_root, token.as_deref()) {
         return Ok(());
     }
-    Err(veriguard::VeriGuardError::Config(format!(
-        "approval requires an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN \
-         (token file: {}); failing closed",
-        grants::approve_token_path(config, project_root).display()
-    )))
+    Err(veriguard::VeriGuardError::Config(
+        "approval requires an interactive TTY or a valid \
+         --approve-token/VERIGUARD_APPROVE_TOKEN (project-vault approval token); failing closed"
+            .to_string(),
+    ))
 }
 
 fn prompt_line(prompt: &str) -> Result<String> {
@@ -1309,6 +1309,12 @@ fn run_grant_request(
     if !(30..=86_400).contains(&ttl) {
         return deny("--ttl must be between 30 and 86400 seconds".to_string());
     }
+    if ttl > config.protection.grant_ttl_secs {
+        return deny(format!(
+            "--ttl {ttl}s exceeds the project grant_ttl_secs cap ({}s); refusing",
+            config.protection.grant_ttl_secs
+        ));
+    }
     let raw = std::path::PathBuf::from(path);
     let absolute = if raw.is_absolute() {
         raw
@@ -1373,7 +1379,11 @@ fn run_grant_request(
         old_sha256: old_sha.as_deref(),
         session_id: Some(&session),
     };
-    let Some(record) = grants::record_pending_with_ttl(config, project_root, &request, Some(ttl))
+    // Hold one project-vault lock across the check-then-approve sequence so two
+    // concurrent requests cannot both pass the cap check.
+    let _vault_lock = vault::lock_project_vault(config, project_root)?;
+    let Some(record) =
+        grants::record_pending_with_ttl_locked(config, project_root, &request, Some(ttl))
     else {
         return Err(veriguard::VeriGuardError::Vault(
             "failed to record the pending request".to_string(),
@@ -1417,7 +1427,22 @@ fn run_grant_request(
             3,
         );
     }
-    let approved = grants::approve_with_caller(
+    let window_limit = if config.protection.max_self_grants_per_window == 0 {
+        max.saturating_mul(2)
+    } else {
+        config.protection.max_self_grants_per_window
+    };
+    let used_window =
+        grants::self_grant_count_window(config, project_root, config.protection.grant_ttl_secs);
+    if window_limit == 0 || used_window as u64 >= window_limit {
+        return print_pending_or_denied(
+            json_flag,
+            "project self-grant window cap reached",
+            pending_payload("project-wide self-grant window cap reached", &record),
+            3,
+        );
+    }
+    let approved = grants::approve_with_caller_locked(
         config,
         project_root,
         &record.request_id,
@@ -1843,7 +1868,7 @@ fn run_status(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "project_root": project_root.display().to_string(),
-                "approve_token_path": grants::approve_token_path(config, project_root).display().to_string(),
+                "approve_token_configured": grants::approve_token_configured(config, project_root),
                 "protection": entries,
                 "grants": grants_list,
                 "pending_grants": pending_grants,
@@ -1860,8 +1885,12 @@ fn run_status(
 
     println!("VeriGuard 保護狀態：{}", project_root.display());
     println!(
-        "人工核准 token 檔：{}",
-        grants::approve_token_path(config, project_root).display()
+        "人工核准 token：{}（路徑不公開）",
+        if grants::approve_token_configured(config, project_root) {
+            "已設定"
+        } else {
+            "未設定"
+        }
     );
     println!("\n保護規則（優先序由上至下）：");
     for entry in matcher.entries() {

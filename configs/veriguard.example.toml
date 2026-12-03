@@ -94,10 +94,17 @@ grant_ttl_secs = 900
 # locked_grant_mode = "disabled" can never be agent self-granted.
 agent_self_grant = "off"
 max_self_grants_per_session = 3
+# Project-wide cap in one grant_ttl_secs window. 0 = 2x the per-session cap.
+# This prevents rotating --session-id to reset the allowance.
+max_self_grants_per_window = 0
 
-# Human approval token (never printed in block diagnostics). Create a 32-byte
-# random hex secret at <vault>/<project-hash>/approve.token; `veriguard status`
-# prints the exact path. Agents must not be able to read or modify that file.
+# Human approval token (never printed in block diagnostics or by status).
+# Create a 32-byte random hex secret at <vault>/<project-hash>/approve.token;
+# status only reports approve_token_configured. The token path is added to the
+# mandatory floor: Read/Grep/Edit/Write and shell reads (cat/head/tail/grep/
+# python/...) are blocked. THREAT MODEL: this file is readable by the same OS
+# user, so it is a local boundary, not strong isolation. Use an interactive TTY
+# or the in-memory `veriguard ui` session token for strong isolation.
 
 # Default tier for paths not covered by any rule.
 #   none  - no protection, no audit noise (the pre-edit vault snapshot still applies)

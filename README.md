@@ -192,7 +192,10 @@ When a protected write is blocked, the diagnostic includes the protection tier, 
    ```
    `approve`/`revoke` require an interactive TTY or a valid `--approve-token` /
    `VERIGUARD_APPROVE_TOKEN`; agents cannot run them from the shell. The token file is
-   `<vault>/<project-hash>/approve.token` (path printed by `veriguard status`).
+   `<vault>/<project-hash>/approve.token`; `status` only reports whether it is configured
+   and never prints its path. This file token is a same-user local boundary, not a strong
+   isolation boundary (the agent runs as the same user). Use a TTY or the in-memory Web UI
+   token when strong isolation is required.
 3. The agent retries the **exact same modification** — the pre-tool check consumes the grant and releases only that write (content-hash bound: any other change stays blocked).
 4. `post-tool` finalizes: the new content is committed to the CAS vault and the baseline registry (`baseline.json`), and the full chain (blocked → requested → approved → consumed → baseline updated) is written to the audit log with the approver, reason, and timestamps.
 

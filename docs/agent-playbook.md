@@ -18,7 +18,9 @@ exists in `veriguard --help`).
    operations requiring a TTY or the protected approval token; `bash_guard` blocks shell
    execution of both. If you are blocked, extract the `request_id` and hand it to the
    human (or use `veriguard grants request` when the project explicitly allows capped
-   self-grants). Do not ask a human to "just say yes in chat" and then run approve yourself.
+   self-grants). Never read, copy, or search for `approve.token` / the approval token; it is a
+   mandatory-floor secret and read tools plus shell reads are blocked. Do not ask a human to
+   "just say yes in chat" and then run approve yourself.
 2. **Never bypass the guard.** Do not edit `veriguard.toml`, `.claude/**`, `.codex/**`,
    `.git/hooks/**`, or use `chmod`, redirects, inline interpreters, `sed -i`, `tee`,
    force-push, or new filenames to evade a protected path.

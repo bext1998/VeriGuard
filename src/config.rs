@@ -105,6 +105,9 @@ pub struct ProtectionConfig {
     pub agent_self_grant: AgentSelfGrant,
     /// Maximum self-approved grants per agent session when `agent_self_grant = "capped"`.
     pub max_self_grants_per_session: u64,
+    /// Project-wide self-grant cap in one `grant_ttl_secs` window. 0 = 2x the
+    /// per-session cap (prevents rotating `--session-id` to reset quota).
+    pub max_self_grants_per_window: u64,
     #[serde(default)]
     pub rules: Vec<ProtectionRule>,
     #[serde(default)]
@@ -119,6 +122,7 @@ impl Default for ProtectionConfig {
             default_tier: DefaultTier::None,
             agent_self_grant: AgentSelfGrant::Off,
             max_self_grants_per_session: default_max_self_grants(),
+            max_self_grants_per_window: 0,
             rules: Vec::new(),
             delegated: Vec::new(),
         }
@@ -447,6 +451,12 @@ impl Config {
         if self.protection.max_self_grants_per_session > 1_000 {
             errors.push(
                 "protection.max_self_grants_per_session 不得超過 1000（0 代表不允許自助）"
+                    .to_string(),
+            );
+        }
+        if self.protection.max_self_grants_per_window > 10_000 {
+            errors.push(
+                "protection.max_self_grants_per_window 不得超過 10000（0 代表 2x 每 session 上限）"
                     .to_string(),
             );
         }

@@ -137,6 +137,9 @@ pub struct ImmutableMatcher {
     allow_rel_set: GlobSet,
     allow_home_set: GlobSet,
     allow_abs_set: GlobSet,
+    /// Absolute approval-token path; always floor-locked even if `allow_paths` matches.
+    approve_token_path: PathBuf,
+    approve_token_entry: ProtectionEntry,
     /// Literal directory/file prefixes used for detecting protected references inside inline scripts.
     reference_tokens: Vec<String>,
     /// Parallel to `reference_tokens`: index of the owning `ProtectionEntry`.
@@ -171,6 +174,22 @@ impl ImmutableMatcher {
                 delegated_note: None,
             });
         }
+        // The human approval token is part of the floor: no read or write tool
+        // (including Read/Grep and bash cat/python) may access it.
+        let approve_token_path = grants::approve_token_path(config, project_root);
+        // Redacted marker for status/UI: the absolute token path must not be
+        // exposed by `entries()`; matching is handled by the early exact-path
+        // check in `match_protection`.
+        let approve_token_entry = ProtectionEntry {
+            patterns: vec!["<approval-token>".to_string()],
+            tier: ResolvedTier::Locked,
+            allow_single_grant: false,
+            allow_agent_self_grant: false,
+            source: "mandatory floor: approval token".to_string(),
+            delegated_guard: None,
+            delegated_note: None,
+        };
+        entries.push(approve_token_entry.clone());
 
         // 2. Delegated guards: the project's own checks own these paths.
         for d in &config.protection.delegated {
@@ -377,6 +396,8 @@ impl ImmutableMatcher {
             allow_rel_set,
             allow_home_set,
             allow_abs_set,
+            approve_token_path,
+            approve_token_entry,
             reference_tokens,
             reference_token_owner,
         })
@@ -457,6 +478,15 @@ impl ImmutableMatcher {
         let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
         if trimmed.is_empty() {
             return None;
+        }
+        // The approval token is a non-negotiable floor: `allow_paths` cannot
+        // exempt it, and both read and write checks consult this method.
+        let resolved_early = normalize_path(trimmed, &self.project_root);
+        if same_path(&resolved_early, &self.approve_token_path) {
+            return Some((
+                self.approve_token_entry.patterns[0].clone(),
+                self.approve_token_entry.clone(),
+            ));
         }
         if self.is_explicitly_allowed(trimmed) {
             return None;
@@ -869,6 +899,16 @@ pub fn build_block_message(
 }
 
 /// Project-relative forward-slash path, or `None` when the path is outside the project.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if normalize_lexical(a) == normalize_lexical(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub fn project_relative_path(project_root: &Path, resolved: &Path) -> Option<String> {
     let root_norm = normalize_lexical(project_root);
     if let Ok(rel) = resolved.strip_prefix(&root_norm) {
@@ -899,6 +939,16 @@ pub fn evaluate_pre_tool(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
+    // Read/search tools are normally exempt from write policies, but the human
+    // approval token is never readable by an agent-facing tool.
+    if is_read_only_tool(payload) && payload_references_approve_token(config, project_root, payload)
+    {
+        return Ok(HookDecision::Block(
+            "The VeriGuard human approval token is a protected secret and cannot be read or \
+             searched by agent tools. Ask the human to run the approval outside the agent."
+                .to_string(),
+        ));
+    }
     if !is_write_or_edit_tool(payload) {
         return Ok(HookDecision::Allow);
     }
@@ -929,6 +979,31 @@ pub fn evaluate_pre_tool(
     }
 
     Ok(HookDecision::Allow)
+}
+
+fn is_read_only_tool(payload: &HookPayload) -> bool {
+    payload
+        .tool_name
+        .as_deref()
+        .map(|name| READ_ONLY_TOOLS.contains(&name.trim().to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn payload_references_approve_token(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> bool {
+    let token = grants::approve_token_path(config, project_root);
+    let token_fwd = to_forward_slash(&token);
+    let input = payload.tool_input.to_string();
+    let lower = input.to_ascii_lowercase();
+    if lower.contains("approve.token") || (!token_fwd.is_empty() && input.contains(&token_fwd)) {
+        return true;
+    }
+    extract_write_target_paths(payload)
+        .iter()
+        .any(|candidate| same_path(&normalize_path(candidate, project_root), &token))
 }
 
 /// Determine whether a `HookPayload` represents a file-modifying tool invocation.
@@ -1371,6 +1446,45 @@ mod tests {
             tool_input,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn approval_token_is_floor_locked_and_unreadable_even_when_allowed() {
+        let base = std::env::temp_dir().join(format!(
+            "vg_token_floor_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let project = base.join("project");
+        let vault = base.join("vault");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&vault).unwrap();
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault.to_string_lossy().to_string();
+        let token = grants::approve_token_path(&cfg, &project);
+        // Even an explicit allow_paths entry must not exempt the token.
+        cfg.immutable
+            .allow_paths
+            .push(token.to_string_lossy().to_string());
+
+        let matcher = ImmutableMatcher::new(&cfg, &project).unwrap();
+        let (_, entry) = matcher
+            .match_protection(&token.to_string_lossy())
+            .expect("token must match the floor");
+        assert_eq!(entry.tier, ResolvedTier::Locked);
+        assert!(entry.source.contains("approval token"));
+        assert!(!entry.allow_single_grant);
+
+        let read = make_payload("Read", json!({ "file_path": token.to_string_lossy() }));
+        match evaluate_pre_tool(&cfg, &project, &read).unwrap() {
+            HookDecision::Block(reason) => assert!(reason.contains("approval token")),
+            other => panic!("Read of the approval token must be blocked: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

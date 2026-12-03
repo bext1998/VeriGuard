@@ -93,6 +93,7 @@ grant_ttl_secs = 900            # 30..=86400
 default_tier = "none"           # none | audit
 agent_self_grant = "off"        # off | capped (default off)
 max_self_grants_per_session = 3 # 0..=1000; only used with capped
+max_self_grants_per_window = 0  # 0 = 2x per-session cap, in one grant_ttl_secs window
 
 [[protection.rules]]
 paths = ["RESEARCH_CONTRACT.md", "golden/**"]
@@ -107,7 +108,7 @@ guard = "scripts/check_tier1.py (size+mtime+sha256)"   # display/audit only
 note = "project self-lock owns this file"
 ```
 
-Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier = "none"`, `agent_self_grant = "off"`, `max_self_grants_per_session = 3`, empty rules/delegated.
+Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier = "none"`, `agent_self_grant = "off"`, `max_self_grants_per_session = 3`, `max_self_grants_per_window = 0` (2x per-session cap), empty rules/delegated.
 
 ### 3.4 `[bash_guard]`
 
@@ -194,7 +195,10 @@ Deterministic and content-bound: the same blocked state always yields the same i
 
 ### 5.3 Human gate and agent self-grant
 
-- `approve` and `grants revoke` require **either** an interactive TTY **or** a matching `--approve-token` / `VERIGUARD_APPROVE_TOKEN` value. The token is read from `<vault>/<project-hash>/approve.token` (0600 recommended); it is never printed in block stderr. Non-TTY without a valid token exits `2` (fail-closed).
+- `approve` and `grants revoke` require **either** an interactive TTY **or** a matching `--approve-token` / `VERIGUARD_APPROVE_TOKEN` value. The token is read from `<vault>/<project-hash>/approve.token` (0600 recommended); it is never printed in block stderr, and `status` reports only `approve_token_configured: bool` (never the path). Non-TTY without a valid token exits `2` (fail-closed).
+- **Token floor**: the approval-token path is a mandatory-floor entry. Read/Grep and write tools cannot access it, and `bash_guard` blocks shell commands/inline interpreters that reference `approve.token`, `approve-token`, or the token path (including `cat/head/tail/less/grep/python`).
+- **Threat-model boundary**: the file token is readable by the same OS user, so it is a local boundary, not strong isolation. A pseudo-TTY or the in-memory Web UI session token is the strong-isolation path.
+- **Self-grant limits**: the per-session cap and a project-wide rolling window cap (`max_self_grants_per_window`, default 2x per-session in `grant_ttl_secs`) are checked while holding the project vault lock; rotating `--session-id` cannot reset the window. A request whose `--ttl` exceeds `grant_ttl_secs` is rejected with exit `2`.
 - `bash_guard` blocks shell execution of `veriguard approve` and `veriguard grants revoke` (including absolute paths, `env`/`sudo` wrappers, and inline shells), so an agent cannot self-approve through Bash. `grants list`, `grants request`, `grants wait`, `grants watch`, and `status` remain allowed.
 - **Capped self-grant** (`agent_self_grant = "capped"` + rule `allow_agent_self_grant = true` + `max_self_grants_per_session > 0`) lets `grants request` approve at most N grants per session. It writes audit `agent_self_grant` (`caller: "agent"`) and `grant_approved` with `caller: "agent"`, sends a desktop notification when enabled, and updates status/UI per-session counts.
 - Self-grant is **never** allowed for the mandatory floor, `eval/`, `tests/`, `benchmarks/`, `.claude/`, `.codex/`, `.git/`, `veriguard.toml`, `locked_grant_mode = "disabled"`, or rules that do not opt in. Those return `2` (permanently denied) or `3` (pending human) as appropriate: `grants request` exit `0` = approved, `3` = pending_human, `2` = denied.
@@ -286,7 +290,7 @@ Agent-facing contract: `veriguard --help` documents the exit-code contract and a
 | `grants revoke [<id>|--last] [--approve-token …] [--json]` | Revoke a grant (TTY/token gate). |
 | `grants watch [--interval S]` | Watch pending requests (Ctrl+C to stop). |
 | `scan [--json] [--apply]` | Project-tailored protection suggestions. |
-| `status [--pending] [--json]` | Protection entries (tier/grant/source), pending grants, self-grant counts, audit tail. `--pending` appends copyable approve commands. |
+| `status [--pending] [--json]` | Protection entries (tier/grant/source), pending grants, self-grant counts, audit tail, and `approve_token_configured` (never the token path). `--pending` appends copyable approve commands. |
 | `vault log [--limit N] [--json]` | Snapshot inspection, disk-usage summary, and retention settings. |
 | `vault prune [--keep-days N] [--keep-snapshots N] [--dry-run] [--json]` | Apply snapshot retention, then GC CAS objects unreferenced by any remaining snapshot, baseline entry, or grant. |
 | `vault restore <id>` | Restore a snapshot byte-for-byte. |

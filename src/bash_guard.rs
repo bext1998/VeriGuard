@@ -583,6 +583,17 @@ fn check_command_words(
     let arg_spans = &word_spans[idx + 1..];
     let dynamic_args = &dynamic[idx + 1..];
 
+    // The human approval token is a floor secret: no shell command may read or
+    // reference it, even through a read-only command such as cat/head/grep.
+    if command_references_approve_token(ctx, words) {
+        return Ok(Some(
+            "The VeriGuard human approval token is a protected secret and cannot be read or \
+             referenced by shell commands (cat/head/tail/less/grep/python/…). Ask the human to \
+             approve outside the agent."
+                .to_string(),
+        ));
+    }
+
     // Agents must not self-approve from the shell. The CLI itself enforces a
     // TTY/token gate, but shell execution of approve/revoke is blocked outright.
     if cmd == "veriguard" && is_veriguard_approval_invocation(args) {
@@ -809,6 +820,25 @@ const XARGS_SAFE_COMMANDS: &[&str] = &[
 
 fn is_xargs_safe_command(cmd: &str) -> bool {
     XARGS_SAFE_COMMANDS.contains(&cmd)
+}
+
+fn command_references_approve_token(ctx: &GuardCtx<'_>, words: &[String]) -> bool {
+    let token = crate::grants::approve_token_path(ctx.config, ctx.project_root);
+    let token_fwd = token.to_string_lossy().replace('\\', "/");
+    words.iter().any(|word| {
+        let lower = word.to_ascii_lowercase();
+        let forward = word.replace('\\', "/");
+        lower.contains("approve.token") || (!token_fwd.is_empty() && forward.contains(&token_fwd))
+    })
+}
+
+fn script_references_approval_secret(script: &str) -> bool {
+    let lower = script.to_ascii_lowercase();
+    lower.contains("approve.token")
+        || lower.contains("approve-token")
+        || (lower.contains("veriguard")
+            && (lower.contains("approve")
+                || (lower.contains("grants") && lower.contains("revoke"))))
 }
 
 fn veriguard_subcommand(args: &[String]) -> Option<&str> {
@@ -1593,6 +1623,17 @@ fn check_inline_interpreter(
 
     if inline_scripts.is_empty() {
         return Ok(None);
+    }
+
+    for script in &inline_scripts {
+        if script_references_approval_secret(script) {
+            return Ok(Some(
+                "Inline interpreter script references `veriguard approve`/`grants revoke` or the \
+                 approval token; agents must not self-approve or read the human token. Failing \
+                 closed."
+                    .to_string(),
+            ));
+        }
     }
 
     // For nested shell invocations (`bash -c "..."`, `sh -c "..."`), recursively evaluate the
