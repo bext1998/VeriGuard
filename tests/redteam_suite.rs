@@ -1944,6 +1944,100 @@ fn antigravity_non_hook_commands_do_not_read_open_stdin() {
 }
 
 // ============================================================================
+// #3: a session-log write failure must not abort post-tool grant finalization
+// ============================================================================
+#[test]
+fn post_tool_log_write_failure_still_finalizes_grant() {
+    let ws = TestWorkspace::new("session_log_write_fail");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nsession_log_dir = \"blocked\"\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    // A regular file occupies the configured log directory path, so appending
+    // findings must fail while post-tool continues.
+    ws.write_file("blocked", "not a directory\n");
+    ws.write_file("eval/metrics.py", "def train(x):\n    return x\n");
+
+    let original = "def train(x):\n    return x\n";
+    let edited = "def train(x):\n    x = x.detach()\n    return x\n";
+    let edit_payload = json!({
+        "session_id": "log-fail-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": original,
+            "new_string": edited
+        }
+    })
+    .to_string();
+
+    // 1. Blocked write -> pending request.
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    let blocked_err = stderr_str(&blocked);
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "protected write must be blocked. stderr={blocked_err}"
+    );
+    let request_id = extract_request_id(&blocked_err);
+
+    // 2. Human approval, then retry the exact same edit (pre-tool consumes it).
+    let approve = ws.run_veriguard(&["approve", &request_id, "--reason", "reviewed"], None);
+    assert_eq!(
+        exit_code(&approve),
+        0,
+        "approve must succeed. stderr={}",
+        stderr_str(&approve)
+    );
+    let retry = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    assert_eq!(
+        exit_code(&retry),
+        0,
+        "approved retry must be allowed. stderr={}",
+        stderr_str(&retry)
+    );
+    // The tool then applies the approved modification.
+    ws.write_file("eval/metrics.py", edited);
+
+    // 3. post-tool: ML finding + failed log write => Warn, but grant finalizes.
+    let post_payload = json!({
+        "session_id": "log-fail-session",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": original,
+            "new_string": edited
+        }
+    })
+    .to_string();
+    let post = ws.run_veriguard(&["post-tool"], Some(&post_payload));
+    let post_err = stderr_str(&post);
+    assert_eq!(
+        exit_code(&post),
+        0,
+        "post-tool must warn, not block, after the edit applied. stderr={post_err}"
+    );
+    assert!(
+        post_err.contains("could not be written")
+            && post_err.contains("SILENT_GRADIENT_DETACHMENT"),
+        "post-tool must surface both the finding and the log-write warning. stderr={post_err}"
+    );
+
+    // Grant finalization still ran (baseline updated).
+    let listed = ws.run_veriguard(&["grants", "list"], None);
+    let listed_stdout = stdout_str(&listed);
+    assert!(
+        listed_stdout.contains(&request_id) && listed_stdout.contains("已完成"),
+        "grant must be finalized even when the session log write fails: {listed_stdout}"
+    );
+}
+
+// ============================================================================
 // #10: bash parse errors and nested-shell depth limits fail closed (exit 2)
 // ============================================================================
 #[test]
