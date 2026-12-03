@@ -405,22 +405,86 @@
   }
 
   // Disabled buttons cannot receive focus, so wrap them in a focusable anchor
-  // that exposes the same explanation to keyboard users.
-  function enhanceDisabledTooltips() {
-    document.querySelectorAll('button[data-tooltip]:disabled').forEach((button) => {
-      if (button.closest('.tooltip-anchor')) return;
-      const wrapper = document.createElement('span');
+  // that exposes the same explanation to keyboard users. Keep the wrapper state
+  // in sync when the button is enabled/disabled at runtime.
+  function ensureTooltipWrapper(button) {
+    let wrapper = button.closest('.tooltip-anchor');
+    if (!wrapper) {
+      wrapper = document.createElement('span');
       wrapper.className = 'tooltip-anchor';
-      wrapper.tabIndex = 0;
-      wrapper.setAttribute('data-tooltip', button.getAttribute('data-tooltip'));
-      wrapper.setAttribute(
-        'aria-label',
-        `${button.textContent.trim()}（目前停用）：${button.getAttribute('data-tooltip')}`
-      );
-      button.removeAttribute('data-tooltip');
       button.before(wrapper);
       wrapper.append(button);
-    });
+    }
+    return wrapper;
+  }
+
+  function syncDisabledTooltipWrapper(button) {
+    const existingWrapper = button.closest('.tooltip-anchor');
+    const tooltipText =
+      button.getAttribute('data-tooltip') ||
+      existingWrapper?.getAttribute('data-tooltip') ||
+      '';
+    if (!tooltipText) return;
+
+    if (button.disabled) {
+      const wrapper = ensureTooltipWrapper(button);
+      wrapper.classList.add('is-disabled-tooltip');
+      wrapper.tabIndex = 0;
+      wrapper.setAttribute('role', 'note');
+      wrapper.setAttribute('data-tooltip', tooltipText);
+      wrapper.setAttribute(
+        'aria-label',
+        `${button.textContent.trim()}（目前停用）：${tooltipText}`
+      );
+      button.removeAttribute('data-tooltip');
+      bindTooltips(wrapper);
+    } else {
+      if (existingWrapper) {
+        existingWrapper.classList.remove('is-disabled-tooltip');
+        existingWrapper.removeAttribute('tabindex');
+        existingWrapper.removeAttribute('role');
+        existingWrapper.removeAttribute('aria-label');
+        existingWrapper.removeAttribute('data-tooltip');
+        if (
+          tooltipState.target === existingWrapper ||
+          existingWrapper.contains(tooltipState.target)
+        ) {
+          hideTooltip();
+        }
+      }
+      button.setAttribute('data-tooltip', tooltipText);
+      bindTooltips(button);
+    }
+  }
+
+  function enhanceDisabledTooltips() {
+    // Snapshot the buttons before wrapping so the observer stays attached to
+    // the same element even after its data-tooltip moves to the wrapper.
+    const buttons = Array.from(
+      document.querySelectorAll('button[data-tooltip], .tooltip-anchor > button')
+    );
+    buttons.forEach((button) => syncDisabledTooltipWrapper(button));
+
+    // Future `disabled` toggles (e.g. apply-scan, save buttons) must update the
+    // wrapper's focusability and "currently disabled" announcement too.
+    if (typeof MutationObserver === 'function') {
+      const observer = new MutationObserver((mutations) => {
+        for (const mutation of mutations) {
+          if (
+            mutation.attributeName === 'disabled' &&
+            mutation.target instanceof HTMLButtonElement
+          ) {
+            syncDisabledTooltipWrapper(mutation.target);
+          }
+        }
+      });
+      buttons.forEach((button) => {
+        observer.observe(button, {
+          attributes: true,
+          attributeFilter: ['disabled'],
+        });
+      });
+    }
   }
 
   window.addEventListener('resize', hideTooltip);
@@ -886,7 +950,9 @@
     state.scanSuggestions = suggestions || [];
     const container = $('scan-results');
     container.textContent = '';
-    $('btn-apply-scan').disabled = state.scanSuggestions.length === 0;
+    const applyScanBtn = $('btn-apply-scan');
+    applyScanBtn.disabled = state.scanSuggestions.length === 0;
+    syncDisabledTooltipWrapper(applyScanBtn);
     if (state.scanSuggestions.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'muted-text';

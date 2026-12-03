@@ -1308,6 +1308,20 @@ mod tests {
         assert!(APP_JS.contains("enhanceDisabledTooltips"));
         assert!(STYLE_CSS.contains(".vg-tooltip"));
         assert!(STYLE_CSS.contains(".tooltip-anchor"));
+        // Disabled-button wrapper state must follow runtime `disabled` toggles.
+        assert!(APP_JS.contains("syncDisabledTooltipWrapper"));
+        assert!(APP_JS.contains("MutationObserver"));
+        assert!(APP_JS.contains("setAttribute('role', 'note')"));
+        assert!(APP_JS.contains("removeAttribute('tabindex')"));
+        assert!(APP_JS.contains("（目前停用）"));
+        let scan_section = APP_JS
+            .split("function renderScanResults")
+            .nth(1)
+            .expect("renderScanResults");
+        assert!(
+            scan_section.contains("syncDisabledTooltipWrapper(applyScanBtn)"),
+            "apply-scan enable/disable must resync the focusable tooltip wrapper"
+        );
 
         // Persistent inline feedback for save failures.
         assert!(INDEX_HTML.contains("id=\"config-feedback\""));
