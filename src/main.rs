@@ -32,8 +32,11 @@ AGENT NOTES:
     audit-intent) read one Hook JSON object from stdin.
   * --format antigravity only applies to those hook subcommands; human/CLI
     subcommands ignore it and print a warning.
-  * On a block, read the 16-hex request_id from stderr and ask a human to run
-    `veriguard approve <request_id> --reason '...'`. Agents must not self-approve.
+  * On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line
+    in stderr. If present, give that id to a human (never self-approve). If the
+    message says the path is sealed (完全封死) and has no approve line, there is
+    no request id: ask the user to change veriguard.toml protection. delegated
+    and audit tiers do not block (they are allow+logged), so they have no id.
   * Machine-readable CLI contract: `veriguard help --json`.
   * The command is `veriguard` (no `vg` alias).";
 
@@ -355,8 +358,9 @@ fn help_schema() -> Value {
             hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
             hook("post-tool", "Run ML lint, finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json"]),
             hook("audit-intent", "Run the cross-model contract audit on Stop.", vec!["veriguard audit-intent < stop.json"]),
-            command("approve", false, false, "Human-only single-shot approval (content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason 'approved by reviewer'"]),
-            command("grants", false, false, "List or revoke single-shot grant records.", vec!["veriguard grants list --limit 10", "veriguard grants revoke <request_id>"]),
+            command("approve", false, false, "Human-only single-shot approval (content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\""]),
+            command("grants list", false, false, "List single-shot grant records.", vec!["veriguard grants list --limit 10"]),
+            command("grants revoke", false, false, "Revoke a pending or approved grant record.", vec!["veriguard grants revoke <request_id>"]),
             command("scan", false, true, "Suggest tiered protection rules; --apply writes veriguard.toml.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply"]),
             command("status", false, true, "Show protection tiers, pending grants, and the audit tail.", vec!["veriguard status --json"]),
             command("vault log", false, true, "Show snapshots plus snapshot/CAS disk usage.", vec!["veriguard vault log --limit 20 --json"]),
@@ -1056,4 +1060,48 @@ fn run_status(config: &Config, project_root: &std::path::Path, json_flag: bool) 
         println!("  {line}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::collections::HashSet;
+
+    fn collect_leaf_commands(command: &clap::Command, prefix: &str, out: &mut HashSet<String>) {
+        let children: Vec<&clap::Command> = command.get_subcommands().collect();
+        if children.is_empty() {
+            if !prefix.is_empty() {
+                out.insert(prefix.to_string());
+            }
+            return;
+        }
+        for child in children {
+            let name = if prefix.is_empty() {
+                child.get_name().to_string()
+            } else {
+                format!("{prefix} {}", child.get_name())
+            };
+            collect_leaf_commands(child, &name, out);
+        }
+    }
+
+    #[test]
+    fn help_schema_matches_the_clap_subcommand_tree() {
+        let mut clap_names = HashSet::new();
+        collect_leaf_commands(&Cli::command(), "", &mut clap_names);
+
+        let schema = help_schema();
+        let schema_names: HashSet<String> = schema["commands"]
+            .as_array()
+            .expect("commands array")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("command name").to_string())
+            .collect();
+
+        assert_eq!(
+            clap_names, schema_names,
+            "help_schema() must cover exactly the clap subcommand tree"
+        );
+    }
 }

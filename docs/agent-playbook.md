@@ -68,27 +68,60 @@ agent host, not by hand.
 
 ## When a write is blocked
 
-A block diagnostic on stderr contains the protected path, tier, rule/source, and a
-single-shot `request_id` (16 hex characters), for example:
+Read the actual diagnostic: a block may or may not contain a releasable request id.
+
+### With a single-shot release (has a 16-hex id)
 
 ```text
-[VeriGuard BLOCK] ... request_id: 0123456789abcdef ...
+[VeriGuard BLOCK] Tool 'Edit' attempted to modify a protected path
+  檔案: eval/metrics.py
+  級別: locked（單次放行：可用）
+  規則: eval/**（來源: [immutable].paths）
+  工具: Edit（session: 0123abcd）
+  單次放行（約 15 分鐘內有效，僅限本次修改）:
+    veriguard approve 0123456789abcdef --reason "核准原因"
+  Web UI: 執行 `veriguard ui` → 「保護與放行」分頁 → 核准此請求（免輸入 ID）
+  建議: 改用受監控的 Edit/Write 工具修改檔案…
 ```
 
-Do this:
+The 16-hex id is the token after `veriguard approve`; there is **no** `request_id:`
+label. Do this:
 
-1. Parse the 16-hex `request_id` from the diagnostic.
-2. Tell the human exactly what needs to change, why, and the request id. Ask them to
-   review and approve it themselves.
+1. Extract that 16-hex id from the `veriguard approve <id> --reason ...` line.
+2. Tell the human exactly what needs to change, why, and the id. Ask them to review
+   and approve it themselves.
 3. Wait. The human runs `veriguard approve <request_id> --reason "<why>"` (or approves
    it in `veriguard ui`).
 4. Retry the **same** modification. The next matching pre-tool call consumes the grant.
 5. After the tool succeeds, `post-tool` finalizes the baseline automatically.
 
+### Without a release (sealed; no request id)
+
+```text
+[VeriGuard BLOCK] Tool 'Edit' attempted to modify a protected path
+  檔案: eval/metrics.py
+  級別: locked（完全封死（未開放單次放行））
+  規則: eval/**（來源: [immutable].paths）
+  工具: Edit（session: 0123abcd）
+  此路徑已設定為完全封死；永久調整請由使用者編輯 veriguard.toml（會留下稽核紀錄）。
+  建議: 改用受監控的 Edit/Write 工具修改檔案…
+```
+
+No `veriguard approve` line means there is no request id to hand over. This happens
+when a rule sets `allow_single_grant = false` or `locked_grant_mode = "disabled"`.
+Ask the user to adjust `veriguard.toml` protection; do not guess an id and do not
+retry the same blocked write blindly.
+
+`audit` and `delegated` tiers normally do **not** produce a block at all: they allow
+the write and record `write_logged` / `delegated_skip`. If you see them in
+`veriguard status`, there is no approval flow; follow the project's own guard or ask
+the user to review the audit record.
+
 Do not do this:
 
 - Do not run `veriguard approve` yourself.
 - Do not change the file content to make approval fail and re-trigger a different request.
+- Do not invent a request id when the message has no approve line.
 - Do not use bash/Python redirection, `sed -i`, `tee`, or a new filename to write the
   protected path.
 

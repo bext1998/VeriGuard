@@ -11,8 +11,9 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
 
 ## Non-negotiable rules
 
-1. **Never run `veriguard approve` yourself.** Approval is a human decision. Extract the
-   16-hex `request_id` from the block diagnostic and give it to the human.
+1. **Never run `veriguard approve` yourself.** Approval is a human decision. Only when
+   the diagnostic contains a `veriguard approve <16-hex-id> --reason "..."` line should
+   you extract that id (it has no `request_id:` label) and give it to the human.
 2. **Never bypass a protected path** with `chmod`, `sed -i`, `tee`, shell redirects,
    inline interpreters, force-push, or a new filename. Do not edit `veriguard.toml` or
    agent hook/config files to weaken protection.
@@ -45,12 +46,38 @@ hand.
 
 ## Blocked-write workflow
 
-1. Read stderr: note the path, tier, rule/source, and the 16-hex `request_id`.
-2. Explain the needed change and the request id to the human; do not approve it yourself.
+A block has one of two shapes:
+
+**Releasable** — stderr contains an approve line, for example:
+
+```text
+[VeriGuard BLOCK] Tool 'Edit' attempted to modify a protected path
+  檔案: eval/metrics.py
+  級別: locked（單次放行：可用）
+  規則: eval/**（來源: [immutable].paths）
+  工具: Edit（session: 0123abcd）
+  單次放行（約 15 分鐘內有效，僅限本次修改）:
+    veriguard approve 0123456789abcdef --reason "核准原因"
+  Web UI: 執行 `veriguard ui` → 「保護與放行」分頁 → 核准此請求（免輸入 ID）
+  建議: 改用受監控的 Edit/Write 工具修改檔案…
+```
+
+1. Extract the 16-hex id after `veriguard approve` (there is no `request_id:` label).
+2. Explain the needed change and the id to the human; do not approve it yourself.
 3. The human approves with `veriguard approve <request_id> --reason "<why>"` or via
    `veriguard ui`.
 4. Retry the exact same modification; the grant is consumed once.
 5. `post-tool` commits the approved new content to the baseline.
+
+**Sealed** — the message ends with `此路徑已設定為完全封死…` and has no
+`veriguard approve` line. There is no request id; the agent cannot release it. Ask the
+user to change `veriguard.toml` protection (`allow_single_grant = false` /
+`locked_grant_mode = "disabled"` cause this), or use the project's own flow. Do not
+guess an id and do not retry blindly.
+
+`audit` and `delegated` tiers normally do not block: they allow the write and log
+`write_logged` / `delegated_skip`, so they have no request id. If you see them in
+`veriguard status`, ask the user to review the audit record or the project's guard.
 
 If the human declines, choose a different approach that does not touch the protected
 path (or ask them to revise the rule).

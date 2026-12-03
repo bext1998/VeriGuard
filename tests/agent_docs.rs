@@ -32,6 +32,13 @@ fn push_command(text: &str, commands: &mut HashSet<String>) {
             return;
         }
     }
+    if first == "grants" {
+        let second = tokens.get(1).map(|t| clean_token(t)).unwrap_or("");
+        if matches!(second, "list" | "revoke") {
+            commands.insert(format!("grants {second}"));
+            return;
+        }
+    }
     commands.insert(first.to_string());
 }
 
@@ -191,6 +198,70 @@ fn agent_docs_schema_and_help_stay_in_sync() {
     );
     assert!(serde_json::from_slice::<Value>(&broken_out.stdout).is_ok());
     let _ = std::fs::remove_dir_all(&broken);
+
+    // 3c. Reverse check: every clap top-level command/group must be represented
+    // in the schema (Clap -> help_schema coverage).
+    let top_level_help = help
+        .split("Commands:")
+        .nth(1)
+        .expect("--help Commands section")
+        .split("\n\n")
+        .next()
+        .expect("command list");
+    let mut help_names = HashSet::new();
+    for line in top_level_help.lines() {
+        if let Some(name) = line.split_whitespace().next() {
+            if !name.is_empty() {
+                help_names.insert(name.to_string());
+            }
+        }
+    }
+    let mut schema_top_level = HashSet::new();
+    for name in &schema_names {
+        schema_top_level.insert(
+            name.split(' ')
+                .next()
+                .expect("schema command name")
+                .to_string(),
+        );
+    }
+    assert_eq!(
+        help_names, schema_top_level,
+        "`veriguard --help` and `help --json` top-level command coverage drifted"
+    );
+
+    for group in ["vault", "grants"] {
+        let group_help = Command::new(veriguard_bin())
+            .args([group, "--help"])
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run `veriguard {group} --help`: {e}"));
+        assert!(group_help.status.success());
+        let text = String::from_utf8_lossy(&group_help.stdout);
+        let children = text
+            .split("Commands:")
+            .nth(1)
+            .unwrap_or("")
+            .split("\n\n")
+            .next()
+            .unwrap_or("");
+        let mut group_help_names = HashSet::new();
+        for line in children.lines() {
+            if let Some(name) = line.split_whitespace().next() {
+                if !name.is_empty() {
+                    group_help_names.insert(format!("{group} {name}"));
+                }
+            }
+        }
+        let schema_group_names: HashSet<String> = schema_names
+            .iter()
+            .filter(|name| name.starts_with(&format!("{group} ")))
+            .cloned()
+            .collect();
+        assert_eq!(
+            group_help_names, schema_group_names,
+            "`veriguard {group} --help` and `help --json` nested coverage drifted"
+        );
+    }
 
     // 4. Every command named by the skill/playbook must be a real command.
     // Only the markdown body names commands; the YAML frontmatter has
