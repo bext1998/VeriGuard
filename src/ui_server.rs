@@ -250,7 +250,15 @@ impl UiServer {
         let mut self_grant_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
         for record in &grant_records {
-            if record.caller.as_deref() == Some("agent") {
+            if record.caller.as_deref() == Some("agent")
+                && matches!(
+                    record.state,
+                    grants::GrantState::Approved
+                        | grants::GrantState::Consumed
+                        | grants::GrantState::ConsumedNoEffect
+                        | grants::GrantState::Finalized
+                )
+            {
                 let session = record
                     .session_id
                     .clone()

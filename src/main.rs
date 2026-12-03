@@ -416,6 +416,15 @@ _veriguard_pending_ids() {
     | grep -oE '"request_id"[[:space:]]*:[[:space:]]*"[0-9a-f]{16}"' \
     | sed -E 's/.*"([0-9a-f]{16})".*/\1/'
 }
+_veriguard_with_pending() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" prev="${COMP_WORDS[COMP_CWORD-1]}"
+  if [[ "${prev}" == "approve" || "${prev}" == "revoke" ]]; then
+    COMPREPLY=( $(compgen -W "$(_veriguard_pending_ids)" -- "${cur}") )
+    return 0
+  fi
+  _veriguard "$@"
+}
+complete -F _veriguard_with_pending veriguard
 "#
         }
         clap_complete::Shell::Zsh => {
@@ -426,6 +435,15 @@ _veriguard_pending_ids() {
     | grep -oE '"request_id"[[:space:]]*:[[:space:]]*"[0-9a-f]{16}"' \
     | sed -E 's/.*"([0-9a-f]{16})".*/\1/'
 }
+_veriguard_with_pending() {
+  local prev=${words[CURRENT-1]}
+  if [[ "${prev}" == "approve" || "${prev}" == "revoke" ]]; then
+    compadd -- ${(f)"$(_veriguard_pending_ids)"}
+    return
+  fi
+  _veriguard "$@"
+}
+compdef _veriguard_with_pending veriguard
 "#
         }
         clap_complete::Shell::Fish => {
@@ -1788,7 +1806,15 @@ fn run_status(
     let mut self_grant_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for record in &grants_list {
-        if record.caller.as_deref() == Some("agent") {
+        if record.caller.as_deref() == Some("agent")
+            && matches!(
+                record.state,
+                grants::GrantState::Approved
+                    | grants::GrantState::Consumed
+                    | grants::GrantState::ConsumedNoEffect
+                    | grants::GrantState::Finalized
+            )
+        {
             let session = record
                 .session_id
                 .clone()
@@ -1821,6 +1847,10 @@ fn run_status(
                 "protection": entries,
                 "grants": grants_list,
                 "pending_grants": pending_grants,
+                "pending_approve_commands": pending_grants
+                    .iter()
+                    .map(|record| format!("veriguard approve {} --reason \"<why>\"", record.request_id))
+                    .collect::<Vec<_>>(),
                 "self_grant_counts": self_grant_counts,
                 "audit_tail": audit_tail,
             }))?

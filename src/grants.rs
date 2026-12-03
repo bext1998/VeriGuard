@@ -577,6 +577,12 @@ pub fn valid_approve_token(config: &Config, project_root: &Path, candidate: Opti
         return false;
     };
     let path = approve_token_path(config, project_root);
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
     let Ok(stored) = fs::read_to_string(&path) else {
         return false;
     };
