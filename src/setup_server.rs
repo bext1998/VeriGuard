@@ -109,6 +109,10 @@ pub struct InstallRequest {
     pub install_claude: bool,
     pub install_codex: bool,
     pub project_dir: Option<String>,
+    /// When true, only a locked install-target `veriguard.exe` is terminated
+    /// (taskkill /IM veriguard.exe) before replacing it.
+    #[serde(default)]
+    pub close_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +347,11 @@ impl SetupServer {
                 error: None,
                 steps: vec![
                     InstallStep {
+                        id: "close_running".into(),
+                        label: "檢查並關閉執行中的 VeriGuard".into(),
+                        status: "pending".into(),
+                    },
+                    InstallStep {
                         id: "binary".into(),
                         label: "安裝 veriguard 執行檔".into(),
                         status: "pending".into(),
@@ -462,8 +471,7 @@ fn run_install_pipeline(req: InstallRequest, job: Arc<Mutex<InstallJobState>>) {
         }
     };
 
-    // Step 1: Install binary
-    set_step("binary", "running");
+    // Step 1: check/close the install target, then install the binary.
     let install_dir = expand_tilde(req.install_dir.trim());
     if let Err(err) = fs::create_dir_all(&install_dir) {
         fail(
@@ -473,6 +481,17 @@ fn run_install_pipeline(req: InstallRequest, job: Arc<Mutex<InstallJobState>>) {
         return;
     }
     let dst_bin = install_dir.join(bin_filename());
+    set_step("close_running", "running");
+    match prepare_target_binary(&dst_bin, req.close_running, &log) {
+        Ok(was_locked) => {
+            set_step("close_running", if was_locked { "done" } else { "skipped" });
+        }
+        Err(err) => {
+            fail("close_running", err);
+            return;
+        }
+    }
+    set_step("binary", "running");
     match install_veriguard_binary(&dst_bin, &log) {
         Ok(()) => {
             log(format!("[setup] 已安裝執行檔 -> {}", dst_bin.display()));
@@ -609,28 +628,182 @@ fn run_install_pipeline(req: InstallRequest, job: Arc<Mutex<InstallJobState>>) {
     }
 }
 
+fn target_binary_is_locked(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    // Opening for write without truncation does not modify the file. On Windows
+    // a running executable is opened without FILE_SHARE_WRITE, so this fails.
+    match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => {
+            drop(file);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+fn prepare_target_binary(
+    dst_bin: &Path,
+    close_running: bool,
+    log: &dyn Fn(String),
+) -> std::result::Result<bool, String> {
+    if dst_bin.file_name().and_then(|n| n.to_str()) != Some(bin_filename()) {
+        return Err(format!(
+            "拒絕處理非 veriguard 執行檔的目標：{}",
+            dst_bin.display()
+        ));
+    }
+    if !dst_bin.exists() {
+        log(format!(
+            "[setup] 目標 {} 尚未安裝，不需關閉舊程序。",
+            dst_bin.display()
+        ));
+        return Ok(false);
+    }
+    if !target_binary_is_locked(dst_bin) {
+        log(format!(
+            "[setup] 目標 {} 目前未被鎖定，可直接更新。",
+            dst_bin.display()
+        ));
+        return Ok(false);
+    }
+    if !close_running {
+        return Err(format!(
+            "安裝目標 {} 正在執行或被鎖定。請勾選「關閉執行中的 VeriGuard 再安裝」後重試（只會關閉 veriguard.exe）。",
+            dst_bin.display()
+        ));
+    }
+
+    log(format!(
+        "[setup] 偵測到執行中的 {}，僅針對 veriguard.exe 執行 taskkill…",
+        dst_bin.display()
+    ));
+    terminate_running_veriguard(log);
+    for attempt in 1..=3 {
+        if !target_binary_is_locked(dst_bin) {
+            log(format!(
+                "[setup] 舊程序已結束（嘗試 {attempt}/3），準備寫入新執行檔。"
+            ));
+            return Ok(true);
+        }
+        if attempt < 3 {
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+    Err(format!(
+        "已嘗試關閉執行中的 veriguard.exe，但 {} 仍被鎖定。請手動結束該程序後重試。",
+        dst_bin.display()
+    ))
+}
+
+fn terminate_running_veriguard(log: &dyn Fn(String)) {
+    #[cfg(windows)]
+    {
+        match hidden_command("taskkill")
+            .args(["/F", "/IM", bin_filename()])
+            .output()
+        {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !stdout.is_empty() {
+                    log(format!("[setup] taskkill: {stdout}"));
+                }
+                if !stderr.is_empty() {
+                    log(format!("[setup] taskkill stderr: {stderr}"));
+                }
+                if !out.status.success() {
+                    log(format!(
+                        "[setup] taskkill 結束碼 {:?}（若無執行中的程序屬正常）",
+                        out.status.code()
+                    ));
+                }
+            }
+            Err(err) => log(format!("[setup] 無法執行 taskkill：{err}")),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        log("[setup] 非 Windows 平台不執行 taskkill，改用 rename/retry 處理。".into());
+    }
+}
+
+fn staging_binary_path(dst_bin: &Path) -> PathBuf {
+    let name = dst_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(bin_filename());
+    dst_bin.with_file_name(format!(".{name}.new"))
+}
+
+fn replace_staged_binary(staging: &Path, dst_bin: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // Windows rename does not replace an existing destination. The staging
+        // file is already fully written; removing the locked target fails if a
+        // process still holds it, which is surfaced as a retryable error.
+        if dst_bin.exists() {
+            fs::remove_file(dst_bin)?;
+        }
+    }
+    fs::rename(staging, dst_bin)
+}
+
+fn finalize_staged_binary(
+    staging: &Path,
+    dst_bin: &Path,
+    log: &dyn Fn(String),
+) -> std::result::Result<(), String> {
+    for attempt in 1..=3 {
+        match replace_staged_binary(staging, dst_bin) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < 3 => {
+                log(format!(
+                    "[setup] 替換執行檔失敗（嘗試 {attempt}/3）：{err}；500ms 後重試…"
+                ));
+                thread::sleep(Duration::from_millis(500));
+            }
+            Err(err) => {
+                // Keep the fully written staging file: on Windows the old
+                // target may already have been removed, and this is then the
+                // only copy of the new binary.
+                return Err(format!(
+                    "寫入 {} 失敗（目標 veriguard.exe 可能仍在執行；請勾選「關閉執行中的 VeriGuard 再安裝」或手動結束後重試）：{err}。暫存檔保留於 {}",
+                    dst_bin.display(),
+                    staging.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "寫入 {} 失敗：重試次數已用盡。暫存檔保留於 {}",
+        dst_bin.display(),
+        staging.display()
+    ))
+}
+
 fn install_veriguard_binary(
     dst_bin: &Path,
     log: &dyn Fn(String),
 ) -> std::result::Result<(), String> {
+    let staging = staging_binary_path(dst_bin);
+    let _ = fs::remove_file(&staging);
+
     if let Some(bytes) = EMBEDDED_VERIGUARD_BIN {
         log(format!(
-            "[setup] 使用內嵌的獨立執行檔（{} bytes）寫入目標位置…",
+            "[setup] 使用內嵌的獨立執行檔（{} bytes）寫入暫存檔…",
             bytes.len()
         ));
-        write_executable_bytes(dst_bin, bytes).map_err(|e| {
-            format!(
-                "寫入 {} 失敗（請確認目前沒有執行中的 veriguard.exe）：{e}",
-                dst_bin.display()
-            )
-        })?;
-        return Ok(());
+        write_executable_bytes(&staging, bytes)
+            .map_err(|e| format!("寫入暫存執行檔 {} 失敗：{e}", staging.display()))?;
+        return finalize_staged_binary(&staging, dst_bin, log);
     }
 
     if let Some(src) = detect_sibling_binary() {
         log(format!("[setup] 複製同目錄執行檔：{}", src.display()));
-        fs::copy(&src, dst_bin).map_err(|e| format!("複製 {} 失敗：{e}", src.display()))?;
-        return Ok(());
+        fs::copy(&src, &staging).map_err(|e| format!("複製 {} 失敗：{e}", src.display()))?;
+        return finalize_staged_binary(&staging, dst_bin, log);
     }
 
     if let Some(repo) = detect_repo_root() {
@@ -640,9 +813,9 @@ fn install_veriguard_binary(
                 "[setup] 複製本機已建置的 release 執行檔：{}",
                 release_bin.display()
             ));
-            fs::copy(&release_bin, dst_bin)
+            fs::copy(&release_bin, &staging)
                 .map_err(|e| format!("複製 {} 失敗：{e}", release_bin.display()))?;
-            return Ok(());
+            return finalize_staged_binary(&staging, dst_bin, log);
         }
 
         if command_exists("cargo") {
@@ -661,9 +834,9 @@ fn install_veriguard_binary(
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            fs::copy(&release_bin, dst_bin)
+            fs::copy(&release_bin, &staging)
                 .map_err(|e| format!("複製建置完成的 {} 失敗：{e}", release_bin.display()))?;
-            return Ok(());
+            return finalize_staged_binary(&staging, dst_bin, log);
         }
     }
 

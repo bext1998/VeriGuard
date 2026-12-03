@@ -95,6 +95,14 @@
             </div>
             <input type="checkbox" role="switch" class="switch-input" id="add-to-path" name="add_to_path" checked>
           </div>
+
+          <div class="switch-row">
+            <div class="switch-copy">
+              <label for="close-running">關閉執行中的 VeriGuard 再安裝</label>
+              <span class="muted-text">更新時若 <code>veriguard.exe</code> 正在執行，僅針對此檔名嘗試 taskkill 並退避重試；不會關閉其他程式。</span>
+            </div>
+            <input type="checkbox" role="switch" class="switch-input" id="close-running" name="close_running">
+          </div>
         </div>
       </section>
 
@@ -189,6 +197,16 @@
       </div>
     </section>
   </main>
+
+  <div id="shutdown-overlay" class="shutdown-overlay" role="dialog" aria-modal="true" aria-labelledby="shutdown-title" hidden>
+    <div class="shutdown-panel">
+      <div class="shutdown-icon" aria-hidden="true">✓</div>
+      <h2 id="shutdown-title">安裝精靈已關閉</h2>
+      <p id="shutdown-message">背景安裝精靈程序已結束。你可以關閉此瀏覽器分頁。</p>
+      <button type="button" id="btn-close-tab" class="btn btn-primary">嘗試關閉此分頁</button>
+      <p id="shutdown-hint" class="muted-text">若瀏覽器阻擋自動關閉，請手動關閉此分頁；再次操作需要重新啟動 VeriGuard 安裝精靈。</p>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

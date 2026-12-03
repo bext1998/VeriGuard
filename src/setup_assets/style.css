@@ -501,3 +501,58 @@ label code {
   border-color: var(--destructive-border);
   color: var(--destructive);
 }
+
+/* Terminal state after POST /api/shutdown: the server is gone, so the page
+   must become a self-contained "closed" screen instead of a dead form. */
+.shutdown-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: rgba(0, 0, 0, 0.88);
+  backdrop-filter: blur(5px);
+}
+
+.shutdown-overlay[hidden] {
+  display: none;
+}
+
+.shutdown-panel {
+  width: min(30rem, 100%);
+  padding: 2rem;
+  text-align: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+}
+
+.shutdown-icon {
+  width: 3rem;
+  height: 3rem;
+  margin: 0 auto 1rem;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok);
+  font-size: 1.4rem;
+  font-weight: 700;
+}
+
+.shutdown-panel h2 {
+  margin: 0 0 0.6rem;
+  font-size: 1.25rem;
+}
+
+.shutdown-panel p {
+  margin: 0 0 1rem;
+  line-height: 1.6;
+}
+
+.shutdown-panel .btn {
+  margin-block-end: 0.75rem;
+}

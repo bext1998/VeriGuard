@@ -4,6 +4,7 @@
   const token = document.querySelector('meta[name="veriguard-token"]')?.content || '';
   const $ = (id) => document.getElementById(id);
   let pollTimer = null;
+  let shutdownState = false;
 
   async function api(path, options = {}) {
     const headers = {
@@ -98,6 +99,7 @@
   }
 
   function renderJob(job) {
+    if (shutdownState) return;
     $('progress-card').hidden = false;
 
     const list = $('step-list');
@@ -149,10 +151,12 @@
   }
 
   async function pollStatus() {
+    if (shutdownState) return;
     try {
       const job = await api('/api/status');
       renderJob(job);
     } catch (err) {
+      if (shutdownState) return;
       if (pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;
@@ -217,6 +221,7 @@
           install_claude: $('install-claude').checked,
           install_codex: $('install-codex').checked,
           project_dir: $('project-dir').value.trim() || null,
+          close_running: $('close-running').checked,
         },
       });
       renderJob(res);
@@ -242,17 +247,77 @@
     }
   });
 
-  async function shutdownWizard() {
+  function enterShutdownState(completed) {
+    if (shutdownState) return;
+    shutdownState = true;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+
+    document.querySelectorAll('button, input, select, textarea').forEach((el) => {
+      if (el.id !== 'btn-close-tab') el.disabled = true;
+    });
+    $('global-toast').hidden = true;
+
+    const title = $('shutdown-title');
+    const message = $('shutdown-message');
+    if (completed) {
+      title.textContent = '安裝完成，安裝精靈已關閉';
+      message.textContent = '所有選定的安裝步驟已完成，背景安裝精靈程序也已結束。';
+      setBadge('progress-badge', '安裝完成', 'ok');
+      $('progress-summary').textContent = '安裝完成，安裝精靈已關閉。';
+    } else {
+      title.textContent = '安裝精靈已關閉';
+      message.textContent = '背景安裝精靈程序已結束。你可以關閉此瀏覽器分頁。';
+    }
+
+    const overlay = $('shutdown-overlay');
+    overlay.hidden = false;
+    const closeBtn = $('btn-close-tab');
+    closeBtn.disabled = false;
+    closeBtn.focus();
+
+    // Browsers only allow window.close() for script-opened tabs; keep the
+    // terminal panel visible when this is blocked.
+    try {
+      window.close();
+    } catch {
+      // Ignore: the panel and manual-close hint remain available.
+    }
+  }
+
+  async function shutdownWizard(completed = false) {
+    if (shutdownState) return;
+    const finishBtn = completed ? $('btn-finish-close') : $('btn-shutdown');
+    finishBtn.disabled = true;
+    if (completed) {
+      setBadge('progress-badge', '安裝完成', 'ok');
+      $('progress-summary').textContent = '安裝完成，正在關閉安裝精靈…';
+    }
     try {
       await api('/api/shutdown', { method: 'POST', body: {} });
-      showToast('安裝精靈已關閉，你可以關閉此瀏覽器分頁。', true);
+      enterShutdownState(completed);
     } catch (err) {
+      finishBtn.disabled = false;
+      if (completed) {
+        $('progress-summary').textContent = '所有選定的安裝步驟皆已完成。';
+      }
       showToast(`關閉失敗：${err.message}`, false);
     }
   }
 
-  $('btn-shutdown').addEventListener('click', shutdownWizard);
-  $('btn-finish-close').addEventListener('click', shutdownWizard);
+  $('btn-close-tab').addEventListener('click', () => {
+    try {
+      window.close();
+    } catch {
+      // Fall through to the visible manual-close hint.
+    }
+    $('shutdown-hint').textContent = '瀏覽器阻擋自動關閉，請手動關閉此分頁。';
+  });
+
+  $('btn-shutdown').addEventListener('click', () => shutdownWizard(false));
+  $('btn-finish-close').addEventListener('click', () => shutdownWizard(true));
 
   loadEnv();
 })();
