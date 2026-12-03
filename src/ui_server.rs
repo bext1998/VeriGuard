@@ -289,12 +289,13 @@ impl UiServer {
     }
 
     fn api_save_config(&self, body: &[u8]) -> HttpResponse {
-        let cfg: Config = match serde_json::from_slice(body) {
+        let mut cfg: Config = match serde_json::from_slice(body) {
             Ok(c) => c,
             Err(err) => {
                 return json_error(400, "Bad Request", &format!("設定格式錯誤：{err}"));
             }
         };
+        cfg.normalize();
 
         if let Err(errors) = cfg.validate() {
             return json_error(400, "Bad Request", &errors.join("；"));

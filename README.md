@@ -106,7 +106,7 @@ The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
 ### Option 2: Manual File & CLI Configuration
 
 1. Copy [`configs/veriguard.example.toml`](configs/veriguard.example.toml) to `veriguard.toml` in your project root:
-   - `[general]`: `fail_closed`, `desktop_alert`, `vault_dir`, `session_log_dir` (optional directory for per-session ML-linter JSONL logs; relative paths resolve against the project root, and the vault's `audit/` directory is used when unset), `vault_retention_days` / `vault_max_snapshots` (snapshot retention, default 30 days / 500 snapshots; `0` disables a dimension)
+   - `[general]`: `fail_closed`, `desktop_alert`, `vault_dir`, `session_log_dir` (optional directory for per-session ML-linter JSONL logs; files are namespaced by project hash, relative paths must stay inside the project and avoid symlinks, and this never moves `audit.jsonl`; the vault's `audit/` directory is used when unset), `vault_retention_days` / `vault_max_snapshots` (snapshot retention, default 30 days / 500 snapshots; `0` disables a dimension)
    - `[immutable]`: `paths` (glob patterns for protected evaluation, test, contract, and agent-config files)
    - `[protection]`: tiered rules (`locked` / `confirm` / `audit` / `delegated`), `locked_grant_mode`, `grant_ttl_secs`, `default_tier` — see the section above
    - `[bash_guard]`: `block_force_git`, `block_inline_interpreters_on_immutable`, `blocked_commands` (contiguous shell-token sequences, not substrings)

@@ -18,10 +18,13 @@ desktop_alert = true
 # Supports `~` expansion.
 vault_dir = "~/.local/share/veriguard/vault"
 
-# Optional directory for per-session JSONL logs (ML linter findings consumed by
-# `audit-intent`). Relative paths resolve against the project root and `~` is
-# expanded. When omitted, logs stay under `<vault_dir>/<project-sha256>/audit/`.
-# Set this to e.g. `.veriguard-session` to keep session findings inside the project.
+# Optional directory for per-session ML linter findings consumed by `audit-intent`.
+# Files are written as `<session_log_dir>/<project-sha256>/<session_id>.jsonl`.
+# Relative paths must stay inside the project root (no `..`, drive-relative paths,
+# or symlink/reparse points) and `~` is expanded; blank values mean "unset".
+# This moves ONLY session findings, never `audit.jsonl`. When omitted, findings stay
+# under `<vault_dir>/<project-sha256>/audit/`. If you point this inside the project
+# (e.g. `.veriguard-session`), add that directory to `.gitignore`.
 # session_log_dir = ".veriguard-session"
 
 # Vault retention (applied automatically by `session-init`, and on demand via

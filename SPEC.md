@@ -73,7 +73,7 @@ All sections are optional; omitted sections fall back to documented defaults. Pa
 | `fail_closed` | `true` | Any error → exit 2. |
 | `desktop_alert` | `true` | OS notification on blocks. |
 | `vault_dir` | `~/.local/share/veriguard/vault` | Out-of-tree vault root (`~` expanded). |
-| `session_log_dir` | none | Optional directory for per-session ML-linter findings (`<session_id>.jsonl`). Relative paths resolve against the project root, `~` is expanded, and an empty string is a validation error. When omitted, findings live at `<vault_dir>/<project-hash>/audit/<session_id>.jsonl`. |
+| `session_log_dir` | none | Optional directory for per-session ML-linter findings. Paths are `<session_log_dir>/<project-hash>/<session_id>.jsonl`; relative paths must stay inside the project root (no `..`, drive-relative prefixes, symlink/reparse components) and `~` is expanded. Blank values normalize to unset. This moves **only** session findings, never `audit.jsonl`. When omitted, findings live at `<vault_dir>/<project-hash>/audit/<session_id>.jsonl`. |
 | `vault_retention_days` | `30` | Snapshot retention: drop snapshots older than this many days (`0` = disabled). |
 | `vault_max_snapshots` | `500` | Snapshot retention: keep at most this many newest snapshots (`0` = disabled). |
 | `audit_log` | `true` | Write structured audit events (`<vault>/<project>/audit/audit.jsonl`). |
@@ -239,7 +239,7 @@ Fail-closed principle: when a construct cannot be proven safe, it is blocked (lo
 
 ## 9. Audit Log
 
-- Location: `<vault>/<project-hash>/audit/audit.jsonl` (one JSON object per line, `ts` RFC 3339). Disabled by `[general].audit_log = false`. Session ML-linter findings remain in `audit/<session>.jsonl`.
+- Location: `<vault>/<project-hash>/audit/audit.jsonl` (one JSON object per line, `ts` RFC 3339). Disabled by `[general].audit_log = false`. Session ML-linter findings live in `audit/<session>.jsonl` unless `[general].session_log_dir` relocates them to `<session_log_dir>/<project-hash>/<session>.jsonl`. `session_log_dir` never moves `audit.jsonl`, and only `NotFound` means "no session records" — other read/parse errors fail the audit closed. When upgrading with a newly configured directory, findings already written to the vault for an in-progress session are still read and merged. If the directory is inside the project, add it to `.gitignore` (for example `.veriguard-session/`).
 - Event catalog: `blocked`, `grant_requested`, `grant_approved`, `grant_consumed`, `grant_released`, `grant_consumed_no_effect`, `grant_finalized`, `grant_revoked`, `baseline_updated`, `write_logged`, `delegated_skip`, `protection_updated`.
 - Every event includes enough identity to answer *who / when / what / why / source* for approvals (approver, reason, request id, rule, tier, tool, hashes).
 - Write failures are best-effort and never change a guard decision.

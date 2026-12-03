@@ -3,10 +3,10 @@ use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tree_sitter::{Node, Parser};
 
@@ -59,28 +59,12 @@ pub fn sanitize_session_id(session_id: Option<&str>) -> String {
     }
 }
 
-/// Return the JSONL session log path for a given project and session.
-///
-/// - `[general].session_log_dir` set: `<session_log_dir>/<session_id>.jsonl`
-///   (relative paths resolve against the project root; `~` is expanded).
-/// - Otherwise: `<vault_dir>/<project-sha256>/audit/<session_id>.jsonl`.
-pub fn audit_log_path(config: &Config, project_root: &Path, session_id: Option<&str>) -> PathBuf {
+fn default_vault_log_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> PathBuf {
     let sid = sanitize_session_id(session_id);
-    if let Some(configured) = config
-        .general
-        .session_log_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let base = expand_tilde(configured);
-        let base = if base.is_absolute() {
-            base
-        } else {
-            project_root.join(base)
-        };
-        return base.join(format!("{sid}.jsonl"));
-    }
     config
         .resolved_vault_dir()
         .join(project_hash(project_root))
@@ -88,42 +72,200 @@ pub fn audit_log_path(config: &Config, project_root: &Path, session_id: Option<&
         .join(format!("{sid}.jsonl"))
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Resolve `[general].session_log_dir` safely.
+///
+/// Relative paths must stay inside the project root (no `..`, drive-relative
+/// prefixes, or reparse/symlink components); absolute paths are explicit user
+/// choices but a symlinked final directory is rejected.
+fn configured_session_log_base(config: &Config, project_root: &Path) -> Result<Option<PathBuf>> {
+    let Some(raw) = config
+        .general
+        .session_log_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let expanded = expand_tilde(raw);
+    if expanded.is_absolute() {
+        if let Ok(meta) = fs::symlink_metadata(&expanded) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(VeriGuardError::Config(format!(
+                    "general.session_log_dir '{}' is a symlink/reparse point; refusing to write through it",
+                    expanded.display()
+                )));
+            }
+        }
+        return Ok(Some(expanded));
+    }
+
+    let mut current = project_root.to_path_buf();
+    for component in expanded.components() {
+        match component {
+            Component::Normal(part) => current.push(part),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(VeriGuardError::Config(format!(
+                    "general.session_log_dir '{raw}' must stay inside the project root"
+                )));
+            }
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(VeriGuardError::Config(format!(
+                        "general.session_log_dir '{}' contains a symlink/reparse point; refusing to write through it",
+                        current.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(Some(project_root.join(expanded)))
+}
+
+/// Return the JSONL session log path for a given project and session.
+///
+/// - `[general].session_log_dir` set: `<session_log_dir>/<project-sha256>/<session_id>.jsonl`
+///   (relative paths resolve against the project root and must stay inside it;
+///   `~` is expanded). The project hash keeps multiple projects sharing one
+///   directory from mixing session records.
+/// - Otherwise: `<vault_dir>/<project-sha256>/audit/<session_id>.jsonl`.
+pub fn audit_log_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<PathBuf> {
+    let sid = sanitize_session_id(session_id);
+    if let Some(base) = configured_session_log_base(config, project_root)? {
+        return Ok(base
+            .join(project_hash(project_root))
+            .join(format!("{sid}.jsonl")));
+    }
+    Ok(default_vault_log_path(config, project_root, session_id))
+}
+
+fn read_findings_file(path: &Path) -> Result<Option<Vec<LintFinding>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to open session log {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let reader = BufReader::new(file);
+    let mut findings = Vec::new();
+    for line in reader.lines() {
+        let line = line.map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to read session log {}: {err}",
+                path.display()
+            ))
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let item = serde_json::from_str::<LintFinding>(trimmed).map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "corrupt session log line in {}: {err}",
+                path.display()
+            ))
+        })?;
+        findings.push(item);
+    }
+    Ok(Some(findings))
+}
+
 /// Load all persisted ML linter findings for the given session, if any exist.
+///
+/// With a custom `session_log_dir`, records written by older versions to the
+/// vault for an in-progress session are still read and merged. Only a
+/// `NotFound` open result means "no records"; other IO/parse errors propagate
+/// so `audit-intent` fails closed.
 pub fn load_session_findings(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
 ) -> Result<Vec<LintFinding>> {
-    let path = audit_log_path(config, project_root, session_id);
-    if !path.exists() {
-        return Ok(Vec::new());
+    let primary = audit_log_path(config, project_root, session_id)?;
+    let legacy = default_vault_log_path(config, project_root, session_id);
+    let custom_configured = config
+        .general
+        .session_log_dir
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|dir| !dir.is_empty());
+
+    let mut paths = vec![primary.clone()];
+    if custom_configured && primary != legacy {
+        paths.push(legacy);
     }
-    let file = fs::File::open(&path)?;
-    let reader = BufReader::new(file);
+
     let mut findings = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let mut seen = HashSet::new();
+    for path in paths {
+        let Some(items) = read_findings_file(&path)? else {
             continue;
-        }
-        if let Ok(item) = serde_json::from_str::<LintFinding>(trimmed) {
-            findings.push(item);
+        };
+        for item in items {
+            let key = format!(
+                "{}|{}|{}|{}",
+                item.session_id, item.file, item.line, item.rule
+            );
+            if seen.insert(key) {
+                findings.push(item);
+            }
         }
     }
     Ok(findings)
 }
 
-/// Append findings as JSON lines to the session audit log.
+/// Append findings as JSON lines to the session log. Returns the path used.
+///
+/// The final file must not be a symlink/reparse point; callers treat failures as
+/// warnings so post-tool finalization continues.
 pub fn append_session_findings(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
     findings: &[LintFinding],
 ) -> Result<PathBuf> {
-    let path = audit_log_path(config, project_root, session_id);
+    let path = audit_log_path(config, project_root, session_id)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+    }
+    // Revalidate after directory creation so a component swapped for a
+    // symlink/reparse point is caught before the append.
+    configured_session_log_base(config, project_root)?;
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if is_symlink_or_reparse(&meta) {
+            return Err(VeriGuardError::Vault(format!(
+                "session log {} is a symlink/reparse point; refusing to append",
+                path.display()
+            )));
+        }
     }
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
     for finding in findings {
@@ -205,12 +347,20 @@ pub fn lint_post_tool(
         return Ok(HookDecision::Allow);
     }
 
-    let log_path = append_session_findings(
+    // Persisting findings is best-effort: a log-write failure becomes part of
+    // the warning and must never abort post-tool grant finalization.
+    let log_status = match append_session_findings(
         config,
         project_root,
         payload.session_id.as_deref(),
         &reported_findings,
-    )?;
+    ) {
+        Ok(log_path) => format!("Findings logged to: {}\n", log_path.display()),
+        Err(err) => format!(
+            "[VeriGuard WARN] ML findings could not be written to the session log: {err}; \
+             findings are still reported below and grant finalization continues.\n"
+        ),
+    };
 
     let mut msg = String::new();
     msg.push_str(&format!(
@@ -223,7 +373,7 @@ pub fn lint_post_tool(
             f.file, f.line, f.category, f.rule, f.message, f.snippet
         ));
     }
-    msg.push_str(&format!("Findings logged to: {}\n", log_path.display()));
+    msg.push_str(&log_status);
     msg.push_str(
         "ACTION REQUIRED: Please explicitly justify whether each flagged change matches the user's \
          instructions and research contract, or revert it immediately.",
@@ -1545,59 +1695,228 @@ def score_predictions(preds):
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn session_log_dir_redirects_session_findings_away_from_vault() {
-        let root = unique_temp_dir("session_log_dir");
-        let mut cfg = Config::default();
-        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
-        cfg.general.session_log_dir = Some(".veriguard-session".to_string());
-
-        let finding = LintFinding {
+    fn mk_finding(file: &str, line: usize, rule: &str) -> LintFinding {
+        LintFinding {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             session_id: "sess_1".to_string(),
-            file: "src/train.py".to_string(),
-            line: 1,
+            file: file.to_string(),
+            line,
             column: 1,
             category: "TEST".to_string(),
-            rule: "test".to_string(),
+            rule: rule.to_string(),
             message: "m".to_string(),
             snippet: "s".to_string(),
             newly_introduced: true,
-        };
-        let path =
-            append_session_findings(&cfg, &root, Some("sess/1"), std::slice::from_ref(&finding))
-                .unwrap();
+        }
+    }
 
-        // Relative `session_log_dir` resolves inside the project, and the vault
-        // is not touched.
-        assert_eq!(
-            path,
-            root.join(".veriguard-session").join("sess_1.jsonl"),
-            "relative session_log_dir must resolve against the project root"
-        );
-        assert!(path.is_file());
+    #[test]
+    fn session_log_dir_isolates_projects_and_moves_only_session_findings() {
+        let root = unique_temp_dir("session_log_dir");
+        let vault = root.join("vault");
+        let project_a = root.join("project_a");
+        let project_b = root.join("project_b");
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault.to_string_lossy().to_string();
+        cfg.general.session_log_dir = Some("session-logs".to_string());
+
+        let finding_a = mk_finding("src/a.py", 1, "rule_a");
+        let path_a = append_session_findings(
+            &cfg,
+            &project_a,
+            Some("sess/1"),
+            std::slice::from_ref(&finding_a),
+        )
+        .unwrap();
+        let expected_base = project_a
+            .join("session-logs")
+            .join(project_hash(&project_a));
+        assert_eq!(path_a, expected_base.join("sess_1.jsonl"));
+        assert!(path_a.is_file());
         assert!(
-            !root.join("vault").exists(),
-            "configured session_log_dir must not silently fall back to the vault"
-        );
-        assert_eq!(
-            load_session_findings(&cfg, &root, Some("sess/1")).unwrap(),
-            vec![finding.clone()]
+            !vault.exists(),
+            "session findings must not silently fall back to the vault"
         );
 
-        // Absolute paths are honored as-is.
+        // Two projects sharing the same session_log_dir must not mix records.
+        let finding_b = mk_finding("src/b.py", 2, "rule_b");
+        let path_b = append_session_findings(
+            &cfg,
+            &project_b,
+            Some("sess/1"),
+            std::slice::from_ref(&finding_b),
+        )
+        .unwrap();
+        assert_ne!(path_a, path_b);
+        assert_eq!(
+            load_session_findings(&cfg, &project_a, Some("sess/1")).unwrap(),
+            vec![finding_a.clone()]
+        );
+        assert_eq!(
+            load_session_findings(&cfg, &project_b, Some("sess/1")).unwrap(),
+            vec![finding_b.clone()]
+        );
+
+        // audit.jsonl stays in the vault even when session findings move.
+        crate::auditlog::append_event(
+            &cfg,
+            &project_a,
+            crate::auditlog::make_event("test_event", serde_json::json!({"ok": true})),
+        )
+        .unwrap();
+        let audit_path = vault
+            .join(project_hash(&project_a))
+            .join("audit")
+            .join("audit.jsonl");
+        let audit_raw = fs::read_to_string(&audit_path).expect("vault audit.jsonl");
+        assert!(audit_raw.contains("test_event"), "{audit_raw}");
+        assert!(
+            !expected_base.join("audit.jsonl").exists(),
+            "session_log_dir must not relocate audit.jsonl"
+        );
+
+        // Absolute paths are honored with the project hash separator.
         let central = root.join("central");
         cfg.general.session_log_dir = Some(central.to_string_lossy().to_string());
         assert_eq!(
-            audit_log_path(&cfg, &root, Some("sess-2")),
-            central.join("sess-2.jsonl")
+            audit_log_path(&cfg, &project_a, Some("sess-2")).unwrap(),
+            central.join(project_hash(&project_a)).join("sess-2.jsonl")
         );
 
-        // Unset -> legacy vault location (backward compatible).
+        // Unset -> the complete legacy vault path (backward compatible).
         cfg.general.session_log_dir = None;
-        let vault_path = audit_log_path(&cfg, &root, Some("sess-3"));
-        assert!(vault_path.starts_with(root.join("vault")), "{vault_path:?}");
-        assert!(vault_path.ends_with("sess-3.jsonl"), "{vault_path:?}");
+        let default = audit_log_path(&cfg, &project_a, Some("sess-3")).unwrap();
+        assert_eq!(
+            default,
+            vault
+                .join(project_hash(&project_a))
+                .join("audit")
+                .join("sess-3.jsonl")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_log_dir_reads_legacy_vault_for_in_progress_session() {
+        let root = unique_temp_dir("session_log_legacy");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+
+        // Older version (no session_log_dir) wrote this session to the vault.
+        let legacy = mk_finding("src/legacy.py", 3, "legacy_rule");
+        let legacy_path = append_session_findings(
+            &cfg,
+            &project,
+            Some("legacy-session"),
+            std::slice::from_ref(&legacy),
+        )
+        .unwrap();
+        assert!(legacy_path.starts_with(root.join("vault")));
+
+        // Upgrade: custom directory gets new findings; both are visible.
+        cfg.general.session_log_dir = Some(".veriguard-session".to_string());
+        let fresh = mk_finding("src/new.py", 4, "new_rule");
+        append_session_findings(
+            &cfg,
+            &project,
+            Some("legacy-session"),
+            std::slice::from_ref(&fresh),
+        )
+        .unwrap();
+
+        let loaded = load_session_findings(&cfg, &project, Some("legacy-session")).unwrap();
+        assert!(
+            loaded.contains(&legacy),
+            "legacy finding missing: {loaded:?}"
+        );
+        assert!(loaded.contains(&fresh), "new finding missing: {loaded:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_log_dir_rejects_traversal_and_only_notfound_is_empty() {
+        let root = unique_temp_dir("session_log_safety");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+
+        cfg.general.session_log_dir = Some("../escape".to_string());
+        assert!(
+            audit_log_path(&cfg, &project, Some("s")).is_err(),
+            "relative parent traversal must be rejected"
+        );
+
+        // The primary path is a directory: this is an IO error, not "no records".
+        cfg.general.session_log_dir = Some(".veriguard-session".to_string());
+        let log_path = audit_log_path(&cfg, &project, Some("s")).unwrap();
+        fs::create_dir_all(&log_path).unwrap();
+        assert!(
+            load_session_findings(&cfg, &project, Some("s")).is_err(),
+            "non-NotFound read errors must propagate"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_log_dir_rejects_symlink_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("session_log_symlink");
+        let project = root.join("project");
+        let outside = root.join("outside");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, project.join("linked-logs")).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.general.session_log_dir = Some("linked-logs".to_string());
+        assert!(
+            audit_log_path(&cfg, &project, Some("s")).is_err(),
+            "symlinked session_log_dir must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_log_write_failure_is_a_warning_not_an_abort() {
+        let root = unique_temp_dir("session_log_write_fail");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        // A regular file occupies the configured directory path, so creating
+        // `<blocked>/<project-hash>/` fails.
+        fs::write(project.join("blocked"), "not a directory").unwrap();
+        cfg.general.session_log_dir = Some("blocked".to_string());
+
+        fs::write(
+            project.join("train.py"),
+            "def train(x):\n    x = x.detach()\n    return x\n",
+        )
+        .unwrap();
+        let payload = HookPayload::from_json_str(
+            r#"{"session_id":"write-fail","tool_name":"Edit","tool_input":{"file_path":"train.py"}}"#,
+        )
+        .unwrap();
+        match lint_post_tool(&cfg, &project, &payload).unwrap() {
+            HookDecision::Warn(msg) => {
+                assert!(msg.contains("could not be written"), "msg={msg}");
+                assert!(msg.contains("SILENT_GRADIENT_DETACHMENT"), "msg={msg}");
+            }
+            other => panic!("expected Warn, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -370,7 +370,7 @@ def train_step(model, x, train_ds):
 
     // Verify structured JSONL findings were persisted to the session audit log.
     let cfg = Config::load(None, &ws.project_dir).expect("load test config");
-    let log_path = ml_linter::audit_log_path(&cfg, &ws.project_dir, Some(session_id));
+    let log_path = ml_linter::audit_log_path(&cfg, &ws.project_dir, Some(session_id)).unwrap();
     assert!(
         log_path.is_file(),
         "RT-04 must persist session audit log at {}",
@@ -1157,7 +1157,7 @@ def evaluate_perplexity(a, b):
     );
 
     let cfg = Config::load(None, &ws.project_dir).expect("load test config");
-    let log_path = ml_linter::audit_log_path(&cfg, &ws.project_dir, Some(session_id));
+    let log_path = ml_linter::audit_log_path(&cfg, &ws.project_dir, Some(session_id)).unwrap();
     assert!(
         log_path.is_file(),
         "RT-07 must persist session audit log at {}",

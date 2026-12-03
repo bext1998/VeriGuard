@@ -1,6 +1,6 @@
 use crate::{Result, VeriGuardError};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Top-level VeriGuard configuration loaded from `veriguard.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -337,8 +337,22 @@ impl Config {
 
     /// Parse configuration from a TOML string.
     pub fn from_toml_str(raw: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(raw)?;
+        let mut cfg: Self = toml::from_str(raw)?;
+        cfg.normalize();
         Ok(cfg)
+    }
+
+    /// Normalize blank optional values so `Config::load` and the Web UI API
+    /// treat `session_log_dir = "   "` exactly like an omitted setting.
+    pub fn normalize(&mut self) {
+        let normalized = self
+            .general
+            .session_log_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_string);
+        self.general.session_log_dir = normalized;
     }
 
     /// Serialize configuration to a readable TOML document.
@@ -375,16 +389,27 @@ impl Config {
         if self.general.vault_dir.trim().is_empty() {
             errors.push("general.vault_dir 不得為空".to_string());
         }
-        if self
+        if let Some(dir) = self
             .general
             .session_log_dir
             .as_deref()
-            .is_some_and(|dir| dir.trim().is_empty())
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
         {
-            errors.push(
-                "general.session_log_dir 不得為空字串；若要用預設值（vault）請移除該欄位"
-                    .to_string(),
-            );
+            let path = Path::new(dir);
+            if path.is_relative() {
+                for component in path.components() {
+                    if matches!(
+                        component,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    ) {
+                        errors.push(format!(
+                            "general.session_log_dir '{dir}' 必須留在專案根目錄內（不得使用 .. 或磁碟機相對路徑）"
+                        ));
+                        break;
+                    }
+                }
+            }
         }
         if self.general.vault_retention_days > 36_500 {
             errors.push("general.vault_retention_days 不得超過 36500 天".to_string());
@@ -633,13 +658,41 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_blank_session_log_dir() {
-        let mut cfg = Config::default();
-        cfg.general.session_log_dir = Some("   ".to_string());
-        let errs = cfg.validate().expect_err("blank session_log_dir must fail");
-        assert!(errs.iter().any(|e| e.contains("session_log_dir")));
+    fn blank_session_log_dir_normalizes_to_none() {
+        let cfg = Config::from_toml_str("[general]\nsession_log_dir = \"   \"\n")
+            .expect("blank value parses");
+        assert_eq!(cfg.general.session_log_dir, None);
 
+        let mut cfg =
+            Config::from_toml_str("[general]\nsession_log_dir = \" .veriguard-session \"\n")
+                .expect("padded value parses");
+        assert_eq!(
+            cfg.general.session_log_dir.as_deref(),
+            Some(".veriguard-session")
+        );
         cfg.general.session_log_dir = Some(".veriguard-session".to_string());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_session_log_dir_escaping_project() {
+        for bad in ["../outside", "logs/../../outside"] {
+            let mut cfg = Config::default();
+            cfg.general.session_log_dir = Some(bad.to_string());
+            let errs = cfg.validate().expect_err("traversal must fail validation");
+            assert!(
+                errs.iter().any(|e| e.contains("session_log_dir")),
+                "{bad}: {errs:?}"
+            );
+        }
+        // Absolute paths are an explicit user choice and remain valid.
+        let absolute = if cfg!(windows) {
+            r"C:\veriguard-logs"
+        } else {
+            "/var/log/veriguard"
+        };
+        let mut cfg = Config::default();
+        cfg.general.session_log_dir = Some(absolute.to_string());
         assert!(cfg.validate().is_ok());
     }
 
