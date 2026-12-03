@@ -544,6 +544,15 @@ fn check_command_words(
         spans: word_spans,
         dynamic,
     } = tokens;
+    // GNU `env -S/--split-string` reparses its argument as a command line; the
+    // resulting command is not represented in our token list, so fail closed.
+    if uses_env_split_string(words) {
+        return Ok(Some(
+            "`env -S`/`--split-string` reparses its argument as a shell command line and \
+             cannot be analyzed statically; failing closed."
+                .to_string(),
+        ));
+    }
     let (idx, query_only) = find_wrapped_command(words);
     if query_only || idx >= words.len() {
         return Ok(None);
@@ -722,6 +731,17 @@ fn is_dynamic_path_command(cmd: &str) -> bool {
             | "awk"
             | "find"
     )
+}
+
+fn uses_env_split_string(words: &[String]) -> bool {
+    let has_env = words.iter().any(|word| command_basename(word) == "env");
+    has_env
+        && words.iter().any(|word| {
+            word == "-S"
+                || word == "--split-string"
+                || word.starts_with("--split-string=")
+                || (word.starts_with("-S") && word.len() > 2)
+        })
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -2130,6 +2150,9 @@ mod tests {
             HookDecision::Allow
         );
         assert_eq!(eval_with_rules("sudo -u root ls", &[]), HookDecision::Allow);
+        // `env -S` reparses its argument as a command line: fail closed.
+        assert!(eval_with_rules("env -S 'chmod 777 /etc/passwd'", &[]).is_block());
+        assert!(eval_with_rules("env --split-string='chmod 777 /x'", &[]).is_block());
     }
 
     #[test]
