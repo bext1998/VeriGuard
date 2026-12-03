@@ -1944,6 +1944,50 @@ fn antigravity_non_hook_commands_do_not_read_open_stdin() {
 }
 
 // ============================================================================
+// #10: bash parse errors and nested-shell depth limits fail closed (exit 2)
+// ============================================================================
+#[test]
+fn bash_parse_errors_and_depth_limits_fail_closed_with_exit_2() {
+    let ws = TestWorkspace::new("bash_fail_closed");
+
+    let mut nested = "echo hi".to_string();
+    for _ in 0..5 {
+        nested = format!(
+            "bash -c \"{}\"",
+            nested.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+    }
+
+    for (label, command, expected) in [
+        (
+            "parse error",
+            "if [ -f x ]; then echo hi",
+            "could not reliably parse",
+        ),
+        ("depth limit", nested.as_str(), "depth limit"),
+    ] {
+        let payload = json!({
+            "session_id": "bash-fail-closed-session",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "{label} must fail closed with the default config. stderr={err}"
+        );
+        assert!(
+            err.contains(expected),
+            "{label} diagnostic missing '{expected}'. stderr={err}"
+        );
+    }
+}
+
+// ============================================================================
 // `blocked_commands` are token sequences, not substrings (#10)
 // ============================================================================
 #[test]
@@ -1982,7 +2026,7 @@ fn blocked_commands_use_token_boundaries() {
         "session_id": "blocked-cmd-session",
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
-        "tool_input": { "command": "find . -exec chmod 777 {} \\;" }
+        "tool_input": { "command": "find /tmp -exec chmod 777 {} \\;" }
     })
     .to_string();
     let out = ws.run_veriguard(&["pre-tool"], Some(&payload));

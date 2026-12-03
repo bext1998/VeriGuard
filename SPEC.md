@@ -199,16 +199,17 @@ Deterministic and content-bound: the same blocked state always yields the same i
 
 ## 6. Bash Read/Write Discrimination
 
-`bash_guard` walks the `tree-sitter-bash` AST (fail-closed on parse failure), tracks `cd`/`pushd`/`popd` for relative resolution, expands variables one level, and applies, in order:
+`bash_guard` walks the `tree-sitter-bash` AST (fail-closed on parse failure, including any ERROR/missing node), tracks `cd`/`pushd`/`popd` for relative resolution, expands variables one level, and applies, in order:
 
-1. `blocked_commands` check on every parsed command node's token sequence (including variable-expanded words); raw-text substring matching is never used.
+0. **Wrapper parsing**: leading `sudo`/`env`/`command`/`nohup`/`time` wrappers are stripped using each command's own flag grammar (e.g. `sudo -u root`, `env -u VAR`, `command -p`, `time -o FILE`). `command -v/-V` is treated as a read-only query. Unknown shell expansions/command substitutions/ANSI-C quotes in a path-mutating command argument, redirection destination, or inline script fail closed.
+1. `blocked_commands` check on every parsed command node's token sequence (including variable-expanded words); raw-text substring matching is never used. Only recognized command positions are considered (so `echo rm -rf /` does not match `rm -rf /`), and command tokens normalize `.exe` on both the rule and candidate sides. Diagnostics include the rule, matched tokens, byte range, and whether the range belongs to the top-level or a nested inline script.
 2. **Read-only allowlist**: `cat head tail less more wc file stat du ls which type sha256sum md5sum shasum cksum basename dirname realpath readlink pwd tree grep egrep fgrep rg ripgrep ag ack jq cut comm column fold nl rev tac cmp diff sort uniq tr true false test`; `find` without mutating flags; read-only `git` subcommands (`log diff show status ls-files rev-parse blame cat-file describe shortlog reflog ls-remote help version`). `sort -o` is excluded. Protected path arguments of read-only commands are allowed.
-3. **`find` with mutating flags** (`-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`, `-fprint*`): the search root goes through the tier decision; project-root/`.git` roots are blocked outright.
+3. **`find` with mutating flags** (`-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`, `-fprint*`): the search root goes through the tier decision; project-root/`.git` roots are blocked outright. Each `-exec/-execdir/-ok/-okdir` subcommand (up to `;`/`+`) is recursively analyzed with the normal high-risk checks (and a nesting limit that fails closed).
 4. `chmod`/`chown`: blocked unconditionally.
 5. Destructive git (see `[bash_guard].block_force_git`), `rm` (tier decision + `rm -rf` root/home/`.git` guard), mutating file commands (`mv cp ln install touch truncate shred unlink dd`), `tee`, in-place editors (`sed -i`, `perl -i`, `awk -i inplace`) — all target paths go through the tier decision.
 6. Output redirections (`>` `>>` `&>` `>|` `&>>` `<>`): the destination goes through the tier decision.
 7. **Inline interpreters** (`python[-3]`, `node/deno/bun`, `ruby`, `perl`, `bash/sh/zsh/dash`, `pwsh/powershell`):
-   - Nested shells are recursively re-evaluated (max depth 4); a passing inner evaluation satisfies the outer script.
+   - Nested shells are recursively re-evaluated (max depth 4); a passing inner evaluation satisfies the outer script. Reaching the depth limit is an explicit fail-closed block (the inner script is never skipped).
    - The script is scanned for the first reference to a **blocking** path (concrete candidate, else directory token). References that only hit audit/delegated tiers are ignored.
    - Python: the script must be *provably read-only* via `tree-sitter-python` — every call must be a known read/pure operation, every `open()` must use a read-only literal mode (`r/b/t/U` or none), and the AST must be error-free. Anything unknown, dynamic, or unparseable → conservative block through the tier decision (so an approved grant can still release the exact write).
    - Non-Python languages have no positive read-only proof and stay blocked when they reference blocking paths.

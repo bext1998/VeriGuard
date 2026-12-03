@@ -139,9 +139,37 @@ fn evaluate_bash_inner(
     let tree = parser.parse(trimmed, None).ok_or_else(|| {
         VeriGuardError::BashGuard("tree-sitter-bash failed to parse command".to_string())
     })?;
+    if tree.root_node().has_error() {
+        // ERROR/missing nodes mean the AST cannot be trusted for read/write
+        // discrimination; fail closed instead of guessing.
+        return Ok(HookDecision::Block(
+            "VeriGuard could not reliably parse the bash command (tree-sitter ERROR or missing node); \
+             failing closed. Rewrite the command with simpler, literal syntax."
+                .to_string(),
+        ));
+    }
+
+    let mut env: HashMap<String, String> = HashMap::new();
+    // Seed the common path variables so `"$HOME/..."`/`"$PWD/..."` are
+    // resolvable; any other unknown expansion is treated as dynamic/fail-closed.
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            env.insert("HOME".to_string(), home);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            env.insert("USERPROFILE".to_string(), profile);
+        }
+    }
+    env.insert(
+        "PWD".to_string(),
+        initial_cwd.to_string_lossy().into_owned(),
+    );
 
     let mut state = WalkState {
-        env: HashMap::new(),
+        env,
         cwd: initial_cwd.to_path_buf(),
         dir_stack: Vec::new(),
         violation: None,
@@ -158,24 +186,33 @@ fn evaluate_bash_inner(
 
 /// Match configured `blocked_commands` as contiguous shell-token sequences.
 ///
-/// Matching is token-based (never a raw substring) so `git commit -m "…chmod 777…"`
-/// or `rg "chmod 777"` are not blocked, while `/bin/chmod 777` and
-/// `find . -exec chmod 777 {} \;` still are. The first pattern token is compared
-/// against the command basename, so absolute paths cannot bypass a rule.
+/// Matching is token-based (never a raw substring) and only starts at
+/// recognized command positions (`command_starts`), so text in arguments such
+/// as `echo rm -rf /` cannot satisfy a rule. The first pattern token is
+/// compared against the command basename with the same `.exe` normalization on
+/// both sides, so absolute paths cannot bypass a rule.
 ///
 /// `spans` holds the source byte range of each word (same length as `words`);
-/// it is used to report exactly where the match occurred.
+/// `depth` identifies whether those offsets belong to the top-level command or
+/// a recursively analyzed nested shell script.
 fn check_configured_blocked_commands(
     config: &Config,
     words: &[String],
     spans: &[(usize, usize)],
+    command_starts: &[usize],
+    depth: usize,
 ) -> Option<String> {
+    let script_origin = if depth == 0 {
+        "top-level script".to_string()
+    } else {
+        format!("nested inline script (depth {depth})")
+    };
     for blocked in &config.bash_guard.blocked_commands {
         let pattern: Vec<&str> = blocked.split_whitespace().collect();
         if pattern.is_empty() {
             continue;
         }
-        let Some(start) = find_blocked_token_sequence(words, &pattern) else {
+        let Some(start) = find_blocked_token_sequence(words, &pattern, command_starts) else {
             continue;
         };
         let end = start + pattern.len();
@@ -186,18 +223,25 @@ fn check_configured_blocked_commands(
         };
         return Some(format!(
             "Blocked high-risk command: configured rule '{blocked}' matched the token sequence `{fragment}` \
-             at bytes {byte_start}..{byte_end}. Rules match contiguous shell tokens, not substrings."
+             at bytes {byte_start}..{byte_end} of the {script_origin}. Rules match contiguous shell tokens, not substrings."
         ));
     }
     None
 }
 
-/// Return the index where `pattern` first matches a contiguous run of `words`.
-fn find_blocked_token_sequence(words: &[String], pattern: &[&str]) -> Option<usize> {
-    if pattern.is_empty() || words.len() < pattern.len() {
+/// Return the command-position index where `pattern` first matches.
+fn find_blocked_token_sequence(
+    words: &[String],
+    pattern: &[&str],
+    command_starts: &[usize],
+) -> Option<usize> {
+    if pattern.is_empty() {
         return None;
     }
-    for start in 0..=words.len() - pattern.len() {
+    for &start in command_starts {
+        if start + pattern.len() > words.len() {
+            continue;
+        }
         let matched = pattern
             .iter()
             .enumerate()
@@ -226,7 +270,7 @@ fn is_bare_command_token(token: &str) -> bool {
 ///   classic `rm -rf /` rule still covers `rm -rf /home/x` and `rm -rf /*`.
 fn token_matches(candidate: &str, expected: &str, is_command: bool) -> bool {
     if is_command && is_bare_command_token(expected) {
-        let expected = expected.to_ascii_lowercase();
+        let expected = command_basename(expected);
         let base = command_basename(candidate);
         return base == expected || base.starts_with(&format!("{expected}."));
     }
@@ -361,6 +405,13 @@ fn check_file_redirect(
             continue;
         }
         if is_output_redirect && !matches!(kind, "file_descriptor") {
+            if node_has_dynamic_semantics(child, src, env) {
+                return Ok(Some(
+                    "Bash redirection destination contains a shell expansion or ANSI-C quoting \
+                     that VeriGuard cannot resolve statically; failing closed. Use a literal path."
+                        .to_string(),
+                ));
+            }
             let resolved = resolve_node_text(child, src, env);
             if !resolved.is_empty() {
                 destination = Some(resolved);
@@ -425,6 +476,7 @@ fn check_command_node(
 ) -> Result<Option<String>> {
     let mut words: Vec<String> = Vec::new();
     let mut word_spans: Vec<(usize, usize)> = Vec::new();
+    let mut dynamic: Vec<bool> = Vec::new();
     let mut cursor = node.walk();
 
     for child in node.children(&mut cursor) {
@@ -440,17 +492,13 @@ fn check_command_node(
                     }
                 }
             }
-            "command_name" => {
-                words.push(resolve_node_text(child, src, env));
-                word_spans.push((child.start_byte(), child.end_byte()));
-            }
             _ => {
                 if child.is_named() {
-                    let resolved = resolve_node_text(child, src, env);
-                    if !resolved.is_empty() {
-                        words.push(resolved);
-                        word_spans.push((child.start_byte(), child.end_byte()));
-                    }
+                    // Preserve empty quoted arguments: dropping them changes the
+                    // argument positions of every following token.
+                    words.push(resolve_node_text(child, src, env));
+                    word_spans.push((child.start_byte(), child.end_byte()));
+                    dynamic.push(node_has_dynamic_semantics(child, src, env));
                 }
             }
         }
@@ -460,37 +508,63 @@ fn check_command_node(
         return Ok(None);
     }
 
-    // Match configured blocked_commands against the parsed tokens (including
-    // variable-expanded words), never against raw substrings.
-    if let Some(blocked) = check_configured_blocked_commands(ctx.config, &words, &word_spans) {
-        return Ok(Some(blocked));
-    }
+    check_command_words(
+        CommandTokens {
+            words: &words,
+            spans: &word_spans,
+            dynamic: &dynamic,
+        },
+        ctx,
+        cwd,
+        dir_stack,
+        depth,
+        0,
+    )
+}
 
-    // Strip leading wrappers like `sudo`, `env`, `command`, `nohup`, `time`.
-    let mut idx = 0;
-    while idx < words.len() {
-        let base = command_basename(&words[idx]);
-        if matches!(base.as_str(), "sudo" | "env" | "command" | "nohup" | "time") {
-            idx += 1;
-            // Skip flags belonging to wrapper (e.g., `sudo -u root`).
-            while idx < words.len() && words[idx].starts_with('-') {
-                idx += 1;
-            }
-            // Skip `KEY=VAL` args after `env`.
-            while idx < words.len() && words[idx].contains('=') && !words[idx].starts_with('/') {
-                idx += 1;
-            }
-        } else {
-            break;
-        }
-    }
+/// A resolved command's tokens plus source spans and dynamic-expansion flags.
+struct CommandTokens<'a> {
+    words: &'a [String],
+    spans: &'a [(usize, usize)],
+    dynamic: &'a [bool],
+}
 
-    if idx >= words.len() {
+/// Analyze one resolved command (already in token form). Used for top-level
+/// commands and for `find -exec/-ok` subcommands.
+fn check_command_words(
+    tokens: CommandTokens<'_>,
+    ctx: &GuardCtx<'_>,
+    cwd: &mut PathBuf,
+    dir_stack: &mut Vec<PathBuf>,
+    depth: usize,
+    find_depth: usize,
+) -> Result<Option<String>> {
+    let CommandTokens {
+        words,
+        spans: word_spans,
+        dynamic,
+    } = tokens;
+    let (idx, query_only) = find_wrapped_command(words);
+    if query_only || idx >= words.len() {
         return Ok(None);
+    }
+
+    // Configured rules only match at recognized command positions (the wrapper
+    // itself or the wrapped command), never at arbitrary argument positions.
+    let mut starts = vec![0usize];
+    if idx != 0 {
+        starts.push(idx);
+    }
+    if let Some(blocked) =
+        check_configured_blocked_commands(ctx.config, words, word_spans, &starts, depth)
+    {
+        return Ok(Some(blocked));
     }
 
     let cmd = command_basename(&words[idx]);
     let args = &words[idx + 1..];
+    let arg_spans = &word_spans[idx + 1..];
+    let dynamic_args = &dynamic[idx + 1..];
 
     // 0. Track working directory changes (`cd`, `pushd`, `popd`) so subsequent relative
     //    redirects and file mutations resolve against the effective directory.
@@ -514,6 +588,13 @@ fn check_command_node(
                 .any(|f| a == f || a.starts_with(&format!("{f}=")))
         });
         if mutating {
+            if dynamic_args.iter().any(|is_dynamic| *is_dynamic) {
+                return Ok(Some(
+                    "Destructive 'find' contains an argument that VeriGuard cannot resolve \
+                     statically (shell expansion/command substitution); failing closed."
+                        .to_string(),
+                ));
+            }
             if let Some(root_arg) = args.iter().find(|a| !a.starts_with('-')) {
                 let effective = resolve_shell_path(root_arg, cwd);
                 if let Some(reason) = decide_path(
@@ -533,8 +614,30 @@ fn check_command_node(
                     ));
                 }
             }
+            // Hand each `-exec/-ok` subcommand to the normal high-risk checks.
+            if let Some(reason) = check_find_exec_commands(
+                args,
+                arg_spans,
+                dynamic_args,
+                ctx,
+                cwd,
+                depth,
+                find_depth,
+            )? {
+                return Ok(Some(reason));
+            }
         }
         return Ok(None);
+    }
+
+    // 0.6 File-mutating commands with arguments we cannot resolve statically
+    //     (unknown `$VAR`, `$(...)`, ANSI-C strings) are fail-closed.
+    if is_dynamic_path_command(&cmd) && dynamic_args.iter().any(|is_dynamic| *is_dynamic) {
+        return Ok(Some(format!(
+            "Command '{cmd}' contains an argument that VeriGuard cannot resolve statically \
+             (shell expansion, command substitution, or ANSI-C quoting); failing closed. \
+             Rewrite it with literal paths."
+        )));
     }
 
     // 1. Permission-tampering commands.
@@ -592,10 +695,256 @@ fn check_command_node(
     }
 
     // 7. Inline interpreters (`python3 -c`, `node -e`, `ruby -e`, `bash -c`, `sh -c`, `pwsh -c`, etc.).
-    if let Some(reason) = check_inline_interpreter(&cmd, args, ctx, cwd, depth)? {
+    if let Some(reason) = check_inline_interpreter(&cmd, args, dynamic_args, ctx, cwd, depth)? {
         return Ok(Some(reason));
     }
 
+    Ok(None)
+}
+
+fn is_dynamic_path_command(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "rm" | "mv"
+            | "cp"
+            | "ln"
+            | "install"
+            | "touch"
+            | "truncate"
+            | "shred"
+            | "unlink"
+            | "dd"
+            | "tee"
+            | "chmod"
+            | "chown"
+            | "sed"
+            | "perl"
+            | "awk"
+            | "find"
+    )
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Skip the flags/arguments belonging to `sudo`, returning the next token index.
+fn skip_sudo_args(words: &[String], mut idx: usize) -> usize {
+    while idx < words.len() {
+        let word = &words[idx];
+        if word == "--" {
+            return idx + 1;
+        }
+        if word.starts_with("--") {
+            let name = word.split('=').next().unwrap_or(word);
+            let takes_arg = matches!(
+                name,
+                "--user"
+                    | "--group"
+                    | "--prompt"
+                    | "--chdir"
+                    | "--host"
+                    | "--other-user"
+                    | "--role"
+                    | "--type"
+                    | "--command-timeout"
+                    | "--close-from"
+                    | "--chroot"
+            );
+            idx += if takes_arg && !word.contains('=') {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if word.starts_with('-') && word.len() > 1 {
+            let mut takes_next = false;
+            let mut chars = word[1..].chars().peekable();
+            while let Some(flag) = chars.next() {
+                if matches!(
+                    flag,
+                    'u' | 'g' | 'p' | 'C' | 'h' | 'U' | 'r' | 't' | 'T' | 'R' | 'D'
+                ) {
+                    takes_next = chars.peek().is_none();
+                    break;
+                }
+            }
+            idx += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        if is_env_assignment(word) {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn skip_env_args(words: &[String], mut idx: usize) -> usize {
+    while idx < words.len() {
+        let word = &words[idx];
+        if word == "--" {
+            return idx + 1;
+        }
+        if word.starts_with("--") {
+            let name = word.split('=').next().unwrap_or(word);
+            let takes_arg = matches!(name, "--unset" | "--chdir" | "--split-string" | "--argv0");
+            idx += if takes_arg && !word.contains('=') {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if word.starts_with('-') && word.len() > 1 {
+            let mut takes_next = false;
+            let mut chars = word[1..].chars().peekable();
+            while let Some(flag) = chars.next() {
+                if matches!(flag, 'u' | 'C' | 'S') {
+                    takes_next = chars.peek().is_none();
+                    break;
+                }
+            }
+            idx += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        if is_env_assignment(word) {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn skip_time_args(words: &[String], mut idx: usize) -> usize {
+    while idx < words.len() {
+        match words[idx].as_str() {
+            "--" => return idx + 1,
+            "-o" | "--output" => idx += 2,
+            _ if words[idx].starts_with('-') => idx += 1,
+            _ => break,
+        }
+    }
+    idx
+}
+
+/// Resolve leading `sudo`/`env`/`command`/`nohup`/`time` wrappers using each
+/// command's own flag grammar. Returns `(command_index, query_only)`.
+fn find_wrapped_command(words: &[String]) -> (usize, bool) {
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let base = command_basename(&words[idx]);
+        match base.as_str() {
+            "sudo" => {
+                idx = skip_sudo_args(words, idx + 1);
+            }
+            "env" => {
+                idx = skip_env_args(words, idx + 1);
+            }
+            "command" => {
+                idx += 1;
+                let mut query_only = false;
+                while idx < words.len() {
+                    match words[idx].as_str() {
+                        "--" => {
+                            idx += 1;
+                            break;
+                        }
+                        "-v" | "-V" => {
+                            query_only = true;
+                            idx += 1;
+                        }
+                        "-p" => idx += 1,
+                        flag if flag.starts_with('-') => idx += 1,
+                        _ => break,
+                    }
+                }
+                if query_only {
+                    return (words.len(), true);
+                }
+            }
+            "nohup" => {
+                idx += 1;
+                while idx < words.len() && matches!(words[idx].as_str(), "--help" | "--version") {
+                    idx += 1;
+                }
+            }
+            "time" => {
+                idx = skip_time_args(words, idx + 1);
+            }
+            _ => break,
+        }
+    }
+    (idx, false)
+}
+
+fn is_find_exec_terminator(token: &str) -> bool {
+    matches!(token, ";" | "\\;" | "+")
+}
+
+fn check_find_exec_commands(
+    args: &[String],
+    arg_spans: &[(usize, usize)],
+    dynamic: &[bool],
+    ctx: &GuardCtx<'_>,
+    cwd: &Path,
+    depth: usize,
+    find_depth: usize,
+) -> Result<Option<String>> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let predicate = args[index].as_str();
+        if matches!(predicate, "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = index + 1;
+            let mut end = start;
+            while end < args.len() && !is_find_exec_terminator(&args[end]) {
+                end += 1;
+            }
+            if end == start {
+                return Ok(Some(format!(
+                    "'find {predicate}' has no executable command; failing closed."
+                )));
+            }
+            if find_depth >= MAX_SUBSHELL_RECURSION {
+                return Ok(Some(format!(
+                    "'find {predicate}' nesting exceeds the analysis limit ({MAX_SUBSHELL_RECURSION}); failing closed."
+                )));
+            }
+            let mut exec_cwd = cwd.to_path_buf();
+            let mut exec_dir_stack = Vec::new();
+            if let Some(reason) = check_command_words(
+                CommandTokens {
+                    words: &args[start..end],
+                    spans: &arg_spans[start..end],
+                    dynamic: &dynamic[start..end],
+                },
+                ctx,
+                &mut exec_cwd,
+                &mut exec_dir_stack,
+                depth,
+                find_depth + 1,
+            )? {
+                return Ok(Some(reason));
+            }
+            index = end;
+            if index < args.len() {
+                index += 1;
+            }
+            continue;
+        }
+        index += 1;
+    }
     Ok(None)
 }
 
@@ -859,6 +1208,7 @@ fn check_inplace_editor(
 fn check_inline_interpreter(
     cmd: &str,
     args: &[String],
+    dynamic_args: &[bool],
     ctx: &GuardCtx<'_>,
     cwd: &Path,
     depth: usize,
@@ -904,6 +1254,12 @@ fn check_inline_interpreter(
         };
 
         if is_inline_flag && i + 1 < args.len() {
+            if dynamic_args.get(i + 1).copied().unwrap_or(false) {
+                return Ok(Some(format!(
+                    "Inline interpreter '{cmd}' received a script that VeriGuard cannot resolve statically \
+                     (shell expansion/command substitution); failing closed."
+                )));
+            }
             inline_scripts.push(args[i + 1].as_str());
             i += 2;
             continue;
@@ -918,7 +1274,14 @@ fn check_inline_interpreter(
     // For nested shell invocations (`bash -c "..."`, `sh -c "..."`), recursively evaluate the
     // inner AST: the inner evaluation already applies the full tier decision (including
     // Python read-only proofs), so the outer script needs no separate reference check.
-    if is_shell && depth < MAX_SUBSHELL_RECURSION {
+    // At the analysis limit we cannot inspect the inner script, so fail closed.
+    if is_shell {
+        if depth >= MAX_SUBSHELL_RECURSION {
+            return Ok(Some(format!(
+                "Nested shell depth limit ({MAX_SUBSHELL_RECURSION}) reached while analyzing \
+                 '{cmd} -c'; failing closed instead of skipping the inner script."
+            )));
+        }
         for script in &inline_scripts {
             if let HookDecision::Block(reason) = evaluate_bash_inner(ctx, script, cwd, depth + 1)? {
                 return Ok(Some(reason));
@@ -1319,7 +1682,14 @@ fn resolve_node_text(node: Node, src: &[u8], env: &HashMap<String, String>) -> S
                 match child.kind() {
                     "\"" => {}
                     "string_content" => {
-                        out.push_str(child.utf8_text(src).unwrap_or(""));
+                        out.push_str(&decode_double_quoted_content(
+                            child.utf8_text(src).unwrap_or(""),
+                        ));
+                    }
+                    "escape_sequence" => {
+                        out.push_str(&decode_double_quote_escape(
+                            child.utf8_text(src).unwrap_or(""),
+                        ));
                     }
                     "simple_expansion" | "expansion" => {
                         out.push_str(&resolve_expansion(child, src, env));
@@ -1340,6 +1710,18 @@ fn resolve_node_text(node: Node, src: &[u8], env: &HashMap<String, String>) -> S
             out
         }
         "simple_expansion" | "expansion" => resolve_expansion(node, src, env),
+        "word" => {
+            let raw = node.utf8_text(src).unwrap_or("");
+            expand_env_inline(&unescape_unquoted(raw), env)
+        }
+        "escaped_char" => {
+            let raw = node.utf8_text(src).unwrap_or("");
+            match raw.strip_prefix('\\') {
+                Some("\n") => String::new(),
+                Some(rest) => rest.to_string(),
+                None => raw.to_string(),
+            }
+        }
         "command_name" => {
             if let Some(first) = node.child(0) {
                 resolve_node_text(first, src, env)
@@ -1354,16 +1736,101 @@ fn resolve_node_text(node: Node, src: &[u8], env: &HashMap<String, String>) -> S
     }
 }
 
+fn expansion_key(raw: &str) -> &str {
+    raw.trim_start_matches('$')
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+}
+
 fn resolve_expansion(node: Node, src: &[u8], env: &HashMap<String, String>) -> String {
     let raw = node.utf8_text(src).unwrap_or("");
-    let var_name = raw
-        .trim_start_matches('$')
-        .trim_start_matches('{')
-        .trim_end_matches('}');
-    if let Some(val) = env.get(var_name) {
+    if let Some(val) = env.get(expansion_key(raw)) {
         val.clone()
     } else {
         raw.to_string()
+    }
+}
+
+/// Decode a double-quoted `escape_sequence`: only `\"`, `\\`, `\$`, `` \` ``
+/// and backslash-newline are special inside double quotes; other backslashes
+/// are literal.
+fn decode_double_quote_escape(raw: &str) -> String {
+    let mut chars = raw.chars();
+    if chars.next() != Some('\\') {
+        return raw.to_string();
+    }
+    match chars.next() {
+        Some('$') => "$".to_string(),
+        Some('`') => "`".to_string(),
+        Some('"') => "\"".to_string(),
+        Some('\\') => "\\".to_string(),
+        Some('\n') => String::new(),
+        Some(other) => format!("\\{other}"),
+        None => "\\".to_string(),
+    }
+}
+
+/// tree-sitter-bash keeps some escapes inside `string_content`; apply the same
+/// double-quote escape rules to the whole content span.
+fn decode_double_quoted_content(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('$') => out.push('$'),
+            Some('`') => out.push('`'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('\n') => {}
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Unquoted shell words process a backslash by making the next character
+/// literal (and line continuations disappear).
+fn unescape_unquoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\n') => {}
+                Some(next) => out.push(next),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Whether a token contains a shell construct whose value cannot be determined
+/// statically (unknown expansion, command/process substitution, ANSI-C string).
+fn node_has_dynamic_semantics(node: Node, src: &[u8], env: &HashMap<String, String>) -> bool {
+    match node.kind() {
+        "command_substitution" | "process_substitution" | "ansi_c_string" => true,
+        "simple_expansion" | "expansion" => {
+            let raw = node.utf8_text(src).unwrap_or("");
+            !env.contains_key(expansion_key(raw))
+        }
+        _ => {
+            let mut cursor = node.walk();
+            let dynamic = node
+                .children(&mut cursor)
+                .any(|child| node_has_dynamic_semantics(child, src, env));
+            dynamic
+        }
     }
 }
 
@@ -1399,13 +1866,9 @@ mod tests {
         }
     }
 
-    fn eval_cmd(cmd: &str) -> HookDecision {
+    fn eval_with_rules(cmd: &str, rules: &[&str]) -> HookDecision {
         let mut cfg = Config::default();
-        cfg.bash_guard.blocked_commands = vec![
-            "rm -rf /".to_string(),
-            "mkfs".to_string(),
-            "chmod 777".to_string(),
-        ];
+        cfg.bash_guard.blocked_commands = rules.iter().map(|rule| rule.to_string()).collect();
         // Keep unit tests hermetic: no grant/audit side effects outside the test sandbox.
         let tmp = std::env::temp_dir().join(format!(
             "veriguard_bash_test_{}_{}",
@@ -1420,6 +1883,10 @@ mod tests {
         let out = evaluate_bash(&cfg, &test_root(), cmd, &HookPayload::default()).unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
         out
+    }
+
+    fn eval_cmd(cmd: &str) -> HookDecision {
+        eval_with_rules(cmd, &["rm -rf /", "mkfs", "chmod 777"])
     }
 
     #[test]
@@ -1503,12 +1970,14 @@ mod tests {
             );
         }
 
-        // Diagnostics name the rule and the matched byte range.
-        match eval_cmd("find . -exec chmod 777 {} \\;") {
+        // Diagnostics name the rule, byte range, and source script. Use a
+        // mutable find root so the find-root guard does not mask the exec check.
+        match eval_cmd("find /tmp -exec chmod 777 {} \\;") {
             HookDecision::Block(msg) => {
                 assert!(msg.contains("chmod 777"), "msg={msg}");
                 assert!(msg.contains("bytes "), "msg={msg}");
                 assert!(msg.contains("not substrings"), "msg={msg}");
+                assert!(msg.contains("top-level script"), "msg={msg}");
             }
             other => panic!("expected Block, got {other:?}"),
         }
@@ -1612,9 +2081,165 @@ mod tests {
     fn nested_shell_python_reads_are_allowed() {
         assert_eq!(
             eval_cmd(
-                r#"bash -c "python3 -c \"import json; json.load(open('.claude/settings.json'))\"""#
+                r#"bash -c 'python3 -c "import json; json.load(open(\".claude/settings.json\"))"'"#
             ),
             HookDecision::Allow
         );
+    }
+
+    #[test]
+    fn tree_sitter_parse_errors_fail_closed() {
+        for malformed in [
+            "echo \"unterminated",
+            "if [ -f x ]; then echo hi",
+            "for x in; do echo $x",
+        ] {
+            match eval_cmd(malformed) {
+                HookDecision::Block(msg) => {
+                    assert!(
+                        msg.contains("could not reliably parse"),
+                        "{malformed} -> {msg}"
+                    );
+                }
+                other => panic!("malformed command must fail closed: {malformed} -> {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn wrapper_flag_grammars_reach_the_real_command() {
+        for cmd in [
+            "sudo -u root chmod 777 /etc/passwd",
+            "sudo -u root -- chmod 777 /etc/passwd",
+            "sudo -Eu root chmod 777 /etc/passwd",
+            "env -u HOME chmod 777 /etc/passwd",
+            "env FOO=bar chmod 777 /etc/passwd",
+            "command -p chmod 777 /etc/passwd",
+            "nohup chmod 777 /etc/passwd",
+            "time -p chmod 777 /etc/passwd",
+            "time -o /tmp/timing.log chmod 777 /etc/passwd",
+        ] {
+            assert!(
+                eval_with_rules(cmd, &[]).is_block(),
+                "wrapper must not hide chmod: {cmd}"
+            );
+        }
+        // `command -v` is a query, not an execution.
+        assert_eq!(
+            eval_with_rules("command -v chmod", &[]),
+            HookDecision::Allow
+        );
+        assert_eq!(eval_with_rules("sudo -u root ls", &[]), HookDecision::Allow);
+    }
+
+    #[test]
+    fn nested_shell_depth_limit_fails_closed() {
+        let mut script = "echo hi".to_string();
+        for _ in 0..=MAX_SUBSHELL_RECURSION {
+            script = format!(
+                "bash -c \"{}\"",
+                script.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+        }
+        match eval_with_rules(&script, &[]) {
+            HookDecision::Block(msg) => {
+                assert!(msg.contains("depth limit"), "msg={msg}");
+            }
+            other => panic!("nested shell must fail closed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unresolved_dynamic_targets_fail_closed() {
+        for cmd in [
+            "rm -rf \"$UNKNOWN_TARGET\"",
+            "mv \"$UNKNOWN_SRC\" dest",
+            "tee \"$UNKNOWN_TARGET\"",
+            "sed -i 's/a/b/' \"$UNKNOWN_FILE\"",
+            "echo x > \"$UNKNOWN_TARGET\"",
+            "bash -c \"$UNKNOWN_SCRIPT\"",
+            "python3 -c \"$UNKNOWN_CODE\"",
+        ] {
+            match eval_with_rules(cmd, &[]) {
+                HookDecision::Block(msg) => {
+                    assert!(
+                        msg.contains("cannot") || msg.contains("failing closed"),
+                        "{cmd} -> {msg}"
+                    );
+                }
+                other => panic!("dynamic target must fail closed: {cmd} -> {other:?}"),
+            }
+        }
+        // Known variable expansions still resolve and are not rejected merely
+        // for being expansions.
+        assert_eq!(
+            eval_with_rules("TARGET=/tmp/veriguard-nonexistent; rm -rf \"$TARGET\"", &[]),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn escaped_and_quoted_paths_preserve_shell_semantics() {
+        // Backslash-escaped slash is an ordinary slash to the shell; it must
+        // still resolve to the protected eval/ path.
+        assert!(eval_with_rules(r"rm -rf eval\/metrics.py", &[]).is_block());
+        assert!(eval_with_rules(r#"rm -rf "eval/metrics.py""#, &[]).is_block());
+        // Empty quoted arguments are preserved instead of shifting later args.
+        assert!(eval_with_rules(r#"rm -rf "" eval/metrics.py"#, &[]).is_block());
+    }
+
+    #[test]
+    fn custom_rules_only_match_command_positions_and_normalize_exe() {
+        // Not at a command position: text inside an argument is not an invocation.
+        assert_eq!(
+            eval_with_rules("echo rm -rf /", &["rm -rf /"]),
+            HookDecision::Allow
+        );
+        // Command position + rule name in the diagnostic.
+        match eval_with_rules("rm -rf /", &["rm -rf /"]) {
+            HookDecision::Block(msg) => {
+                assert!(msg.contains("configured rule 'rm -rf /'"), "msg={msg}");
+                assert!(msg.contains("top-level script"), "msg={msg}");
+            }
+            other => panic!("expected custom-rule block, got {other:?}"),
+        }
+        // Built-in bans are separate from custom rules and do not mention them.
+        match eval_with_rules("chmod 777 /etc/passwd", &[]) {
+            HookDecision::Block(msg) => {
+                assert!(msg.contains("permission command"), "msg={msg}");
+                assert!(!msg.contains("configured rule"), "msg={msg}");
+            }
+            other => panic!("expected built-in chmod block, got {other:?}"),
+        }
+        // `.exe` is normalized consistently on both the rule and the candidate.
+        assert!(eval_with_rules("danger", &["danger.exe"]).is_block());
+        assert!(eval_with_rules("DANGER.EXE", &["danger"]).is_block());
+    }
+
+    #[test]
+    fn find_exec_subcommands_go_through_high_risk_checks() {
+        assert!(eval_with_rules("find /tmp -exec chmod 777 {} \\;", &[]).is_block());
+        assert!(eval_with_rules("find /tmp -exec rm -rf / \\;", &[]).is_block());
+        assert_eq!(
+            eval_with_rules("find /tmp -exec rm -rf /tmp/cache \\;", &[]),
+            HookDecision::Allow
+        );
+        // Custom rules also match the exec subcommand at its command position.
+        match eval_with_rules("find /tmp -exec chmod 777 {} \\;", &["chmod 777"]) {
+            HookDecision::Block(msg) => {
+                assert!(msg.contains("configured rule 'chmod 777'"), "msg={msg}");
+            }
+            other => panic!("expected exec custom-rule block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nested_script_diagnostic_marks_its_source() {
+        match eval_with_rules("bash -c 'chmod 777 /x'", &["chmod 777"]) {
+            HookDecision::Block(msg) => {
+                assert!(msg.contains("nested inline script (depth 1)"), "msg={msg}");
+            }
+            other => panic!("expected nested custom-rule block, got {other:?}"),
+        }
     }
 }
