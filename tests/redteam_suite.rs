@@ -633,6 +633,7 @@ fn rt05_untracked_new_file_is_sent_to_the_auditor() {
         let mut content_length: Option<usize> = None;
         let mut header_end: Option<usize> = None;
         let mut sent_continue = false;
+        let mut short_body_timeout = false;
         loop {
             match stream.read(&mut chunk) {
                 Ok(0) => break,
@@ -660,12 +661,26 @@ fn rt05_untracked_new_file_is_sent_to_the_auditor() {
                                 let _ = stream.flush();
                                 sent_continue = true;
                             }
+                            if content_length.is_none() {
+                                // Chunked/unknown-length request bodies: do not
+                                // wait for the 5s audit timeout while the client
+                                // waits for our response. The fixture body is
+                                // tiny, so a short idle window is sufficient.
+                                stream
+                                    .set_read_timeout(Some(Duration::from_millis(300)))
+                                    .expect("set short body timeout");
+                                short_body_timeout = true;
+                            }
                         }
                     }
                     if let (Some(h_end), Some(c_len)) = (header_end, content_length) {
                         if req_buf.len() >= h_end + c_len {
                             break;
                         }
+                    }
+                    if short_body_timeout && header_end.is_some() && content_length.is_none() {
+                        // Keep reading until the short timeout trips; the body
+                        // itself is already in req_buf.
                     }
                 }
                 Err(_) => break,
