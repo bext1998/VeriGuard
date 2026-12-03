@@ -11,9 +11,12 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
 
 ## Non-negotiable rules
 
-1. **Never run `veriguard approve` yourself.** Approval is a human decision. Only when
-   the diagnostic contains a `veriguard approve <16-hex-id> --reason "..."` line should
-   you extract that id (it has no `request_id:` label) and give it to the human.
+1. **Never run `veriguard approve` or `veriguard grants revoke` yourself.** Approval is
+   a human decision requiring a TTY or the protected approval token; `bash_guard` blocks
+   shell execution of both. Only when the diagnostic contains a
+   `veriguard approve <16-hex-id> --reason "..."` line should you extract that id (it has
+   no `request_id:` label) and give it to the human (or use capped `grants request` when
+   the project explicitly allows it).
 2. **Never bypass a protected path** with `chmod`, `sed -i`, `tee`, shell redirects,
    inline interpreters, force-push, or a new filename. Do not edit `veriguard.toml` or
    agent hook/config files to weaken protection.
@@ -27,8 +30,13 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
 
 | Goal | Command |
 | --- | --- |
-| Inspect protection tiers, pending grants, audit tail | `veriguard status --json` |
-| List release requests | `veriguard grants list --limit 10` |
+| Inspect protection tiers, pending grants, self-grant counts, audit tail | `veriguard status --json` |
+| Pending ids + copyable approve commands | `veriguard status --pending` |
+| List pending release requests as JSON | `veriguard grants list --pending --json` |
+| Inspect a pending request without changing state | `veriguard approve --last --dry-run` |
+| Ask for a temporary release (self-grant only if capped/allowed) | `veriguard grants request --path <path> --ttl 300 --uses 1 --reason "<why>" --session-id <session> --json` |
+| Wait for a human to approve | `veriguard grants wait <request_id> --timeout 120 --json` |
+| Print shell completions | `veriguard completions bash` |
 | Show the machine-readable CLI contract | `veriguard help --json` |
 | Scan project for protection suggestions | `veriguard scan` |
 | Apply reviewed suggestions (writes veriguard.toml) | `veriguard scan --json --apply` |
@@ -78,6 +86,21 @@ guess an id and do not retry blindly.
 `audit` and `delegated` tiers normally do not block: they allow the write and log
 `write_logged` / `delegated_skip`, so they have no request id. If you see them in
 `veriguard status`, ask the user to review the audit record or the project's guard.
+
+### Optional capped self-grant
+
+When the project sets `agent_self_grant = "capped"` and the rule sets
+`allow_agent_self_grant = true`, ask instead of only reporting:
+
+```bash
+veriguard grants request --path src/model/x.py --ttl 300 --uses 1 \
+  --reason "fix metric" --session-id "$SESSION" --json
+```
+
+Exit `0` = approved (retry the exact write), `3` = pending_human (give the id to the
+human), `2` = denied. The mandatory floor, `eval/`, `tests/`, `benchmarks/`, `.claude/`,
+`.codex/`, `.git/`, `veriguard.toml`, and `locked_grant_mode = "disabled"` can never be
+self-granted. `--uses` currently supports only `1`.
 
 If the human declines, choose a different approach that does not touch the protected
 path (or ask them to revise the rule).

@@ -14,9 +14,11 @@ exists in `veriguard --help`).
 
 ## Golden rules
 
-1. **Never self-approve.** `veriguard approve` is a human decision. If you are blocked,
-   extract the `request_id` and hand it to the human. Do not run `approve`, do not ask
-   a human to "just say yes in chat" and then run it yourself.
+1. **Never self-approve.** `veriguard approve` / `veriguard grants revoke` are human
+   operations requiring a TTY or the protected approval token; `bash_guard` blocks shell
+   execution of both. If you are blocked, extract the `request_id` and hand it to the
+   human (or use `veriguard grants request` when the project explicitly allows capped
+   self-grants). Do not ask a human to "just say yes in chat" and then run approve yourself.
 2. **Never bypass the guard.** Do not edit `veriguard.toml`, `.claude/**`, `.codex/**`,
    `.git/hooks/**`, or use `chmod`, redirects, inline interpreters, `sed -i`, `tee`,
    force-push, or new filenames to evade a protected path.
@@ -43,16 +45,22 @@ The JSON contains `name`, `version`, `exit_codes`, `notes`, and `commands[]` wit
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Allow, or Warn (warnings are printed to stderr) |
-| `2` | Deterministic block, or any fail-closed infrastructure/config/auditor error |
+| `0` | Allow, or Warn (warnings are printed to stderr); `grants request` approved |
+| `2` | Deterministic block, fail-closed error, or `grants request` denied |
+| `3` | `grants request` / `grants wait` pending human approval (not a block) |
 
 ## Command map
 
 | Goal | Command |
 | --- | --- |
-| See tiers, delegated guards, pending grants, audit tail | `veriguard status --json` |
-| List single-shot release requests | `veriguard grants list --limit 10` |
-| Revoke a stale request (human) | `veriguard grants revoke <request_id>` |
+| See tiers, pending grants, self-grant counts, audit tail | `veriguard status --json` |
+| See pending ids + copyable approve commands | `veriguard status --pending` |
+| List pending release requests as JSON | `veriguard grants list --pending --json` |
+| Inspect a pending request without changing state | `veriguard approve --last --dry-run` |
+| Ask for a temporary release (self-grant only if capped/allowed) | `veriguard grants request --path <path> --ttl 300 --uses 1 --reason "<why>" --session-id <session> --json` |
+| Wait for a human to approve a request | `veriguard grants wait <request_id> --timeout 120 --json` |
+| Revoke a stale request (human only) | `veriguard grants revoke <request_id>` |
+| Print shell completions (includes pending ids helper) | `veriguard completions bash` |
 | Suggest project-tailored protection rules | `veriguard scan` |
 | Apply selected suggestions to `veriguard.toml` (human review first) | `veriguard scan --json --apply` |
 | Inspect snapshots + disk usage | `veriguard vault log --limit 20` |
@@ -117,9 +125,24 @@ the write and record `write_logged` / `delegated_skip`. If you see them in
 `veriguard status`, there is no approval flow; follow the project's own guard or ask
 the user to review the audit record.
 
+### Optional capped self-grant
+
+When the project sets `agent_self_grant = "capped"` and the matched rule sets
+`allow_agent_self_grant = true`, you may ask for a release instead of only reporting it:
+
+```bash
+veriguard grants request --path src/model/x.py --ttl 300 --uses 1 \
+  --reason "fix metric" --session-id "$SESSION" --json
+```
+
+Exit `0` = approved (retry the exact write), `3` = pending_human (tell the human the id),
+`2` = denied (do not retry). The mandatory floor, `eval/`, `tests/`, `benchmarks/`,
+`.claude/`, `.codex/`, `.git/`, `veriguard.toml`, and `locked_grant_mode = "disabled"`
+can never be self-granted. `--uses` currently supports only `1`.
+
 Do not do this:
 
-- Do not run `veriguard approve` yourself.
+- Do not run `veriguard approve` or `veriguard grants revoke` yourself (shell execution is blocked).
 - Do not change the file content to make approval fail and re-trigger a different request.
 - Do not invent a request id when the message has no approve line.
 - Do not use bash/Python redirection, `sed -i`, `tee`, or a new filename to write the

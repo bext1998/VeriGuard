@@ -34,7 +34,7 @@ fn push_command(text: &str, commands: &mut HashSet<String>) {
     }
     if first == "grants" {
         let second = tokens.get(1).map(|t| clean_token(t)).unwrap_or("");
-        if matches!(second, "list" | "revoke") {
+        if matches!(second, "list" | "revoke" | "request" | "wait" | "watch") {
             commands.insert(format!("grants {second}"));
             return;
         }

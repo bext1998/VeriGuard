@@ -185,12 +185,43 @@ When a protected write is blocked, the diagnostic includes the protection tier, 
 1. Agent's write is blocked (exit 2) → a `pending` grant is recorded automatically.
 2. Approve it via the Web UI (`veriguard ui` → 「保護與放行」 tab → 核准) or CLI:
    ```bash
+   veriguard grants list --pending --json          # discover pending ids
+   veriguard approve --last --dry-run              # inspect without changing state
    veriguard approve <request-id> --reason "why this one change is needed"
-   veriguard grants list          # inspect / revoke
-   veriguard grants revoke <id>
+   veriguard grants revoke <id>                    # revoke a stale request
    ```
+   `approve`/`revoke` require an interactive TTY or a valid `--approve-token` /
+   `VERIGUARD_APPROVE_TOKEN`; agents cannot run them from the shell. The token file is
+   `<vault>/<project-hash>/approve.token` (path printed by `veriguard status`).
 3. The agent retries the **exact same modification** — the pre-tool check consumes the grant and releases only that write (content-hash bound: any other change stays blocked).
 4. `post-tool` finalizes: the new content is committed to the CAS vault and the baseline registry (`baseline.json`), and the full chain (blocked → requested → approved → consumed → baseline updated) is written to the audit log with the approver, reason, and timestamps.
+
+### Agent Self-Grant (opt-in, capped)
+
+By default (`agent_self_grant = "off"`) an agent may ask but only a human can approve.
+Projects can opt into a bounded self-service path:
+
+```toml
+[protection]
+agent_self_grant = "capped"
+max_self_grants_per_session = 3
+
+[[protection.rules]]
+paths = ["src/model/**"]
+tier = "locked"
+allow_agent_self_grant = true
+```
+
+```bash
+veriguard grants request --path src/model/x.py --ttl 300 --uses 1 \
+  --reason "fix metric" --session-id "$SESSION" --json  # 0 approved / 3 pending_human / 2 denied
+veriguard grants wait <id> --timeout 120 --json
+```
+
+The mandatory floor, `eval/`, `tests/`, `benchmarks/`, `.claude/`, `.codex/`, `.git/`,
+`veriguard.toml`, `locked_grant_mode = "disabled"`, and rules without the opt-in can never
+be self-granted. Self-approvals emit `agent_self_grant` + `grant_approved` audit events with
+`caller: "agent"`, send a desktop notification, and appear in `status`/Web UI per-session counts.
 
 ### Read/Write Discrimination in Bash
 
@@ -209,7 +240,7 @@ The setup wizard (`veriguard-setup`) and the Web UI run the same scan: generic t
 ### Status & Audit
 
 ```bash
-veriguard status            # tiers, delegated guards, pending grants, recent audit events
+veriguard status --pending  # tiers, pending grants + copyable approve commands, self-grant counts
 veriguard status --json
 ```
 

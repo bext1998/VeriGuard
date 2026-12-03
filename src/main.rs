@@ -1924,6 +1924,39 @@ mod tests {
     }
 
     #[test]
+    fn help_schema_exposes_cli_first_approval_ux() {
+        let schema = help_schema();
+        let commands = schema["commands"].as_array().expect("commands");
+        let by_name = |name: &str| {
+            commands
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap_or_else(|| panic!("missing schema command {name}"))
+                .clone()
+        };
+        for name in ["approve", "grants request", "grants wait"] {
+            let codes = by_name(name)["exit_codes"]
+                .as_array()
+                .expect("exit codes")
+                .iter()
+                .filter_map(|v| v.as_u64())
+                .collect::<Vec<_>>();
+            assert!(codes.contains(&3), "{name} must document pending_human=3");
+        }
+        for name in [
+            "grants list",
+            "grants request",
+            "grants wait",
+            "grants watch",
+            "completions",
+        ] {
+            let _ = by_name(name);
+        }
+        assert!(by_name("grants list")["json"].as_bool().unwrap());
+        assert!(by_name("approve")["json"].as_bool().unwrap());
+    }
+
+    #[test]
     fn help_schema_matches_the_clap_subcommand_tree() {
         let mut clap_names = HashSet::new();
         collect_leaf_commands(&Cli::command(), "", &mut clap_names);

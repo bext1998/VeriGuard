@@ -91,11 +91,14 @@ All sections are optional; omitted sections fall back to documented defaults. Pa
 locked_grant_mode = "allowed"   # allowed | disabled
 grant_ttl_secs = 900            # 30..=86400
 default_tier = "none"           # none | audit
+agent_self_grant = "off"        # off | capped (default off)
+max_self_grants_per_session = 3 # 0..=1000; only used with capped
 
 [[protection.rules]]
 paths = ["RESEARCH_CONTRACT.md", "golden/**"]
 tier = "locked"                 # locked | confirm | audit
 allow_single_grant = true       # optional; defaults per tier & locked_grant_mode
+allow_agent_self_grant = false  # optional rule-level opt-in for capped self-grant
 note = "optional provenance"
 
 [[protection.delegated]]
@@ -104,7 +107,7 @@ guard = "scripts/check_tier1.py (size+mtime+sha256)"   # display/audit only
 note = "project self-lock owns this file"
 ```
 
-Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier = "none"`, empty rules/delegated.
+Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier = "none"`, `agent_self_grant = "off"`, `max_self_grants_per_session = 3`, empty rules/delegated.
 
 ### 3.4 `[bash_guard]`
 
@@ -189,7 +192,15 @@ Deterministic and content-bound: the same blocked state always yields the same i
 - **TTL**: pending requests and approved grants both expire after `grant_ttl_secs` (default 15 min). Expired records are marked on read (`expire_stale`).
 - **Fail-closed**: unreadable/corrupt grant files are treated as absent (never fail-open); recording a pending request is best-effort and must never change the block decision.
 
-### 5.3 Storage & baseline
+### 5.3 Human gate and agent self-grant
+
+- `approve` and `grants revoke` require **either** an interactive TTY **or** a matching `--approve-token` / `VERIGUARD_APPROVE_TOKEN` value. The token is read from `<vault>/<project-hash>/approve.token` (0600 recommended); it is never printed in block stderr. Non-TTY without a valid token exits `2` (fail-closed).
+- `bash_guard` blocks shell execution of `veriguard approve` and `veriguard grants revoke` (including absolute paths, `env`/`sudo` wrappers, and inline shells), so an agent cannot self-approve through Bash. `grants list`, `grants request`, `grants wait`, `grants watch`, and `status` remain allowed.
+- **Capped self-grant** (`agent_self_grant = "capped"` + rule `allow_agent_self_grant = true` + `max_self_grants_per_session > 0`) lets `grants request` approve at most N grants per session. It writes audit `agent_self_grant` (`caller: "agent"`) and `grant_approved` with `caller: "agent"`, sends a desktop notification when enabled, and updates status/UI per-session counts.
+- Self-grant is **never** allowed for the mandatory floor, `eval/`, `tests/`, `benchmarks/`, `.claude/`, `.codex/`, `.git/`, `veriguard.toml`, `locked_grant_mode = "disabled"`, or rules that do not opt in. Those return `2` (permanently denied) or `3` (pending human) as appropriate: `grants request` exit `0` = approved, `3` = pending_human, `2` = denied.
+- `--uses` is accepted but only `1` is supported in this release; multi-use grants fail closed with exit `2`. `--ttl` is bounded to 30..=86400 seconds.
+
+### 5.4 Storage & baseline
 
 - Grants: `<vault>/<project-hash>/grants/<request_id>.json`.
 - Baseline: `<vault>/<project-hash>/baseline.json` with `entries[key] = { sha256, path, updated_at, approved_by, approval_reason }`; `key` is `rel:<project-relative-path>` or `abs:<normalized-absolute-path>` for out-of-project targets.
@@ -268,15 +279,20 @@ Agent-facing contract: `veriguard --help` documents the exit-code contract and a
 | `post-ml-lint` | Hook: ML lint only (backward-compatible alias). |
 | `post-tool` | Hook: ML lint + grant finalize + baseline commit. |
 | `audit-intent` | Hook: cross-model audit on Stop. |
-| `approve <id> --reason … [--grantor …]` | Approve a pending single-shot request (content-hash verified). |
-| `grants [list [--limit N] / revoke <id>]` | Inspect or revoke grants. |
+| `approve [<id>|-] [--last] [--index N] [--dry-run] [--yes] [--reason …] [--grantor …] [--approve-token …] [--json]` | Human-only approval (TTY/token gate; content-hash verified). No id on a TTY opens a picker; `--dry-run` prints path/rule/tier/tool/expires/old_sha without mutation. Exit `0`/`2`/`3`. |
+| `grants list [--pending] [--limit N] [--json]` | Inspect grants; `--pending --json` returns an array of pending requests. |
+| `grants request --path P [--ttl S] [--uses 1] [--reason …] [--session-id …] [--json]` | Ask for a temporary release. Exit `0` approved (capped self-grant), `3` pending_human, `2` denied. |
+| `grants wait <id> [--timeout S] [--json]` | Wait for human approval; exit `3` on timeout/pending. |
+| `grants revoke [<id>|--last] [--approve-token …] [--json]` | Revoke a grant (TTY/token gate). |
+| `grants watch [--interval S]` | Watch pending requests (Ctrl+C to stop). |
 | `scan [--json] [--apply]` | Project-tailored protection suggestions. |
-| `status [--json]` | Protection entries (tier/grant/source), pending grants, audit tail. |
+| `status [--pending] [--json]` | Protection entries (tier/grant/source), pending grants, self-grant counts, audit tail. `--pending` appends copyable approve commands. |
 | `vault log [--limit N] [--json]` | Snapshot inspection, disk-usage summary, and retention settings. |
 | `vault prune [--keep-days N] [--keep-snapshots N] [--dry-run] [--json]` | Apply snapshot retention, then GC CAS objects unreferenced by any remaining snapshot, baseline entry, or grant. |
 | `vault restore <id>` | Restore a snapshot byte-for-byte. |
 | `ui [--port P] [--no-open]` | Local Web UI (127.0.0.1, per-session token + CSP). The session token is 32 bytes from the OS CSPRNG (`getrandom`), hex-encoded; failure to obtain entropy aborts server startup (fail-closed). The setup wizard uses the same token generation. |
 | `help [--json]` | Human help (includes `EXIT CODES` / `AGENT NOTES`) or the machine-readable CLI schema (`name`, `version`, `exit_codes`, `notes`, `commands[]` with `stdin`/`json`/`exit_codes`/`summary`/`examples`). Works even when `veriguard.toml` is absent or corrupt. |
+| `completions <bash|zsh|fish|powershell>` | Print shell completions plus a helper that lists pending request ids. |
 
 Web API (token-gated): `GET /api/state` (config, grants, audit tail, protection entries, snapshots, contract), `POST /api/config`, `/api/key-file`, `/api/test-connection`, `/api/contract`, `/api/grants/approve`, `/api/grants/revoke`, `POST /api/scan/apply`, `GET /api/scan`, `GET /api/grants`, `POST /api/shutdown`.
 
