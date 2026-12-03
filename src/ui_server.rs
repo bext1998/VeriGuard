@@ -247,6 +247,17 @@ impl UiServer {
 
         grants::expire_stale(&config, &self.project_root);
         let grant_records = grants::list(&config, &self.project_root);
+        let mut self_grant_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for record in &grant_records {
+            if record.caller.as_deref() == Some("agent") {
+                let session = record
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
+                *self_grant_counts.entry(session).or_default() += 1;
+            }
+        }
         let audit_tail = auditlog::tail(&config, &self.project_root, 10);
         let protection_entries = ImmutableMatcher::new(&config, &self.project_root)
             .map(|m| {
@@ -257,6 +268,7 @@ impl UiServer {
                             "patterns": e.patterns,
                             "tier": e.tier_label(),
                             "allow_single_grant": e.allow_single_grant,
+                            "allow_agent_self_grant": e.allow_agent_self_grant,
                             "source": e.source,
                             "delegated_guard": e.delegated_guard,
                             "delegated_note": e.delegated_note,
@@ -290,6 +302,7 @@ impl UiServer {
             "vault_usage": vault_usage,
             "vault_usage_error": vault_usage_error,
             "grants": grant_records,
+            "self_grant_counts": self_grant_counts,
             "audit_tail": audit_tail,
             "protection_entries": protection_entries,
         }))
@@ -997,6 +1010,15 @@ mod tests {
         assert!(state.get("vault_usage").is_some());
         assert!(state.get("vault_usage_error").is_some());
         assert!(state.get("snapshots_error").is_some());
+        assert!(state.get("self_grant_counts").is_some());
+        assert!(
+            state["protection_entries"]
+                .as_array()
+                .and_then(|entries| entries.first())
+                .and_then(|entry| entry.get("allow_agent_self_grant"))
+                .is_some(),
+            "protection entries must expose the rule-level self-grant opt-in"
+        );
 
         // 4. Approving an unknown request id returns a 400 (not a panic/fail-open).
         assert_eq!(
@@ -1184,6 +1206,8 @@ mod tests {
     #[test]
     fn ui_vault_usage_and_integer_validation() {
         assert!(INDEX_HTML.contains("id=\"vault-usage\""));
+        assert!(INDEX_HTML.contains("id=\"agent-self-counts\""));
+        assert!(APP_JS.contains("Agent 自助放行次數"));
         assert!(APP_JS.contains("Vault 用量（邏輯位元組）"));
         assert!(APP_JS.contains("vault_usage"));
         assert!(APP_JS.contains("vault_usage_error"));

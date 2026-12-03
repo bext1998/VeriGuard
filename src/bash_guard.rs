@@ -583,6 +583,17 @@ fn check_command_words(
     let arg_spans = &word_spans[idx + 1..];
     let dynamic_args = &dynamic[idx + 1..];
 
+    // Agents must not self-approve from the shell. The CLI itself enforces a
+    // TTY/token gate, but shell execution of approve/revoke is blocked outright.
+    if cmd == "veriguard" && is_veriguard_approval_invocation(args) {
+        return Ok(Some(
+            "Agents must not run `veriguard approve` or `veriguard grants revoke` from the \
+             shell. Ask a human to approve it outside the agent (interactive TTY or protected \
+             approval token)."
+                .to_string(),
+        ));
+    }
+
     // xargs appends stdin-derived arguments/flags after the static command
     // line, so only an explicit read-only allowlist may run under it. This
     // check must precede the normal read-only fast path: `xargs find .` looks
@@ -798,6 +809,47 @@ const XARGS_SAFE_COMMANDS: &[&str] = &[
 
 fn is_xargs_safe_command(cmd: &str) -> bool {
     XARGS_SAFE_COMMANDS.contains(&cmd)
+}
+
+fn veriguard_subcommand(args: &[String]) -> Option<&str> {
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--config" | "--project-root" | "--format" => index += 2,
+            _ if arg.starts_with("--config=")
+                || arg.starts_with("--project-root=")
+                || arg.starts_with("--format=") =>
+            {
+                index += 1;
+            }
+            _ if arg.starts_with('-') => index += 1,
+            _ => return Some(arg),
+        }
+    }
+    None
+}
+
+fn is_veriguard_approval_invocation(args: &[String]) -> bool {
+    match veriguard_subcommand(args) {
+        Some("approve") => true,
+        Some("grants") => {
+            let Some(position) = args.iter().position(|arg| arg == "grants") else {
+                return false;
+            };
+            let mut index = position + 1;
+            while index < args.len() {
+                let arg = args[index].as_str();
+                match arg {
+                    "--config" | "--project-root" | "--format" => index += 2,
+                    _ if arg.starts_with('-') => index += 1,
+                    _ => return arg == "revoke",
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -2405,6 +2457,31 @@ mod tests {
         // `env -S` reparses its argument as a command line: fail closed.
         assert!(eval_with_rules("env -S 'chmod 777 /etc/passwd'", &[]).is_block());
         assert!(eval_with_rules("env --split-string='chmod 777 /x'", &[]).is_block());
+    }
+
+    #[test]
+    fn shell_cannot_run_veriguard_approve_or_revoke() {
+        for cmd in [
+            "veriguard approve 0123456789abcdef --reason x",
+            "sudo veriguard approve 0123456789abcdef",
+            "env FOO=1 veriguard approve 0123456789abcdef",
+            "/usr/local/bin/veriguard approve 0123456789abcdef",
+            "veriguard grants revoke abcdef0123456789",
+            "veriguard --config veriguard.toml grants revoke --last",
+        ] {
+            assert!(
+                eval_with_rules(cmd, &[]).is_block(),
+                "shell self-approval must be blocked: {cmd}"
+            );
+        }
+        assert_eq!(
+            eval_with_rules("veriguard status --json", &[]),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_with_rules("veriguard grants list --pending --json", &[]),
+            HookDecision::Allow
+        );
     }
 
     #[test]

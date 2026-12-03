@@ -42,6 +42,7 @@ pub struct ProtectionEntry {
     pub patterns: Vec<String>,
     pub tier: ResolvedTier,
     pub allow_single_grant: bool,
+    pub allow_agent_self_grant: bool,
     pub source: String,
     pub delegated_guard: Option<String>,
     pub delegated_note: Option<String>,
@@ -164,6 +165,7 @@ impl ImmutableMatcher {
                 patterns: vec![(*p).to_string()],
                 tier: ResolvedTier::Locked,
                 allow_single_grant: grants_allowed_globally,
+                allow_agent_self_grant: false,
                 source: "mandatory floor".to_string(),
                 delegated_guard: None,
                 delegated_note: None,
@@ -179,6 +181,7 @@ impl ImmutableMatcher {
             entries.push(ProtectionEntry {
                 tier: ResolvedTier::Delegated,
                 allow_single_grant: false,
+                allow_agent_self_grant: false,
                 source: match d.guard.as_deref() {
                     Some(g) if !g.trim().is_empty() => {
                         format!("delegated guard: {}", g.trim())
@@ -210,6 +213,7 @@ impl ImmutableMatcher {
             entries.push(ProtectionEntry {
                 tier,
                 allow_single_grant,
+                allow_agent_self_grant: r.allow_agent_self_grant,
                 source: match r.note.as_deref() {
                     Some(n) if !n.trim().is_empty() => {
                         format!("[[protection.rules]] note: {}", n.trim())
@@ -232,6 +236,7 @@ impl ImmutableMatcher {
                 patterns: vec![trimmed],
                 tier: ResolvedTier::Locked,
                 allow_single_grant: grants_allowed_globally,
+                allow_agent_self_grant: false,
                 source: "[immutable].paths".to_string(),
                 delegated_guard: None,
                 delegated_note: None,
@@ -1558,6 +1563,7 @@ mod tests {
             paths: vec!["AGENTS.md".to_string()],
             tier: crate::config::Tier::Confirm,
             allow_single_grant: None,
+            allow_agent_self_grant: false,
             note: Some("spec file".to_string()),
         });
         let root = test_root();
@@ -1588,6 +1594,7 @@ mod tests {
             paths: vec!["configs/**".to_string()],
             tier: crate::config::Tier::Audit,
             allow_single_grant: None,
+            allow_agent_self_grant: false,
             note: None,
         });
         cfg.protection.delegated.push(crate::config::DelegatedRule {
@@ -1637,6 +1644,7 @@ mod tests {
             paths: vec![".claude/settings.json".to_string()],
             tier: crate::config::Tier::Confirm,
             allow_single_grant: None,
+            allow_agent_self_grant: false,
             note: None,
         });
         let root = test_root();
@@ -1674,6 +1682,7 @@ mod tests {
             paths: vec!["veriguard.toml".to_string()],
             tier: crate::config::Tier::Audit,
             allow_single_grant: None,
+            allow_agent_self_grant: false,
             note: None,
         });
         let root = test_root();

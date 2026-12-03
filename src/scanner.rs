@@ -351,6 +351,7 @@ pub fn apply_suggestions(config: &mut crate::config::Config, suggestions: &[Sugg
             paths: s.paths.clone(),
             tier: s.recommended_tier,
             allow_single_grant: s.allow_single_grant,
+            allow_agent_self_grant: false,
             note: Some(format!("scanner: {}", s.kind)),
         });
         applied += 1;
@@ -564,6 +565,7 @@ mod tests {
             paths: vec!["eval/**".to_string()],
             tier: Tier::Locked,
             allow_single_grant: None,
+            allow_agent_self_grant: false,
             note: None,
         });
         let suggestions = vec![

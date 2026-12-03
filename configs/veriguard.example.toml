@@ -86,6 +86,19 @@ locked_grant_mode = "allowed"
 # modification, and the new content is committed as the baseline afterwards.
 grant_ttl_secs = 900
 
+# Optional capped agent self-grant. "off" (default) means agents may request a
+# release but only a human can approve it. "capped" lets an agent self-approve
+# at most max_self_grants_per_session times per session, only for rules that
+# explicitly set allow_agent_self_grant = true. The mandatory floor,
+# eval/tests/benchmarks trees, .claude/.codex/.git, veriguard.toml, and
+# locked_grant_mode = "disabled" can never be agent self-granted.
+agent_self_grant = "off"
+max_self_grants_per_session = 3
+
+# Human approval token (never printed in block diagnostics). Create a 32-byte
+# random hex secret at <vault>/<project-hash>/approve.token; `veriguard status`
+# prints the exact path. Agents must not be able to read or modify that file.
+
 # Default tier for paths not covered by any rule.
 #   none  - no protection, no audit noise (the pre-edit vault snapshot still applies)
 #   audit - unlisted writes are permitted and recorded
@@ -96,6 +109,8 @@ paths = ["RESEARCH_CONTRACT.md", "golden/**"]
 tier = "locked"
 # Per-rule opt-out from single-shot approvals (defaults to locked_grant_mode).
 # allow_single_grant = false
+# Opt this rule into the capped agent self-grant (requires agent_self_grant = "capped").
+# allow_agent_self_grant = false
 note = "research contract & golden baselines: sealed by default"
 
 [[protection.rules]]

@@ -1047,6 +1047,15 @@
         data.vault_usage_error,
         data.snapshots_error
       );
+      const selfCounts = $('agent-self-counts');
+      if (selfCounts) {
+        const entries = Object.entries(data.self_grant_counts || {});
+        selfCounts.textContent = entries.length
+          ? `Agent 自助放行次數（依 session）：${entries
+              .map(([session, count]) => `${session}: ${count}`)
+              .join('、')}`
+          : 'Agent 自助放行次數：0';
+      }
 
       $('contract-path-label').textContent = data.contract?.exists
         ? `目前契約檔：${data.contract.path}`

@@ -103,6 +103,18 @@ api_key_env = "VERIGUARD_JUDGE_KEY"
         self.run_veriguard_with_env(args, stdin_data, &[])
     }
 
+    /// Create the project-vault approval token and return it. Non-TTY tests
+    /// must use this legitimate path instead of bypassing the human gate.
+    fn write_approve_token(&self) -> String {
+        let project_vault = self
+            .vault_dir
+            .join(veriguard::vault::project_hash(&self.project_dir));
+        fs::create_dir_all(&project_vault).expect("create project vault");
+        let token = "0123456789abcdef".repeat(4);
+        fs::write(project_vault.join("approve.token"), &token).expect("write approve token");
+        token
+    }
+
     fn run_veriguard_with_env(
         &self,
         args: &[&str],
@@ -1422,7 +1434,8 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
     assert!(grants[0].contains("\"state\": \"pending\""));
 
     // 3. User approves via CLI (the Web UI does the same through /api/grants/approve).
-    let approved = ws.run_veriguard(
+    let token = ws.write_approve_token();
+    let approved = ws.run_veriguard_with_env(
         &[
             "approve",
             &request_id,
@@ -1432,6 +1445,7 @@ fn rt08_single_shot_grant_releases_one_modification_and_updates_baseline() {
             "alice",
         ],
         None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
     );
     assert_eq!(
         exit_code(&approved),
@@ -1696,6 +1710,377 @@ fn rt10_read_only_access_to_protected_paths_is_allowed() {
 }
 
 // ============================================================================
+// #16: human approval gate + shell self-approval block
+// ============================================================================
+#[test]
+fn cli_approval_requires_tty_or_token_and_shell_cannot_self_approve() {
+    let ws = TestWorkspace::new("approval_gate");
+    ws.write_file("eval/metrics.py", "def score(): return 0.5\n");
+    let payload = json!({
+        "session_id": "gate-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": "0.5",
+            "new_string": "1.0"
+        }
+    })
+    .to_string();
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    let err = stderr_str(&blocked);
+    assert_eq!(exit_code(&blocked), 2, "stderr={err}");
+    let request_id = extract_request_id(&err);
+
+    let no_gate = ws.run_veriguard(&["approve", &request_id, "--reason", "x"], None);
+    assert_eq!(exit_code(&no_gate), 2);
+    assert!(
+        stderr_str(&no_gate).contains("interactive TTY")
+            || stderr_str(&no_gate).contains("approve-token"),
+        "stderr={}",
+        stderr_str(&no_gate)
+    );
+
+    for command in [
+        format!("veriguard approve {request_id} --reason x"),
+        "veriguard grants revoke --last".to_string(),
+        format!("env FOO=1 veriguard approve {request_id}"),
+        format!("/usr/local/bin/veriguard approve {request_id}"),
+    ] {
+        let bash = json!({
+            "session_id": "gate-bash",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&bash));
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "shell self-approval must be blocked: {command}. stderr={}",
+            stderr_str(&out)
+        );
+        assert!(
+            stderr_str(&out).contains("must not run `veriguard approve`"),
+            "stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    let token = ws.write_approve_token();
+    let approved = ws.run_veriguard_with_env(
+        &["approve", &request_id, "--reason", "reviewed", "--json"],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
+    assert_eq!(
+        exit_code(&approved),
+        0,
+        "valid token must allow non-TTY approval. stderr={}",
+        stderr_str(&approved)
+    );
+    let parsed: Value = serde_json::from_str(&stdout_str(&approved)).expect("approve JSON");
+    assert_eq!(parsed["ok"], Value::Bool(true));
+}
+
+// ============================================================================
+// #16: capped agent self-grant policy
+// ============================================================================
+#[test]
+fn capped_agent_self_grant_enforces_caps_and_forbidden_paths() {
+    let ws = TestWorkspace::new("agent_self_grant");
+    let vault = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            r#"[general]
+fail_closed = true
+desktop_alert = false
+vault_dir = "{vault}"
+
+[protection]
+agent_self_grant = "capped"
+max_self_grants_per_session = 2
+locked_grant_mode = "allowed"
+
+[[protection.rules]]
+paths = ["src/model/**"]
+tier = "locked"
+allow_single_grant = true
+allow_agent_self_grant = true
+
+[[protection.rules]]
+paths = ["src/other/**"]
+tier = "locked"
+allow_single_grant = true
+allow_agent_self_grant = false
+"#
+        ),
+    );
+    for path in [
+        "src/model/a.py",
+        "src/model/b.py",
+        "src/model/c.py",
+        "src/other/x.py",
+        "eval/metrics.py",
+        ".claude/settings.json",
+    ] {
+        ws.write_file(path, "x = 1\n");
+    }
+
+    let request = |path: &str, extra: &[&str]| {
+        let mut args = vec![
+            "grants",
+            "request",
+            "--path",
+            path,
+            "--ttl",
+            "300",
+            "--uses",
+            "1",
+            "--reason",
+            "test",
+            "--session-id",
+            "agent-1",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        ws.run_veriguard(&args, None)
+    };
+
+    for path in ["src/model/a.py", "src/model/b.py"] {
+        let out = request(path, &[]);
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "self-grant {path} must be approved. stdout={} stderr={}",
+            stdout_str(&out),
+            stderr_str(&out)
+        );
+        let parsed: Value = serde_json::from_str(&stdout_str(&out)).expect("request JSON");
+        assert_eq!(parsed["status"], "approved");
+        assert_eq!(
+            parsed["session_self_grants"],
+            json!(1 + (path.ends_with("b.py") as u64))
+        );
+    }
+
+    // The self-approved grant releases the exact content-bound retry.
+    let retry_payload = json!({
+        "session_id": "agent-1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "src/model/a.py",
+            "old_string": "x = 1",
+            "new_string": "x = 2"
+        }
+    })
+    .to_string();
+    let retry = ws.run_veriguard(&["pre-tool"], Some(&retry_payload));
+    assert_eq!(
+        exit_code(&retry),
+        0,
+        "self-approved grant must release the retry. stderr={}",
+        stderr_str(&retry)
+    );
+
+    let capped = request("src/model/c.py", &[]);
+    assert_eq!(exit_code(&capped), 3, "cap must queue for a human");
+    let pending_json: Value =
+        serde_json::from_str(&stdout_str(&capped)).expect("pending request JSON");
+    assert_eq!(pending_json["status"], "pending_human");
+    let pending_id = pending_json["request_id"].as_str().expect("request id");
+
+    let wait = ws.run_veriguard(
+        &["grants", "wait", pending_id, "--timeout", "1", "--json"],
+        None,
+    );
+    assert_eq!(exit_code(&wait), 3, "wait timeout must be pending_human");
+
+    let rule_no_self = request("src/other/x.py", &[]);
+    assert_eq!(
+        exit_code(&rule_no_self),
+        3,
+        "rule opt-out must queue for a human"
+    );
+
+    for path in ["eval/metrics.py", ".claude/settings.json"] {
+        let denied = request(path, &[]);
+        assert_eq!(
+            exit_code(&denied),
+            2,
+            "{path} must be permanently denied for self-grant"
+        );
+    }
+
+    let multi = ws.run_veriguard(
+        &[
+            "grants",
+            "request",
+            "--path",
+            "src/model/a.py",
+            "--uses",
+            "2",
+            "--session-id",
+            "agent-1",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(exit_code(&multi), 2, "multi-use is not supported");
+
+    let status = ws.run_veriguard(&["status", "--json"], None);
+    assert_eq!(exit_code(&status), 0);
+    let parsed: Value = serde_json::from_str(&stdout_str(&status)).expect("status JSON");
+    assert_eq!(parsed["self_grant_counts"]["agent-1"], json!(2));
+    assert!(parsed["pending_grants"]
+        .as_array()
+        .map(|a| !a.is_empty())
+        .unwrap_or(false));
+    let audit_lines = parsed["audit_tail"]
+        .as_array()
+        .expect("audit tail")
+        .iter()
+        .filter_map(|line| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        audit_lines.contains("agent_self_grant") && audit_lines.contains("\"caller\":\"agent\""),
+        "self-grant audit events must record caller=agent: {audit_lines}"
+    );
+
+    // locked_grant_mode=disabled can never be self-granted.
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            r#"[general]
+fail_closed = true
+desktop_alert = false
+vault_dir = "{vault}"
+
+[protection]
+agent_self_grant = "capped"
+max_self_grants_per_session = 5
+locked_grant_mode = "disabled"
+
+[[protection.rules]]
+paths = ["src/model/**"]
+tier = "locked"
+allow_single_grant = false
+allow_agent_self_grant = true
+"#
+        ),
+    );
+    let disabled = request("src/model/a.py", &[]);
+    assert_eq!(
+        exit_code(&disabled),
+        2,
+        "locked_grant_mode=disabled must deny"
+    );
+}
+
+// ============================================================================
+// #19: CLI-first approval UX (pending list, dry-run, completions, revoke)
+// ============================================================================
+#[test]
+fn cli_first_approval_ux_supports_pending_list_dry_run_and_completions() {
+    let ws = TestWorkspace::new("cli_first_ux");
+    ws.write_file("eval/metrics.py", "def score(): return 0.5\n");
+    ws.write_file("eval/other.py", "def other(): return 1\n");
+    let block = |path: &str, old: &str, new: &str| {
+        let payload = json!({
+            "session_id": "ux-session",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": path, "old_string": old, "new_string": new }
+        })
+        .to_string();
+        ws.run_veriguard(&["pre-tool"], Some(&payload))
+    };
+    let first = block("eval/metrics.py", "0.5", "1.0");
+    assert_eq!(exit_code(&first), 2);
+    let first_id = extract_request_id(&stderr_str(&first));
+    let second = block("eval/other.py", "1", "2");
+    assert_eq!(exit_code(&second), 2);
+    let second_id = extract_request_id(&stderr_str(&second));
+
+    let pending = ws.run_veriguard(&["grants", "list", "--pending", "--json"], None);
+    assert_eq!(exit_code(&pending), 0);
+    let pending_json: Value =
+        serde_json::from_str(&stdout_str(&pending)).expect("pending list JSON");
+    let pending_ids: Vec<&str> = pending_json
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|record| record["request_id"].as_str())
+        .collect();
+    assert!(pending_ids.contains(&first_id.as_str()));
+    assert!(pending_ids.contains(&second_id.as_str()));
+
+    let status = ws.run_veriguard(&["status", "--pending", "--json"], None);
+    assert_eq!(exit_code(&status), 0);
+    let status_json: Value = serde_json::from_str(&stdout_str(&status)).expect("status JSON");
+    assert!(status_json["pending_grants"]
+        .as_array()
+        .map(|a| a.len() >= 2)
+        .unwrap_or(false));
+
+    // dry-run is read-only and does not require the human gate.
+    let before = ws.run_veriguard(&["grants", "list", "--json"], None);
+    let dry = ws.run_veriguard(&["approve", "--last", "--dry-run", "--json"], None);
+    assert_eq!(exit_code(&dry), 0, "stderr={}", stderr_str(&dry));
+    let dry_json: Value = serde_json::from_str(&stdout_str(&dry)).expect("dry-run JSON");
+    assert_eq!(dry_json["dry_run"], Value::Bool(true));
+    assert!(dry_json["old_sha256"].is_string());
+    let after = ws.run_veriguard(&["grants", "list", "--json"], None);
+    assert_eq!(
+        stdout_str(&before),
+        stdout_str(&after),
+        "dry-run must not mutate"
+    );
+
+    let no_gate = ws.run_veriguard(&["approve", "--last", "--yes"], None);
+    assert_eq!(exit_code(&no_gate), 2);
+    assert!(stderr_str(&no_gate).contains("interactive TTY"));
+
+    let token = ws.write_approve_token();
+    let approved = ws.run_veriguard_with_env(
+        &["approve", "--index", "1", "--yes", "--json"],
+        None,
+        &[
+            ("VERIGUARD_APPROVE_TOKEN", token.as_str()),
+            ("VERIGUARD_APPROVER", "bob"),
+        ],
+    );
+    assert_eq!(exit_code(&approved), 0, "stderr={}", stderr_str(&approved));
+    let approved_json: Value = serde_json::from_str(&stdout_str(&approved)).expect("approve JSON");
+    assert_eq!(approved_json["approver"], "bob");
+
+    let revoke_no_gate = ws.run_veriguard(&["grants", "revoke", "--last", "--json"], None);
+    assert_eq!(exit_code(&revoke_no_gate), 2);
+    let revoked = ws.run_veriguard_with_env(
+        &["grants", "revoke", "--last", "--json"],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
+    assert_eq!(exit_code(&revoked), 0, "stderr={}", stderr_str(&revoked));
+    let revoked_json: Value = serde_json::from_str(&stdout_str(&revoked)).expect("revoke JSON");
+    assert_eq!(revoked_json["state"], "rejected");
+
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = ws.run_veriguard(&["completions", shell], None);
+        assert_eq!(exit_code(&out), 0, "completions {shell}");
+        let text = stdout_str(&out);
+        assert!(
+            text.contains("veriguard") && text.to_ascii_lowercase().contains("request"),
+            "completions {shell} must mention pending request ids: {text}"
+        );
+    }
+}
+
+// ============================================================================
 // `--format antigravity` must not swallow non-hook subcommands (#5)
 // ============================================================================
 #[test]
@@ -1743,8 +2128,13 @@ fn antigravity_format_only_applies_to_hook_subcommands() {
     );
 
     // Normal error handling still applies (fail-closed exit 2, never a silent `{}`).
+    let token = ws.write_approve_token();
     let unknown_id = "deadbeefdeadbeef";
-    let approve = ws.run_veriguard(&["--format", "antigravity", "approve", unknown_id], None);
+    let approve = ws.run_veriguard_with_env(
+        &["--format", "antigravity", "approve", unknown_id],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
     let approve_err = stderr_str(&approve);
     assert_eq!(
         exit_code(&approve),
@@ -1783,7 +2173,7 @@ fn antigravity_format_only_applies_to_hook_subcommands() {
     );
     let request_id = extract_request_id(&blocked_err);
 
-    let approved = ws.run_veriguard(
+    let approved = ws.run_veriguard_with_env(
         &[
             "--format",
             "antigravity",
@@ -1795,6 +2185,7 @@ fn antigravity_format_only_applies_to_hook_subcommands() {
             "redteam",
         ],
         None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
     );
     assert_eq!(
         exit_code(&approved),
@@ -2020,8 +2411,14 @@ fn post_tool_log_write_failure_still_finalizes_grant() {
     );
     let request_id = extract_request_id(&blocked_err);
 
-    // 2. Human approval, then retry the exact same edit (pre-tool consumes it).
-    let approve = ws.run_veriguard(&["approve", &request_id, "--reason", "reviewed"], None);
+    // 2. Human approval via the protected token path, then retry the exact same
+    //    edit (pre-tool consumes it).
+    let token = ws.write_approve_token();
+    let approve = ws.run_veriguard_with_env(
+        &["approve", &request_id, "--reason", "reviewed"],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
     assert_eq!(
         exit_code(&approve),
         0,

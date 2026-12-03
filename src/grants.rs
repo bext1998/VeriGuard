@@ -51,6 +51,12 @@ pub struct GrantRecord {
     pub state: GrantState,
     pub reason: Option<String>,
     pub approver: Option<String>,
+    /// `agent` for capped self-grants, `human` for interactive approval.
+    #[serde(default)]
+    pub caller: Option<String>,
+    /// Per-request TTL override (bounded by the caller); `None` uses config.
+    #[serde(default)]
+    pub requested_ttl_secs: Option<u64>,
     pub created_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
     pub approved_at: Option<DateTime<Utc>>,
@@ -181,6 +187,16 @@ pub fn record_pending(
     project_root: &Path,
     pending: &PendingRequest<'_>,
 ) -> Option<GrantRecord> {
+    record_pending_with_ttl(config, project_root, pending, None)
+}
+
+/// Record/refresh a pending grant with an optional per-request TTL override.
+pub fn record_pending_with_ttl(
+    config: &Config,
+    project_root: &Path,
+    pending: &PendingRequest<'_>,
+    ttl_secs: Option<u64>,
+) -> Option<GrantRecord> {
     let now = Utc::now();
     let project_hash_str = vault::project_hash(project_root);
     let request_id = compute_request_id(
@@ -190,7 +206,8 @@ pub fn record_pending(
         pending.tool,
         pending.rule,
     );
-    let pending_ttl = Duration::seconds(config.protection.grant_ttl_secs as i64);
+    let ttl = ttl_secs.unwrap_or(config.protection.grant_ttl_secs);
+    let pending_ttl = Duration::seconds(ttl as i64);
     let expires = now + pending_ttl;
 
     let record = match load_grant(config, project_root, &request_id) {
@@ -219,6 +236,8 @@ pub fn record_pending(
                     rec.state = GrantState::Pending;
                     rec.reason = None;
                     rec.approver = None;
+                    rec.caller = None;
+                    rec.requested_ttl_secs = ttl_secs;
                     rec.approved_at = None;
                     rec.consumed_at = None;
                     rec.finalized_at = None;
@@ -241,6 +260,8 @@ pub fn record_pending(
             state: GrantState::Pending,
             reason: None,
             approver: None,
+            caller: None,
+            requested_ttl_secs: ttl_secs,
             created_at: Some(now),
             expires_at: Some(expires),
             approved_at: None,
@@ -285,6 +306,18 @@ pub fn approve(
     reason: Option<&str>,
     grantor: Option<&str>,
 ) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
+    approve_with_caller(config, project_root, request_id, reason, grantor, "human")
+}
+
+/// Approve with an explicit caller (`human` or `agent` for capped self-grant).
+pub fn approve_with_caller(
+    config: &Config,
+    project_root: &Path,
+    request_id: &str,
+    reason: Option<&str>,
+    grantor: Option<&str>,
+    caller: &str,
+) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
     let now = Utc::now();
     let mut record = load_grant(config, project_root, request_id).ok_or_else(|| {
         crate::VeriGuardError::Vault(format!("grant request '{request_id}' not found"))
@@ -323,8 +356,12 @@ pub fn approve(
     record.state = GrantState::Approved;
     record.reason = reason.map(str::to_string);
     record.approver = grantor.map(str::to_string);
+    record.caller = Some(caller.to_string());
     record.approved_at = Some(now);
-    record.expires_at = Some(now + Duration::seconds(config.protection.grant_ttl_secs as i64));
+    let ttl = record
+        .requested_ttl_secs
+        .unwrap_or(config.protection.grant_ttl_secs);
+    record.expires_at = Some(now + Duration::seconds(ttl as i64));
     write_grant(config, project_root, &record).map_err(|e| {
         crate::VeriGuardError::Vault(format!("failed to persist approved grant: {e}"))
     })?;
@@ -343,6 +380,7 @@ pub fn approve(
                 "tool": record.tool,
                 "approver": record.approver,
                 "reason": record.reason,
+                "caller": caller,
                 "source": grantor_source_label(grantor),
                 "expires_at": record.expires_at.map(|t| t.to_rfc3339()),
             }),
@@ -494,6 +532,68 @@ pub fn revoke(
         ),
     );
     Ok(record)
+}
+
+/// Load one grant record (strict id shape validation).
+pub fn get(config: &Config, project_root: &Path, request_id: &str) -> Option<GrantRecord> {
+    load_grant(config, project_root, request_id)
+}
+
+/// Pending grants only, newest first.
+pub fn pending(config: &Config, project_root: &Path) -> Vec<GrantRecord> {
+    list(config, project_root)
+        .into_iter()
+        .filter(|record| record.state == GrantState::Pending)
+        .collect()
+}
+
+/// Count self-approved (`caller=agent`) grants for one session.
+pub fn self_grant_count(config: &Config, project_root: &Path, session_id: &str) -> usize {
+    list(config, project_root)
+        .into_iter()
+        .filter(|record| {
+            record.caller.as_deref() == Some("agent")
+                && record.session_id.as_deref() == Some(session_id)
+                && matches!(
+                    record.state,
+                    GrantState::Approved
+                        | GrantState::Consumed
+                        | GrantState::ConsumedNoEffect
+                        | GrantState::Finalized
+                )
+        })
+        .count()
+}
+
+/// Path of the human approval token inside the project vault.
+pub fn approve_token_path(config: &Config, project_root: &Path) -> PathBuf {
+    vault::project_vault_dir(config, project_root).join("approve.token")
+}
+
+/// Constant-time comparison of a candidate token against the vault token file.
+/// Missing/unreadable/empty token files deny (fail-closed).
+pub fn valid_approve_token(config: &Config, project_root: &Path, candidate: Option<&str>) -> bool {
+    let Some(candidate) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let path = approve_token_path(config, project_root);
+    let Ok(stored) = fs::read_to_string(&path) else {
+        return false;
+    };
+    let stored = stored.trim();
+    if stored.is_empty() {
+        return false;
+    }
+    let a = candidate.as_bytes();
+    let b = stored.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// List all grant records for a project, newest first.

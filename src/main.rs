@@ -1,7 +1,8 @@
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use veriguard::config::Config;
 use veriguard::protocol::{HookDecision, HookPayload};
 use veriguard::ui_server::{self, UiServerOptions};
@@ -12,6 +13,9 @@ use veriguard::{
 /// Global fail-closed state. Defaults to `true` before configuration is loaded
 /// so any startup, CLI, config, or panic failure deterministically exits with 2.
 static FAIL_CLOSED: AtomicBool = AtomicBool::new(true);
+
+/// Non-fatal CLI outcomes (e.g. pending_human = 3) that are not hook decisions.
+static CLI_EXIT_OVERRIDE: AtomicI32 = AtomicI32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
@@ -79,19 +83,38 @@ enum Commands {
     /// Hook: ML lint + grant finalize + baseline update (stdin Hook JSON; writes vault/baseline)
     PostTool,
 
-    /// Human: approve one pending single-shot release (content-hash verified; writes grant + audit)
+    /// Human: approve one pending single-shot release (TTY or approval token required)
     Approve {
-        /// 16-hex request id from the block diagnostic (or shown in `veriguard ui`)
-        request_id: String,
+        /// 16-hex request id (use `-`/omit for the interactive picker)
+        #[arg(allow_hyphen_values = true)]
+        request_id: Option<String>,
+        /// Approve the newest pending request
+        #[arg(long)]
+        last: bool,
+        /// Approve the N-th pending request (1-based, newest first)
+        #[arg(long)]
+        index: Option<usize>,
+        /// Print path/rule/tier/tool/expires/old_sha without changing state
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip the interactive confirmation prompt (still requires TTY or token)
+        #[arg(long)]
+        yes: bool,
         /// Why the release is being approved (recorded in the audit log)
         #[arg(long)]
         reason: Option<String>,
-        /// Free-form approver identity recorded in the audit log
+        /// Free-form approver identity (defaults to VERIGUARD_APPROVER)
         #[arg(long)]
         grantor: Option<String>,
+        /// Human approval token (defaults to VERIGUARD_APPROVE_TOKEN)
+        #[arg(long)]
+        approve_token: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
-    /// Human: list or revoke single-shot release grants (revoke writes the grant record)
+    /// Human/agent: list, request, wait for, watch, or revoke release grants
     Grants {
         #[command(subcommand)]
         action: Option<GrantsAction>,
@@ -107,8 +130,11 @@ enum Commands {
         apply: bool,
     },
 
-    /// Show protection tiers, delegated guards, pending grants, and recent audit events (--json)
+    /// Show protection tiers, delegated guards, pending grants, and recent audit events
     Status {
+        /// Include copyable pending-request approve commands
+        #[arg(long)]
+        pending: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -140,20 +166,81 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Print shell completion scripts (pending request ids are completed dynamically)
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum GrantsAction {
     /// List grant records (default)
     List {
+        /// Only pending requests
+        #[arg(long)]
+        pending: bool,
         /// Maximum number of entries to display
         #[arg(long)]
         limit: Option<usize>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
-    /// Revoke a pending or approved grant
+    /// Revoke a pending or approved grant (TTY or approval token required)
     Revoke {
-        /// Request id to revoke
+        /// Request id (omit/`-` to pick interactively, or use --last)
+        #[arg(allow_hyphen_values = true)]
+        request_id: Option<String>,
+        /// Revoke the newest pending request
+        #[arg(long)]
+        last: bool,
+        /// Human approval token (defaults to VERIGUARD_APPROVE_TOKEN)
+        #[arg(long)]
+        approve_token: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask for a temporary release (self-approved only when explicitly capped/allowed)
+    Request {
+        /// Target path (project-relative or absolute)
+        #[arg(long)]
+        path: String,
+        /// Requested TTL in seconds (30..=86400)
+        #[arg(long)]
+        ttl: Option<u64>,
+        /// Number of uses requested (only 1 is currently supported)
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// Why the release is needed (recorded in the audit log)
+        #[arg(long)]
+        reason: Option<String>,
+        /// Agent session id used for the self-grant cap
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait for a request to be approved by a human
+    Wait {
+        /// 16-hex request id
         request_id: String,
+        /// Maximum wait in seconds (default 120)
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Watch pending requests (Ctrl+C to stop)
+    Watch {
+        /// Poll interval in seconds (default 2)
+        #[arg(long)]
+        interval: Option<u64>,
     },
 }
 
@@ -261,7 +348,10 @@ fn run_entrypoint() -> i32 {
         );
     }
 
-    match execute(cli) {
+    let result = execute(cli);
+    let override_code = CLI_EXIT_OVERRIDE.swap(0, Ordering::SeqCst);
+    match result {
+        Ok(_) if override_code == 2 || override_code == 3 => override_code,
         Ok(decision) => match decision {
             HookDecision::Allow => 0,
             HookDecision::Warn(msg) => {
@@ -312,7 +402,53 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::Vault { .. } => "vault",
         Commands::Ui { .. } => "ui",
         Commands::Help { .. } => "help",
+        Commands::Completions { .. } => "completions",
     }
+}
+
+fn print_pending_completion_hint(shell: clap_complete::Shell) {
+    let snippet = match shell {
+        clap_complete::Shell::Bash => {
+            r#"
+# Pending request ids for `veriguard approve` / `veriguard grants revoke`:
+_veriguard_pending_ids() {
+  veriguard grants list --pending --json 2>/dev/null \
+    | grep -oE '"request_id"[[:space:]]*:[[:space:]]*"[0-9a-f]{16}"' \
+    | sed -E 's/.*"([0-9a-f]{16})".*/\1/'
+}
+"#
+        }
+        clap_complete::Shell::Zsh => {
+            r#"
+# Pending request ids:
+_veriguard_pending_ids() {
+  veriguard grants list --pending --json 2>/dev/null \
+    | grep -oE '"request_id"[[:space:]]*:[[:space:]]*"[0-9a-f]{16}"' \
+    | sed -E 's/.*"([0-9a-f]{16})".*/\1/'
+}
+"#
+        }
+        clap_complete::Shell::Fish => {
+            r#"
+# Pending request ids:
+function __veriguard_pending_ids
+  veriguard grants list --pending --json 2>/dev/null \
+    | string match -r '"request_id"\s*:\s*"[0-9a-f]{16}"' \
+    | string replace -r '.*"([0-9a-f]{16})".*' '$1'
+end
+"#
+        }
+        clap_complete::Shell::PowerShell => {
+            r#"
+# Pending request ids:
+function Get-VeriGuardPendingIds {
+  veriguard grants list --pending --json | ConvertFrom-Json | ForEach-Object { $_.request_id }
+}
+"#
+        }
+        _ => "",
+    };
+    println!("{snippet}");
 }
 
 /// Machine-readable CLI contract for agents and scripts (`veriguard help --json`).
@@ -338,18 +474,33 @@ fn help_schema() -> Value {
                 "examples": examples,
             })
         };
+    let command_codes =
+        |name: &str, supports_json: bool, codes: Vec<u16>, summary: &str, examples: Vec<&str>| {
+            json!({
+                "name": name,
+                "stdin": false,
+                "json": supports_json,
+                "exit_codes": codes,
+                "summary": summary,
+                "examples": examples,
+            })
+        };
 
     json!({
         "name": "veriguard",
         "version": env!("CARGO_PKG_VERSION"),
         "exit_codes": {
-            "0": "allow or warn (warnings go to stderr)",
-            "2": "deterministic block, or fail-closed error (never 1)"
+            "0": "allow or warn (warnings go to stderr); grants request approved",
+            "2": "deterministic block, denied request, or fail-closed error (never 1)",
+            "3": "grants request/grants wait pending human approval"
         },
         "notes": [
             "Hook subcommands read one Hook JSON object from stdin.",
             "--format antigravity only changes hook subcommands; other commands ignore it with a warning.",
             "On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line; if present give that id to a human (never self-approve). A sealed path (完全封死) has no approve line and no request id: ask the user to change veriguard.toml. delegated/audit tiers do not block.",
+            "`approve` and `grants revoke` require an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN; bash_guard blocks shell execution of both. The token file path is printed by `veriguard status` and is never included in block stderr.",
+            "`grants request` exits 0 (approved), 3 (pending_human), or 2 (denied). Agent self-approval is off by default; capped mode requires agent_self_grant=\"capped\" and a rule with allow_agent_self_grant=true. The mandatory floor, eval/tests/benchmarks, .claude/.codex/.git, veriguard.toml, and locked_grant_mode=disabled can never be self-granted.",
+            "Use `veriguard grants list --pending --json`, `veriguard approve --last --dry-run`, `veriguard grants wait <id>`, and `veriguard completions <shell>` for CLI-first approval. Pending request ids are also available via the completion helper.",
             "The CLI name is `veriguard`; there is no `vg` alias."
         ],
         "commands": [
@@ -358,16 +509,20 @@ fn help_schema() -> Value {
             hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
             hook("post-tool", "Run ML lint, finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json"]),
             hook("audit-intent", "Run the cross-model contract audit on Stop.", vec!["veriguard audit-intent < stop.json"]),
-            command("approve", false, false, "Human-only single-shot approval (content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\""]),
-            command("grants list", false, false, "List single-shot grant records.", vec!["veriguard grants list --limit 10"]),
-            command("grants revoke", false, false, "Revoke a pending or approved grant record.", vec!["veriguard grants revoke <request_id>"]),
+            command_codes("approve", true, vec![0, 2, 3], "Human-only single-shot approval (TTY/token gate; content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\"", "veriguard approve --last --dry-run --json", "veriguard approve --index 1 --yes --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
+            command("grants list", false, true, "List grant records (--pending/--limit/--json).", vec!["veriguard grants list --pending --json", "veriguard grants list --limit 10"]),
+            command_codes("grants request", true, vec![0, 2, 3], "Ask for a temporary release; self-approves only when agent_self_grant=capped and the rule opts in.", vec!["veriguard grants request --path eval/metrics.py --ttl 300 --uses 1 --reason \"fix metric\" --session-id abc --json"]),
+            command_codes("grants revoke", true, vec![0, 2], "Revoke a grant (TTY/token gate).", vec!["veriguard grants revoke <request_id> --json", "veriguard grants revoke --last --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
+            command_codes("grants wait", true, vec![0, 2, 3], "Wait for a human to approve a request (3 = still pending/timeout).", vec!["veriguard grants wait <request_id> --timeout 120 --json"]),
+            command("grants watch", false, false, "Watch pending requests (Ctrl+C to stop).", vec!["veriguard grants watch --interval 2"]),
             command("scan", false, true, "Suggest tiered protection rules; --apply writes veriguard.toml.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply"]),
-            command("status", false, true, "Show protection tiers, pending grants, and the audit tail.", vec!["veriguard status --json"]),
+            command("status", false, true, "Show protection tiers, pending grants, self-grant counts, and the audit tail.", vec!["veriguard status --json", "veriguard status --pending"]),
             command("vault log", false, true, "Show snapshots plus snapshot/CAS disk usage.", vec!["veriguard vault log --limit 20 --json"]),
             command("vault prune", false, true, "Apply snapshot retention and garbage-collect unreferenced CAS objects.", vec!["veriguard vault prune --keep-snapshots 100 --dry-run", "veriguard vault prune --json"]),
             command("vault restore", false, false, "Restore a snapshot byte-for-byte.", vec!["veriguard vault restore <snapshot_id>"]),
             command("ui", false, false, "Launch the local Web UI.", vec!["veriguard ui --no-open"]),
             command("help", false, true, "Print human help or this machine-readable schema.", vec!["veriguard help --json"]),
+            command("completions", false, false, "Print shell completions; helper snippets complete pending request ids.", vec!["veriguard completions bash", "veriguard completions zsh", "veriguard completions fish", "veriguard completions powershell"]),
         ],
     })
 }
@@ -488,7 +643,8 @@ fn run_antigravity(cli: Cli) -> i32 {
         | Commands::Grants { .. }
         | Commands::Scan { .. }
         | Commands::Status { .. }
-        | Commands::Help { .. } => Ok(HookDecision::Allow),
+        | Commands::Help { .. }
+        | Commands::Completions { .. } => Ok(HookDecision::Allow),
     };
 
     match result {
@@ -550,7 +706,8 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
         | Commands::Grants { .. }
         | Commands::Scan { .. }
         | Commands::Status { .. }
-        | Commands::Help { .. } => {
+        | Commands::Help { .. }
+        | Commands::Completions { .. } => {
             json!({})
         }
     };
@@ -587,7 +744,8 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
         | Commands::Grants { .. }
         | Commands::Scan { .. }
         | Commands::Status { .. }
-        | Commands::Help { .. } => json!({}),
+        | Commands::Help { .. }
+        | Commands::Completions { .. } => json!({}),
     };
     println!("{out}");
 }
@@ -704,10 +862,15 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         if *json_flag {
             println!("{}", serde_json::to_string_pretty(&help_schema())?);
         } else {
-            use clap::CommandFactory;
             Cli::command().print_help()?;
             println!();
         }
+        return Ok(HookDecision::Allow);
+    }
+    if let Commands::Completions { shell } = &cli.command {
+        let mut command = Cli::command();
+        clap_complete::generate(*shell, &mut command, "veriguard", &mut std::io::stdout());
+        print_pending_completion_hint(*shell);
         return Ok(HookDecision::Allow);
     }
 
@@ -776,15 +939,27 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         }
         Commands::Approve {
             request_id,
+            last,
+            index,
+            dry_run,
+            yes,
             reason,
             grantor,
+            approve_token,
+            json: json_flag,
         } => {
             run_approve(
                 &config,
                 &project_root,
-                &request_id,
+                request_id.as_deref(),
+                last,
+                index,
+                dry_run,
+                yes,
                 reason.as_deref(),
                 grantor.as_deref(),
+                approve_token.as_deref(),
+                json_flag,
             )?;
             Ok(HookDecision::Allow)
         }
@@ -803,8 +978,11 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             run_scan(&config, &project_root, &config_path, json_flag, apply)?;
             Ok(HookDecision::Allow)
         }
-        Commands::Status { json: json_flag } => {
-            run_status(&config, &project_root, json_flag)?;
+        Commands::Status {
+            pending,
+            json: json_flag,
+        } => {
+            run_status(&config, &project_root, json_flag, pending)?;
             Ok(HookDecision::Allow)
         }
         Commands::AuditIntent => {
@@ -844,7 +1022,9 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             Ok(HookDecision::Allow)
         }
         Commands::Ui { .. } => unreachable!("handled prior to Config::load"),
-        Commands::Help { .. } => unreachable!("handled prior to Config::load"),
+        Commands::Help { .. } | Commands::Completions { .. } => {
+            unreachable!("handled prior to Config::load")
+        }
     }
 }
 
@@ -858,26 +1038,545 @@ fn maybe_alert(config: &Config, title: &str, decision: &HookDecision) {
     }
 }
 
+fn approval_token_arg(cli: Option<&str>) -> Option<String> {
+    cli.map(str::to_string)
+        .or_else(|| std::env::var("VERIGUARD_APPROVE_TOKEN").ok())
+}
+
+fn require_human_gate(
+    config: &Config,
+    project_root: &std::path::Path,
+    cli_token: Option<&str>,
+) -> Result<()> {
+    if std::io::stdin().is_terminal() {
+        return Ok(());
+    }
+    let token = approval_token_arg(cli_token);
+    if grants::valid_approve_token(config, project_root, token.as_deref()) {
+        return Ok(());
+    }
+    Err(veriguard::VeriGuardError::Config(format!(
+        "approval requires an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN \
+         (token file: {}); failing closed",
+        grants::approve_token_path(config, project_root).display()
+    )))
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+fn select_pending_grant(
+    config: &Config,
+    project_root: &std::path::Path,
+    request_id: Option<&str>,
+    last: bool,
+    index: Option<usize>,
+) -> Result<grants::GrantRecord> {
+    if last && index.is_some() {
+        return Err(veriguard::VeriGuardError::Config(
+            "--last and --index are mutually exclusive".to_string(),
+        ));
+    }
+    if let Some(id) = request_id.filter(|id| *id != "-") {
+        return grants::get(config, project_root, id).ok_or_else(|| {
+            veriguard::VeriGuardError::Vault(format!("grant request '{id}' not found"))
+        });
+    }
+    let pending = grants::pending(config, project_root);
+    if last {
+        return pending.into_iter().next().ok_or_else(|| {
+            veriguard::VeriGuardError::Vault("no pending release requests".to_string())
+        });
+    }
+    if let Some(n) = index {
+        return pending.into_iter().nth(n.saturating_sub(1)).ok_or_else(|| {
+            veriguard::VeriGuardError::Vault(format!("pending request index {n} out of range"))
+        });
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(veriguard::VeriGuardError::Config(
+            "non-interactive approve requires an id, --last, or --index (use `veriguard grants \
+             list --pending --json` to discover ids)"
+                .to_string(),
+        ));
+    }
+    if pending.is_empty() {
+        return Err(veriguard::VeriGuardError::Vault(
+            "no pending release requests".to_string(),
+        ));
+    }
+    println!("待核准的放行請求（新→舊）：");
+    for (i, record) in pending.iter().enumerate() {
+        println!(
+            "  {}. {id}  {path}  tier={tier}",
+            i + 1,
+            id = record.request_id,
+            path = if record.rel_path.is_empty() {
+                record.path.as_str()
+            } else {
+                record.rel_path.as_str()
+            },
+            tier = record.tier,
+        );
+    }
+    let answer = prompt_line("輸入編號（空白取消）: ")?;
+    let n: usize = answer
+        .parse()
+        .map_err(|_| veriguard::VeriGuardError::Config(format!("invalid selection '{answer}'")))?;
+    pending
+        .into_iter()
+        .nth(n.saturating_sub(1))
+        .ok_or_else(|| veriguard::VeriGuardError::Vault(format!("selection {n} out of range")))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_approve(
     config: &Config,
     project_root: &std::path::Path,
-    request_id: &str,
+    request_id: Option<&str>,
+    last: bool,
+    index: Option<usize>,
+    dry_run: bool,
+    yes: bool,
     reason: Option<&str>,
     grantor: Option<&str>,
+    approve_token: Option<&str>,
+    json_flag: bool,
 ) -> Result<()> {
-    let record = grants::approve(config, project_root, request_id, reason, grantor)?;
-    let expires = record
-        .expires_at
-        .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-        .unwrap_or_default();
-    println!(
-        "已核准單次放行 {id}\n  檔案: {path}\n  級別: {tier}（規則: {rule}）\n  有效至: {expires}\n下一次代理重試完全相同的修改時將自動放行；完成後自動更新基準。",
-        id = record.request_id,
-        path = if record.rel_path.is_empty() { record.path.as_str() } else { record.rel_path.as_str() },
-        tier = record.tier,
-        rule = record.rule,
-    );
+    if !dry_run {
+        require_human_gate(config, project_root, approve_token)?;
+    }
+    let record = select_pending_grant(config, project_root, request_id, last, index)?;
+    if dry_run {
+        let payload = json!({
+            "ok": true,
+            "dry_run": true,
+            "request_id": record.request_id,
+            "path": record.path,
+            "rel_path": record.rel_path,
+            "rule": record.rule,
+            "tier": record.tier,
+            "tool": record.tool,
+            "expires_at": record.expires_at,
+            "old_sha256": record.old_sha256,
+        });
+        if json_flag {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        } else {
+            println!(
+                "（dry-run，不改狀態）\n  ID: {}\n  檔案: {}\n  規則: {}\n  級別: {}\n  工具: {}\n  有效至: {}\n  修改前 SHA-256: {}",
+                record.request_id,
+                if record.rel_path.is_empty() { record.path.as_str() } else { record.rel_path.as_str() },
+                record.rule,
+                record.tier,
+                record.tool,
+                record.expires_at.map(|t| t.to_rfc3339()).unwrap_or_default(),
+                record.old_sha256.clone().unwrap_or_else(|| "（檔案不存在）".to_string()),
+            );
+        }
+        return Ok(());
+    }
+    if std::io::stdin().is_terminal() && !yes {
+        let answer = prompt_line(&format!(
+            "核准 {}（{}）？[y/N]: ",
+            record.request_id,
+            if record.rel_path.is_empty() {
+                record.path.as_str()
+            } else {
+                record.rel_path.as_str()
+            }
+        ))?;
+        if !matches!(answer.as_str(), "y" | "Y" | "yes" | "YES") {
+            return Err(veriguard::VeriGuardError::Config(
+                "approval cancelled".to_string(),
+            ));
+        }
+    }
+    let grantor = grantor
+        .map(str::to_string)
+        .or_else(|| std::env::var("VERIGUARD_APPROVER").ok());
+    let approved = grants::approve(
+        config,
+        project_root,
+        &record.request_id,
+        reason,
+        grantor.as_deref(),
+    )?;
+    if json_flag {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "request_id": approved.request_id,
+                "path": approved.path,
+                "rel_path": approved.rel_path,
+                "rule": approved.rule,
+                "tier": approved.tier,
+                "tool": approved.tool,
+                "expires_at": approved.expires_at,
+                "approver": approved.approver,
+            }))?
+        );
+    } else {
+        println!(
+            "已核准單次放行 {id}\n  檔案: {path}\n  級別: {tier}（規則: {rule}）\n  有效至: {expires}\n下一次代理重試完全相同的修改時將自動放行；完成後自動更新基準。",
+            id = approved.request_id,
+            path = if approved.rel_path.is_empty() { approved.path.as_str() } else { approved.rel_path.as_str() },
+            tier = approved.tier,
+            rule = approved.rule,
+            expires = approved.expires_at.map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_default(),
+        );
+    }
     Ok(())
+}
+
+fn print_pending_or_denied(
+    json_flag: bool,
+    status: &str,
+    payload: Value,
+    exit_code: i32,
+) -> Result<()> {
+    if json_flag {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        CLI_EXIT_OVERRIDE.store(exit_code, Ordering::SeqCst);
+        return Ok(());
+    }
+    if exit_code == 3 {
+        println!(
+            "狀態: pending_human（等待人工核准）\n  ID: {}\n  檔案: {}\n  下一步: 請人類執行 veriguard approve {} --reason \"...\"",
+            payload["request_id"].as_str().unwrap_or(""),
+            payload["rel_path"].as_str().unwrap_or(""),
+            payload["request_id"].as_str().unwrap_or(""),
+        );
+        CLI_EXIT_OVERRIDE.store(3, Ordering::SeqCst);
+        return Ok(());
+    }
+    Err(veriguard::VeriGuardError::Config(format!(
+        "request denied: {status}"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+// The request fields mirror the CLI flags; grouping them into a struct would
+// only duplicate the clap definitions without improving readability.
+fn run_grant_request(
+    config: &Config,
+    project_root: &std::path::Path,
+    path: &str,
+    ttl: Option<u64>,
+    uses: u32,
+    reason: Option<&str>,
+    session_id: Option<&str>,
+    json_flag: bool,
+) -> Result<()> {
+    let deny = |message: String| -> Result<()> {
+        let payload = json!({"status": "denied", "message": message});
+        if json_flag {
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            CLI_EXIT_OVERRIDE.store(2, Ordering::SeqCst);
+            Ok(())
+        } else {
+            Err(veriguard::VeriGuardError::Config(message))
+        }
+    };
+    if uses != 1 {
+        return deny("multi-use grants are not supported yet; use --uses 1".to_string());
+    }
+    let ttl = ttl.unwrap_or(config.protection.grant_ttl_secs);
+    if !(30..=86_400).contains(&ttl) {
+        return deny("--ttl must be between 30 and 86400 seconds".to_string());
+    }
+    let raw = std::path::PathBuf::from(path);
+    let absolute = if raw.is_absolute() {
+        raw
+    } else {
+        project_root.join(raw)
+    };
+    let resolved = policy::normalize_lexical(&absolute);
+    let rel = policy::project_relative_path(project_root, &resolved).unwrap_or_default();
+    if rel.is_empty() {
+        return deny("self-grant requests must target a path inside the project".to_string());
+    }
+    let matcher = policy::ImmutableMatcher::new(config, project_root)?;
+    let matched = matcher.match_protection(&resolved.to_string_lossy());
+    let Some((pattern, entry)) = matched else {
+        return deny("path is not protected; no release is needed".to_string());
+    };
+    if !entry.blocking() {
+        return deny(format!(
+            "path is tier '{}' (not blocked); no release is needed",
+            entry.tier_label()
+        ));
+    }
+    if entry.source == "mandatory floor" {
+        return deny("mandatory floor paths can never be agent self-granted".to_string());
+    }
+    let first = rel.split('/').next().unwrap_or("");
+    if matches!(
+        first,
+        "eval"
+            | "evals"
+            | "tests"
+            | "test"
+            | "benchmarks"
+            | "benchmark"
+            | ".claude"
+            | ".codex"
+            | ".git"
+    ) || rel == "veriguard.toml"
+    {
+        return deny(format!(
+            "path '{rel}' is permanently excluded from agent self-grants"
+        ));
+    }
+    if config.protection.locked_grant_mode == veriguard::config::LockedGrantMode::Disabled {
+        return deny("locked_grant_mode = \"disabled\" forbids all grants".to_string());
+    }
+    if !entry.allow_single_grant {
+        return deny("this rule sets allow_single_grant = false".to_string());
+    }
+    let resolved_str = resolved.to_string_lossy().to_string();
+    let old_sha = grants::current_file_sha(&resolved_str);
+    let session = session_id
+        .map(str::to_string)
+        .or_else(|| std::env::var("VERIGUARD_SESSION_ID").ok())
+        .unwrap_or_else(|| "cli".to_string());
+    let request = grants::PendingRequest {
+        rel_path: &rel,
+        resolved_path: &resolved_str,
+        rule: &pattern,
+        tier: entry.tier_label(),
+        tool: "agent-request",
+        old_sha256: old_sha.as_deref(),
+        session_id: Some(&session),
+    };
+    let Some(record) = grants::record_pending_with_ttl(config, project_root, &request, Some(ttl))
+    else {
+        return Err(veriguard::VeriGuardError::Vault(
+            "failed to record the pending request".to_string(),
+        ));
+    };
+    let pending_payload = |reason: &str, record: &grants::GrantRecord| {
+        json!({
+            "status": "pending_human",
+            "message": reason,
+            "request_id": record.request_id,
+            "path": record.path,
+            "rel_path": record.rel_path,
+            "rule": record.rule,
+            "tier": record.tier,
+            "expires_at": record.expires_at,
+        })
+    };
+    if config.protection.agent_self_grant != veriguard::config::AgentSelfGrant::Capped {
+        return print_pending_or_denied(
+            json_flag,
+            "agent_self_grant is off",
+            pending_payload("agent_self_grant is off; a human must approve", &record),
+            3,
+        );
+    }
+    if !entry.allow_agent_self_grant {
+        return print_pending_or_denied(
+            json_flag,
+            "rule disallows agent self-grant",
+            pending_payload("rule sets allow_agent_self_grant = false", &record),
+            3,
+        );
+    }
+    let max = config.protection.max_self_grants_per_session;
+    let used = grants::self_grant_count(config, project_root, &session);
+    if max == 0 || used as u64 >= max {
+        return print_pending_or_denied(
+            json_flag,
+            "self-grant cap reached",
+            pending_payload("session self-grant cap reached", &record),
+            3,
+        );
+    }
+    let approved = grants::approve_with_caller(
+        config,
+        project_root,
+        &record.request_id,
+        reason,
+        Some("agent:self"),
+        "agent",
+    )?;
+    auditlog::try_append_event(
+        config,
+        project_root,
+        auditlog::make_event(
+            "agent_self_grant",
+            json!({
+                "request_id": approved.request_id,
+                "path": approved.path,
+                "rel_path": approved.rel_path,
+                "session_id": session,
+                "caller": "agent",
+                "uses": 1,
+                "session_count": used + 1,
+                "cap": max,
+            }),
+        ),
+    );
+    notify::send_desktop_alert(
+        config.general.desktop_alert,
+        "VeriGuard: Agent self-grant",
+        &format!(
+            "agent self-approved {} for {} (session {}, {}/{})",
+            approved.request_id,
+            if approved.rel_path.is_empty() {
+                approved.path.as_str()
+            } else {
+                approved.rel_path.as_str()
+            },
+            session,
+            used + 1,
+            max
+        ),
+    );
+    if json_flag {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "approved",
+                "request_id": approved.request_id,
+                "path": approved.path,
+                "rel_path": approved.rel_path,
+                "tier": approved.tier,
+                "rule": approved.rule,
+                "expires_at": approved.expires_at,
+                "uses": 1,
+                "session_id": session,
+                "session_self_grants": used + 1,
+                "max_self_grants_per_session": max,
+            }))?
+        );
+    } else {
+        println!(
+            "已自助核准 {id}（session {session}，本 session 第 {count}/{max} 次）\n  檔案: {path}\n  有效至: {expires}",
+            id = approved.request_id,
+            path = if approved.rel_path.is_empty() { approved.path.as_str() } else { approved.rel_path.as_str() },
+            expires = approved.expires_at.map(|t| t.to_rfc3339()).unwrap_or_default(),
+            count = used + 1,
+        );
+    }
+    Ok(())
+}
+
+fn run_grants_wait(
+    config: &Config,
+    project_root: &std::path::Path,
+    request_id: &str,
+    timeout: Option<u64>,
+    json_flag: bool,
+) -> Result<()> {
+    let timeout = timeout.unwrap_or(120).clamp(1, 3600);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    loop {
+        let record = grants::get(config, project_root, request_id).ok_or_else(|| {
+            veriguard::VeriGuardError::Vault(format!("grant request '{request_id}' not found"))
+        })?;
+        match record.state {
+            grants::GrantState::Approved
+            | grants::GrantState::Consumed
+            | grants::GrantState::ConsumedNoEffect
+            | grants::GrantState::Finalized => {
+                if json_flag {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "approved",
+                            "request_id": record.request_id,
+                            "state": record.state,
+                            "expires_at": record.expires_at,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "request {} is {}",
+                        record.request_id,
+                        format_state(record.state)
+                    );
+                }
+                return Ok(());
+            }
+            grants::GrantState::Rejected | grants::GrantState::Expired => {
+                let payload = json!({
+                    "status": "denied",
+                    "request_id": record.request_id,
+                    "state": record.state,
+                });
+                if json_flag {
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                    CLI_EXIT_OVERRIDE.store(2, Ordering::SeqCst);
+                    return Ok(());
+                }
+                return Err(veriguard::VeriGuardError::Vault(format!(
+                    "request '{}' is {}",
+                    record.request_id,
+                    format_state(record.state)
+                )));
+            }
+            grants::GrantState::Pending => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            let payload = json!({
+                "status": "pending_human",
+                "request_id": request_id,
+                "timeout_secs": timeout,
+            });
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                CLI_EXIT_OVERRIDE.store(3, Ordering::SeqCst);
+                return Ok(());
+            }
+            println!("等待逾時：request {request_id} 仍待人工核准。");
+            CLI_EXIT_OVERRIDE.store(3, Ordering::SeqCst);
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
+fn run_grants_watch(
+    config: &Config,
+    project_root: &std::path::Path,
+    interval: Option<u64>,
+) -> Result<()> {
+    let interval = interval.unwrap_or(2).clamp(1, 300);
+    loop {
+        grants::expire_stale(config, project_root);
+        let pending = grants::pending(config, project_root);
+        println!(
+            "{}  pending={}",
+            chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+            pending.len()
+        );
+        for record in &pending {
+            println!(
+                "  {id}  {path}  tier={tier}  expires={expires}",
+                id = record.request_id,
+                path = if record.rel_path.is_empty() {
+                    record.path.as_str()
+                } else {
+                    record.rel_path.as_str()
+                },
+                tier = record.tier,
+                expires = record
+                    .expires_at
+                    .map(|t| t.to_rfc3339())
+                    .unwrap_or_default(),
+            );
+        }
+        std::io::stdout().flush()?;
+        std::thread::sleep(std::time::Duration::from_secs(interval));
+    }
 }
 
 fn run_grants(
@@ -887,46 +1586,140 @@ fn run_grants(
 ) -> Result<()> {
     grants::expire_stale(config, project_root);
     match action {
-        Some(GrantsAction::Revoke { request_id }) => {
-            let record = grants::revoke(config, project_root, &request_id)?;
-            println!("已撤銷放行請求 {}: {}", record.request_id, record.path);
-        }
-        other => {
-            let limit = match other {
-                Some(GrantsAction::List { limit }) => limit,
-                _ => None,
+        Some(GrantsAction::Revoke {
+            request_id,
+            last,
+            approve_token,
+            json: json_flag,
+        }) => {
+            require_human_gate(config, project_root, approve_token.as_deref())?;
+            let record = if let Some(id) = request_id.filter(|id| id != "-") {
+                grants::get(config, project_root, &id).ok_or_else(|| {
+                    veriguard::VeriGuardError::Vault(format!("grant request '{id}' not found"))
+                })?
+            } else if last {
+                grants::list(config, project_root)
+                    .into_iter()
+                    .find(|r| r.state == grants::GrantState::Pending)
+                    .ok_or_else(|| {
+                        veriguard::VeriGuardError::Vault("no pending release requests".to_string())
+                    })?
+            } else {
+                return Err(veriguard::VeriGuardError::Config(
+                    "grants revoke requires an id or --last".to_string(),
+                ));
             };
+            let revoked = grants::revoke(config, project_root, &record.request_id)?;
+            if json_flag {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "request_id": revoked.request_id,
+                        "path": revoked.path,
+                        "state": revoked.state,
+                    }))?
+                );
+            } else {
+                println!("已撤銷放行請求 {}: {}", revoked.request_id, revoked.path);
+            }
+        }
+        Some(GrantsAction::Request {
+            path,
+            ttl,
+            uses,
+            reason,
+            session_id,
+            json: json_flag,
+        }) => {
+            run_grant_request(
+                config,
+                project_root,
+                &path,
+                ttl,
+                uses,
+                reason.as_deref(),
+                session_id.as_deref(),
+                json_flag,
+            )?;
+        }
+        Some(GrantsAction::Wait {
+            request_id,
+            timeout,
+            json: json_flag,
+        }) => {
+            run_grants_wait(config, project_root, &request_id, timeout, json_flag)?;
+        }
+        Some(GrantsAction::Watch { interval }) => {
+            run_grants_watch(config, project_root, interval)?;
+        }
+        Some(GrantsAction::List {
+            pending,
+            limit,
+            json: json_flag,
+        }) => {
+            let records = if pending {
+                grants::pending(config, project_root)
+            } else {
+                grants::list(config, project_root)
+            };
+            let max = limit.unwrap_or(records.len());
+            let records: Vec<_> = records.into_iter().take(max).collect();
+            if json_flag {
+                println!("{}", serde_json::to_string_pretty(&records)?);
+            } else if records.is_empty() {
+                println!(
+                    "{}",
+                    if pending {
+                        "目前沒有待核准的放行請求。"
+                    } else {
+                        "目前沒有任何放行請求/紀錄。"
+                    }
+                );
+            } else {
+                println!("放行請求與紀錄（新→舊，前 {} 筆）：", records.len());
+                for record in &records {
+                    println!(
+                        "  [{state}] {id}  tier={tier}  rule={rule}  tool={tool}",
+                        state = format_state(record.state),
+                        id = record.request_id,
+                        tier = record.tier,
+                        rule = record.rule,
+                        tool = record.tool,
+                    );
+                    let display = if record.rel_path.is_empty() {
+                        record.path.clone()
+                    } else {
+                        record.rel_path.clone()
+                    };
+                    println!("      檔案: {display}");
+                    if let Some(ref approver) = record.approver {
+                        println!("      核准人: {approver}");
+                    }
+                    if let Some(ref reason) = record.reason {
+                        println!("      原因: {reason}");
+                    }
+                    if let Some(exp) = record.expires_at {
+                        println!("      有效至: {}", exp.format("%Y-%m-%d %H:%M:%S UTC"));
+                    }
+                }
+            }
+        }
+        None => {
             let records = grants::list(config, project_root);
             if records.is_empty() {
                 println!("目前沒有任何放行請求/紀錄。");
                 return Ok(());
             }
-            let max = limit.unwrap_or(records.len());
-            println!("放行請求與紀錄（新→舊，前 {max} 筆）：");
-            for record in records.iter().take(max) {
+            println!("放行請求與紀錄（新→舊）：");
+            for record in &records {
                 println!(
-                    "  [{state}] {id}  tier={tier}  rule={rule}  tool={tool}",
+                    "  [{state}] {id}  tier={tier}  rule={rule}",
                     state = format_state(record.state),
                     id = record.request_id,
                     tier = record.tier,
                     rule = record.rule,
-                    tool = record.tool,
                 );
-                let display = if record.rel_path.is_empty() {
-                    record.path.clone()
-                } else {
-                    record.rel_path.clone()
-                };
-                println!("      檔案: {display}");
-                if let Some(ref approver) = record.approver {
-                    println!("      核准人: {approver}");
-                }
-                if let Some(ref reason) = record.reason {
-                    println!("      原因: {reason}");
-                }
-                if let Some(exp) = record.expires_at {
-                    println!("      有效至: {}", exp.format("%Y-%m-%d %H:%M:%S UTC"));
-                }
             }
         }
     }
@@ -981,10 +1774,28 @@ fn run_scan(
     Ok(())
 }
 
-fn run_status(config: &Config, project_root: &std::path::Path, json_flag: bool) -> Result<()> {
+#[allow(clippy::too_many_lines)]
+fn run_status(
+    config: &Config,
+    project_root: &std::path::Path,
+    json_flag: bool,
+    pending_only: bool,
+) -> Result<()> {
     grants::expire_stale(config, project_root);
     let matcher = policy::ImmutableMatcher::new(config, project_root)?;
     let grants_list = grants::list(config, project_root);
+    let pending_grants = grants::pending(config, project_root);
+    let mut self_grant_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for record in &grants_list {
+        if record.caller.as_deref() == Some("agent") {
+            let session = record
+                .session_id
+                .clone()
+                .unwrap_or_else(|| "unknown".to_string());
+            *self_grant_counts.entry(session).or_default() += 1;
+        }
+    }
     let audit_tail = auditlog::tail(config, project_root, 10);
 
     if json_flag {
@@ -1006,8 +1817,11 @@ fn run_status(config: &Config, project_root: &std::path::Path, json_flag: bool) 
             "{}",
             serde_json::to_string_pretty(&json!({
                 "project_root": project_root.display().to_string(),
+                "approve_token_path": grants::approve_token_path(config, project_root).display().to_string(),
                 "protection": entries,
                 "grants": grants_list,
+                "pending_grants": pending_grants,
+                "self_grant_counts": self_grant_counts,
                 "audit_tail": audit_tail,
             }))?
         );
@@ -1015,6 +1829,10 @@ fn run_status(config: &Config, project_root: &std::path::Path, json_flag: bool) 
     }
 
     println!("VeriGuard 保護狀態：{}", project_root.display());
+    println!(
+        "人工核准 token 檔：{}",
+        grants::approve_token_path(config, project_root).display()
+    );
     println!("\n保護規則（優先序由上至下）：");
     for entry in matcher.entries() {
         println!(
@@ -1036,6 +1854,13 @@ fn run_status(config: &Config, project_root: &std::path::Path, json_flag: bool) 
         "\n未列出路徑預設: {:?}（none = 僅 Vault 預寫快照，無額外訊息）",
         config.protection.default_tier
     );
+    println!("\nAgent 自助放行次數（caller=agent，依 session）：");
+    if self_grant_counts.is_empty() {
+        println!("  （無）");
+    }
+    for (session, count) in &self_grant_counts {
+        println!("  {session}: {count}");
+    }
     println!("\n放行請求（前 10 筆）：");
     if grants_list.is_empty() {
         println!("  （無）");
@@ -1051,6 +1876,18 @@ fn run_status(config: &Config, project_root: &std::path::Path, json_flag: bool) 
             state = format_state(record.state),
             id = record.request_id,
         );
+    }
+    if pending_only {
+        println!("\n待核准請求（可直接複製）：");
+        if pending_grants.is_empty() {
+            println!("  （無）");
+        }
+        for record in &pending_grants {
+            println!(
+                "  veriguard approve {} --reason \"<why>\"",
+                record.request_id
+            );
+        }
     }
     println!("\n近期稽核事件（前 10 筆）：");
     if audit_tail.is_empty() {

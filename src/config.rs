@@ -49,6 +49,17 @@ pub enum DefaultTier {
     Audit,
 }
 
+/// Agent self-grant policy (`[protection].agent_self_grant`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSelfGrant {
+    /// Agents may request but never self-approve (default).
+    #[default]
+    Off,
+    /// Agents may self-approve a capped number of grants per session.
+    Capped,
+}
+
 /// One protection tier rule: a set of glob patterns sharing a tier.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -57,6 +68,8 @@ pub struct ProtectionRule {
     pub tier: Tier,
     /// `None` inherits the global `locked_grant_mode` default (allowed for locked/confirm).
     pub allow_single_grant: Option<bool>,
+    /// Per-rule opt-in for agent self-grant (only effective with `agent_self_grant = "capped"`).
+    pub allow_agent_self_grant: bool,
     pub note: Option<String>,
 }
 
@@ -66,6 +79,7 @@ impl Default for ProtectionRule {
             paths: Vec::new(),
             tier: Tier::Locked,
             allow_single_grant: None,
+            allow_agent_self_grant: false,
             note: None,
         }
     }
@@ -87,6 +101,10 @@ pub struct ProtectionConfig {
     pub locked_grant_mode: LockedGrantMode,
     pub grant_ttl_secs: u64,
     pub default_tier: DefaultTier,
+    /// Optional capped agent self-grant; `off` by default.
+    pub agent_self_grant: AgentSelfGrant,
+    /// Maximum self-approved grants per agent session when `agent_self_grant = "capped"`.
+    pub max_self_grants_per_session: u64,
     #[serde(default)]
     pub rules: Vec<ProtectionRule>,
     #[serde(default)]
@@ -99,6 +117,8 @@ impl Default for ProtectionConfig {
             locked_grant_mode: LockedGrantMode::Allowed,
             grant_ttl_secs: default_grant_ttl_secs(),
             default_tier: DefaultTier::None,
+            agent_self_grant: AgentSelfGrant::Off,
+            max_self_grants_per_session: default_max_self_grants(),
             rules: Vec::new(),
             delegated: Vec::new(),
         }
@@ -107,6 +127,10 @@ impl Default for ProtectionConfig {
 
 fn default_grant_ttl_secs() -> u64 {
     900
+}
+
+fn default_max_self_grants() -> u64 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -420,6 +444,12 @@ impl Config {
         if self.protection.grant_ttl_secs < 30 || self.protection.grant_ttl_secs > 86_400 {
             errors.push("protection.grant_ttl_secs 必須介於 30 至 86400 秒之間".to_string());
         }
+        if self.protection.max_self_grants_per_session > 1_000 {
+            errors.push(
+                "protection.max_self_grants_per_session 不得超過 1000（0 代表不允許自助）"
+                    .to_string(),
+            );
+        }
         for (idx, rule) in self.protection.rules.iter().enumerate() {
             if rule.paths.iter().all(|p| p.trim().is_empty()) {
                 errors.push(format!("protection.rules[{}].paths 不得為空", idx));
@@ -609,8 +639,38 @@ mod tests {
         assert_eq!(cfg.protection.default_tier, DefaultTier::None);
         assert_eq!(cfg.protection.locked_grant_mode, LockedGrantMode::Allowed);
         assert_eq!(cfg.protection.grant_ttl_secs, 900);
+        assert_eq!(cfg.protection.agent_self_grant, AgentSelfGrant::Off);
+        assert_eq!(cfg.protection.max_self_grants_per_session, 3);
         assert!(cfg.protection.rules.is_empty());
         assert!(cfg.general.audit_log);
+    }
+
+    #[test]
+    fn agent_self_grant_config_parses_capped_and_rule_opt_in() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [protection]
+            agent_self_grant = "capped"
+            max_self_grants_per_session = 7
+
+            [[protection.rules]]
+            paths = ["src/model/**"]
+            tier = "locked"
+            allow_agent_self_grant = true
+            "#,
+        )
+        .expect("parse self-grant config");
+        assert_eq!(cfg.protection.agent_self_grant, AgentSelfGrant::Capped);
+        assert_eq!(cfg.protection.max_self_grants_per_session, 7);
+        assert!(cfg.protection.rules[0].allow_agent_self_grant);
+
+        let mut bad = Config::default();
+        bad.protection.max_self_grants_per_session = 1_001;
+        assert!(bad
+            .validate()
+            .expect_err("cap must be bounded")
+            .iter()
+            .any(|e| e.contains("max_self_grants_per_session")));
     }
 
     #[test]
@@ -635,6 +695,7 @@ mod tests {
             paths: vec!["  ".to_string()],
             tier: Tier::Confirm,
             allow_single_grant: None,
+            allow_agent_self_grant: false,
             note: None,
         });
         let errs = cfg.validate().expect_err("should fail validation");
