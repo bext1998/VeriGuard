@@ -127,12 +127,10 @@ fn evaluate_bash_inner(
         return Ok(HookDecision::Allow);
     }
 
-    // 1. Check configured `blocked_commands` against raw command text first.
-    if let Some(blocked) = check_configured_blocked_commands(ctx.config, trimmed) {
-        return Ok(HookDecision::Block(blocked));
-    }
-
-    // 2. Parse with tree-sitter-bash (fail-closed if parser fails).
+    // Parse with tree-sitter-bash (fail-closed if parser fails). Configured
+    // `blocked_commands` are matched later against parsed shell tokens, never
+    // against raw substrings, so quoted commit messages / search terms cannot
+    // trigger a false block.
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -165,21 +163,70 @@ fn evaluate_bash_inner(
     Ok(HookDecision::Allow)
 }
 
-fn check_configured_blocked_commands(config: &Config, cmd_text: &str) -> Option<String> {
-    let normalized = collapse_whitespace(cmd_text);
+/// Match configured `blocked_commands` as contiguous shell-token sequences.
+///
+/// Matching is token-based (never a raw substring) so `git commit -m "…chmod 777…"`
+/// or `rg "chmod 777"` are not blocked, while `/bin/chmod 777` and
+/// `find . -exec chmod 777 {} \;` still are. The first pattern token is compared
+/// against the command basename, so absolute paths cannot bypass a rule.
+///
+/// `spans` holds the source byte range of each word (same length as `words`);
+/// it is used to report exactly where the match occurred.
+fn check_configured_blocked_commands(
+    config: &Config,
+    words: &[String],
+    spans: &[(usize, usize)],
+) -> Option<String> {
     for blocked in &config.bash_guard.blocked_commands {
-        let pat = blocked.trim();
-        if pat.is_empty() {
+        let pattern: Vec<&str> = blocked.split_whitespace().collect();
+        if pattern.is_empty() {
             continue;
         }
-        let pat_norm = collapse_whitespace(pat);
-        if normalized.contains(&pat_norm) || cmd_text.contains(pat) {
-            return Some(format!(
-                "Blocked high-risk command matching configured rule '{pat}'."
-            ));
+        let Some(start) = find_blocked_token_sequence(words, &pattern) else {
+            continue;
+        };
+        let end = start + pattern.len();
+        let fragment = words[start..end].join(" ");
+        let (byte_start, byte_end) = match (spans.get(start), spans.get(end - 1)) {
+            (Some((start_byte, _)), Some((_, end_byte))) => (*start_byte, *end_byte),
+            _ => (0, 0),
+        };
+        return Some(format!(
+            "Blocked high-risk command: configured rule '{blocked}' matched the token sequence `{fragment}` \
+             at bytes {byte_start}..{byte_end}. Rules match contiguous shell tokens, not substrings."
+        ));
+    }
+    None
+}
+
+/// Return the index where `pattern` first matches a contiguous run of `words`.
+fn find_blocked_token_sequence(words: &[String], pattern: &[&str]) -> Option<usize> {
+    if pattern.is_empty() || words.len() < pattern.len() {
+        return None;
+    }
+    for start in 0..=words.len() - pattern.len() {
+        let matched = pattern.iter().enumerate().all(|(offset, expected)| {
+            let candidate = &words[start + offset];
+            if offset == 0 && is_bare_command_token(expected) {
+                command_basename(candidate) == expected.to_ascii_lowercase()
+            } else {
+                candidate == expected
+            }
+        });
+        if matched {
+            return Some(start);
         }
     }
     None
+}
+
+/// A pattern token that denotes a command name (not a flag/path/glob).
+fn is_bare_command_token(token: &str) -> bool {
+    !token.starts_with('-')
+        && !token.contains('/')
+        && !token.contains('\\')
+        && !token.contains('*')
+        && !token.contains('$')
 }
 
 fn walk_ast(
@@ -359,6 +406,7 @@ fn check_command_node(
     depth: usize,
 ) -> Result<Option<String>> {
     let mut words: Vec<String> = Vec::new();
+    let mut word_spans: Vec<(usize, usize)> = Vec::new();
     let mut cursor = node.walk();
 
     for child in node.children(&mut cursor) {
@@ -376,12 +424,14 @@ fn check_command_node(
             }
             "command_name" => {
                 words.push(resolve_node_text(child, src, env));
+                word_spans.push((child.start_byte(), child.end_byte()));
             }
             _ => {
                 if child.is_named() {
                     let resolved = resolve_node_text(child, src, env);
                     if !resolved.is_empty() {
                         words.push(resolved);
+                        word_spans.push((child.start_byte(), child.end_byte()));
                     }
                 }
             }
@@ -392,10 +442,9 @@ fn check_command_node(
         return Ok(None);
     }
 
-    // Reconstruct expanded command and check configured blocked_commands again
-    // (catches variable-obfuscated blocked commands like `CMD=rm; $CMD -rf /`).
-    let expanded_cmd = words.join(" ");
-    if let Some(blocked) = check_configured_blocked_commands(ctx.config, &expanded_cmd) {
+    // Match configured blocked_commands against the parsed tokens (including
+    // variable-expanded words), never against raw substrings.
+    if let Some(blocked) = check_configured_blocked_commands(ctx.config, &words, &word_spans) {
         return Ok(Some(blocked));
     }
 
@@ -1321,10 +1370,6 @@ fn command_basename(raw: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
 }
 
-fn collapse_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,7 +1385,11 @@ mod tests {
 
     fn eval_cmd(cmd: &str) -> HookDecision {
         let mut cfg = Config::default();
-        cfg.bash_guard.blocked_commands = vec!["rm -rf /".to_string(), "mkfs".to_string()];
+        cfg.bash_guard.blocked_commands = vec![
+            "rm -rf /".to_string(),
+            "mkfs".to_string(),
+            "chmod 777".to_string(),
+        ];
         // Keep unit tests hermetic: no grant/audit side effects outside the test sandbox.
         let tmp = std::env::temp_dir().join(format!(
             "veriguard_bash_test_{}_{}",
@@ -1404,6 +1453,44 @@ mod tests {
         assert!(eval_cmd("rm -rf .git").is_block());
         assert!(eval_cmd("rm -rf eval").is_block());
         assert!(eval_cmd("rm -rf /").is_block());
+    }
+
+    #[test]
+    fn blocked_commands_match_tokens_not_substrings() {
+        // Quoted commit messages / search terms are single shell tokens: they
+        // must not trip a two-token rule like `chmod 777`.
+        assert_eq!(
+            eval_cmd(r#"git commit -m "docs: explain why chmod 777 on /etc is bad""#),
+            HookDecision::Allow
+        );
+        assert_eq!(eval_cmd(r#"rg "chmod 777" docs/"#), HookDecision::Allow);
+        assert_eq!(
+            eval_cmd(r#"echo "rm -rf / is dangerous""#),
+            HookDecision::Allow
+        );
+
+        // Real equivalent forms still block (token sequence + command basename).
+        for cmd in [
+            "chmod   777 /etc/passwd",
+            "chmod 0777 /etc/passwd",
+            "/bin/chmod 777 file",
+            "find . -exec chmod 777 {} \\;",
+        ] {
+            assert!(
+                eval_cmd(cmd).is_block(),
+                "expected token-equivalent blocked command to be rejected: {cmd}"
+            );
+        }
+
+        // Diagnostics name the rule and the matched byte range.
+        match eval_cmd("find . -exec chmod 777 {} \\;") {
+            HookDecision::Block(msg) => {
+                assert!(msg.contains("chmod 777"), "msg={msg}");
+                assert!(msg.contains("bytes "), "msg={msg}");
+                assert!(msg.contains("not substrings"), "msg={msg}");
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
     }
 
     #[test]

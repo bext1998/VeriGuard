@@ -109,7 +109,7 @@ Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier
 | --- | --- | --- |
 | `block_force_git` | `true` | Block `git push -f`, `reset --hard`, `checkout --`, `clean -f`. |
 | `block_inline_interpreters_on_immutable` | `true` | Run inline-interpreter analysis. |
-| `blocked_commands` | `[]` | Substring-blacklisted commands (checked on raw text and re-expanded command). |
+| `blocked_commands` | `[]` | Whitelist-style custom denylist: each entry is a contiguous **shell-token sequence** (not a substring), matched against parsed command words (including variable-expanded words) and reported with the matched rule plus byte range. The first token matches the command basename (`/bin/rm` matches `rm`); quoted text such as a commit message is one token and does not match multi-token rules. |
 
 ### 3.5 `[ml_linter]`
 
@@ -198,7 +198,7 @@ Deterministic and content-bound: the same blocked state always yields the same i
 
 `bash_guard` walks the `tree-sitter-bash` AST (fail-closed on parse failure), tracks `cd`/`pushd`/`popd` for relative resolution, expands variables one level, and applies, in order:
 
-1. `blocked_commands` check (raw + re-expanded).
+1. `blocked_commands` check on every parsed command node's token sequence (including variable-expanded words); raw-text substring matching is never used.
 2. **Read-only allowlist**: `cat head tail less more wc file stat du ls which type sha256sum md5sum shasum cksum basename dirname realpath readlink pwd tree grep egrep fgrep rg ripgrep ag ack jq cut comm column fold nl rev tac cmp diff sort uniq tr true false test`; `find` without mutating flags; read-only `git` subcommands (`log diff show status ls-files rev-parse blame cat-file describe shortlog reflog ls-remote help version`). `sort -o` is excluded. Protected path arguments of read-only commands are allowed.
 3. **`find` with mutating flags** (`-delete`, `-exec`, `-execdir`, `-ok`, `-okdir`, `-fprint*`): the search root goes through the tier decision; project-root/`.git` roots are blocked outright.
 4. `chmod`/`chown`: blocked unconditionally.

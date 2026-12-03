@@ -97,7 +97,7 @@ The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
    - `[general]`: `fail_closed`, `desktop_alert`, `vault_dir`, `session_log_dir`
    - `[immutable]`: `paths` (glob patterns for protected evaluation, test, contract, and agent-config files)
    - `[protection]`: tiered rules (`locked` / `confirm` / `audit` / `delegated`), `locked_grant_mode`, `grant_ttl_secs`, `default_tier` — see the section above
-   - `[bash_guard]`: `block_force_git`, `block_inline_interpreters_on_immutable`, `blocked_commands`
+   - `[bash_guard]`: `block_force_git`, `block_inline_interpreters_on_immutable`, `blocked_commands` (contiguous shell-token sequences, not substrings)
    - `[ml_linter]`: `enabled`, `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`
    - `[cross_auditor]`: `enabled`, `contract_file`, `provider`, `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs`
 2. Copy [`configs/CONTRACT.example.md`](configs/CONTRACT.example.md) to `RESEARCH_CONTRACT.md` and define your project's Safe-to-Fail clause, Hard Invariants, and Evaluation Isolation rules.

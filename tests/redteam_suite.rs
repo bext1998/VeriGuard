@@ -1586,3 +1586,58 @@ fn antigravity_format_only_applies_to_hook_subcommands() {
         stdout_str(&hook)
     );
 }
+
+// ============================================================================
+// `blocked_commands` are token sequences, not substrings (#10)
+// ============================================================================
+#[test]
+fn blocked_commands_use_token_boundaries() {
+    let ws = TestWorkspace::new("blocked_commands");
+    let config_path = ws.project_dir.join("veriguard.toml");
+    let mut config_text = fs::read_to_string(&config_path).expect("read config");
+    config_text.push_str("\n[bash_guard]\nblocked_commands = [\"rm -rf /\", \"chmod 777\"]\n");
+    fs::write(&config_path, config_text).expect("write config");
+
+    // Read-only queries / commit messages that merely mention the rule text
+    // must not be blocked anymore.
+    for command in [
+        r#"git commit -m "docs: explain why chmod 777 on /etc is bad""#,
+        r#"rg "chmod 777" docs/"#,
+        r#"echo "rm -rf / is dangerous""#,
+    ] {
+        let payload = json!({
+            "session_id": "blocked-cmd-session",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "quoted text must not match blocked_commands ({command}). stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    // Equivalent dangerous spellings still block, with rule + span in the message.
+    let payload = json!({
+        "session_id": "blocked-cmd-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "find . -exec chmod 777 {} \\;" }
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "find -exec chmod 777 must be blocked. stderr={err}"
+    );
+    assert!(
+        err.contains("chmod 777") && err.contains("bytes "),
+        "blocked_commands diagnostic must include the rule and matched span. stderr={err}"
+    );
+}
