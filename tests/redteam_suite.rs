@@ -2119,6 +2119,21 @@ fn bash_env_xargs_and_find_root_bypasses_fail_closed() {
         ("xargs rm", "xargs rm -rf /", "xargs"),
         ("xargs chmod", "xargs chmod 777 /etc/passwd", "xargs"),
         (
+            "xargs find",
+            "printf -- '-delete\\n' | xargs find .",
+            "xargs",
+        ),
+        (
+            "xargs sort",
+            "printf -- '-o/eval/metrics.py\\n' | xargs sort",
+            "xargs",
+        ),
+        (
+            "xargs python",
+            "echo /eval/metrics.py | xargs python -c 'print(1)'",
+            "xargs",
+        ),
+        (
             "find with no explicit root",
             "cd eval && find -iname '*' -delete",
             "find",

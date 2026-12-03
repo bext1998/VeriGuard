@@ -583,6 +583,18 @@ fn check_command_words(
     let arg_spans = &word_spans[idx + 1..];
     let dynamic_args = &dynamic[idx + 1..];
 
+    // xargs appends stdin-derived arguments/flags after the static command
+    // line, so only an explicit read-only allowlist may run under it. This
+    // check must precede the normal read-only fast path: `xargs find .` looks
+    // read-only statically but stdin can append `-delete`.
+    if wrapped.via_xargs && !is_xargs_safe_command(&cmd) {
+        return Ok(Some(format!(
+            "'xargs' appends unreviewed arguments to '{cmd}', which is not on the static \
+             xargs read-only allowlist; failing closed. Use an explicit, literal command \
+             that does not rely on xargs-appended flags or paths."
+        )));
+    }
+
     // 0. Track working directory changes (`cd`, `pushd`, `popd`) so subsequent relative
     //    redirects and file mutations resolve against the effective directory.
     if matches!(cmd.as_str(), "cd" | "pushd" | "popd") {
@@ -595,13 +607,6 @@ fn check_command_words(
     //     are checked independently, so allowing here never bypasses them.
     if is_read_only_command(&cmd, args) {
         return Ok(None);
-    }
-
-    if wrapped.via_xargs && is_xargs_append_sensitive(&cmd) {
-        return Ok(Some(format!(
-            "'xargs' appends unreviewed arguments to high-risk command '{cmd}'; failing \
-             closed. Use an explicit, statically reviewable command instead."
-        )));
     }
 
     // `find` with mutating predicates is only safe when the search root is mutable.
@@ -748,25 +753,51 @@ fn is_dynamic_path_command(cmd: &str) -> bool {
     )
 }
 
-fn is_xargs_append_sensitive(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "rm" | "mv"
-            | "cp"
-            | "ln"
-            | "install"
-            | "touch"
-            | "truncate"
-            | "shred"
-            | "unlink"
-            | "dd"
-            | "tee"
-            | "chmod"
-            | "chown"
-            | "sed"
-            | "perl"
-            | "awk"
-    )
+/// Commands that are safe to receive xargs-appended arguments: pure
+/// read/print/stat operations whose option grammar cannot write files or
+/// execute another program. Flag-sensitive tools (`find`, `sort`, `diff`,
+/// `tree`, `rg --pre`, editors, git, interpreters, …) are deliberately absent.
+const XARGS_SAFE_COMMANDS: &[&str] = &[
+    "echo",
+    "printf",
+    "wc",
+    "basename",
+    "dirname",
+    "stat",
+    "ls",
+    "head",
+    "tail",
+    "cat",
+    "grep",
+    "egrep",
+    "fgrep",
+    "cut",
+    "comm",
+    "column",
+    "fold",
+    "nl",
+    "rev",
+    "tac",
+    "cmp",
+    "uniq",
+    "tr",
+    "jq",
+    "true",
+    "false",
+    "test",
+    "sha256sum",
+    "md5sum",
+    "shasum",
+    "cksum",
+    "realpath",
+    "readlink",
+    "pwd",
+    "which",
+    "type",
+];
+
+fn is_xargs_safe_command(cmd: &str) -> bool {
+    XARGS_SAFE_COMMANDS.contains(&cmd)
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -2420,6 +2451,12 @@ mod tests {
             "xargs -n",
             "xargs -e END rm -rf /",
             "xargs --eof END rm -rf /",
+            "xargs find .",
+            "xargs sort",
+            "xargs python -c 'print(1)'",
+            r#"printf -- '-delete\n' | xargs find ."#,
+            r#"printf -- '-o/eval/metrics.py\n' | xargs sort"#,
+            r#"echo /eval/metrics.py | xargs python -c 'print(1)'"#,
         ] {
             assert!(
                 eval_with_rules(cmd, &[]).is_block(),
@@ -2433,14 +2470,18 @@ mod tests {
             }
             other => panic!("expected custom-rule block, got {other:?}"),
         }
-        // Safe/read-only xargs targets remain allowed.
+        // Strict read-only allowlist: safe xargs targets remain allowed.
         assert_eq!(eval_with_rules("xargs echo hi", &[]), HookDecision::Allow);
         assert_eq!(
-            eval_with_rules("xargs -0 sort -S 2G", &[]),
+            eval_with_rules("xargs cat /tmp/file", &[]),
             HookDecision::Allow
         );
         assert_eq!(
             eval_with_rules("xargs -n1 grep pattern", &[]),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_with_rules("xargs -I{} jq . {}", &[]),
             HookDecision::Allow
         );
     }
