@@ -1,5 +1,5 @@
 {
-  "description": "VeriGuard v0.0.2 lifecycle hooks for Claude Code (fail-closed exit code 2)",
+  "description": "VeriGuard v0.0.3 lifecycle hooks for Claude Code (fail-closed exit code 2)",
   "hooks": {
     "SessionStart": [
       {
