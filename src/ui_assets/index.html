@@ -407,7 +407,7 @@
                 </div>
                 <div class="field field-last">
                   <label for="general-session-log-dir">Session 紀錄目錄（session_log_dir）</label>
-                  <span id="session-log-hint" class="muted-text">選填；留空預設為專案內 .veriguard-session。</span>
+                  <span id="session-log-hint" class="muted-text">選填；留空時寫入 vault 的 audit 目錄。相對路徑以專案根目錄解析，支援 ~。</span>
                   <input type="text" id="general-session-log-dir" name="session_log_dir" placeholder=".veriguard-session" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="session-log-hint">
                 </div>
               </div>

@@ -384,6 +384,17 @@ impl Config {
         if self.general.vault_dir.trim().is_empty() {
             errors.push("general.vault_dir 不得為空".to_string());
         }
+        if self
+            .general
+            .session_log_dir
+            .as_deref()
+            .is_some_and(|dir| dir.trim().is_empty())
+        {
+            errors.push(
+                "general.session_log_dir 不得為空字串；若要用預設值（vault）請移除該欄位"
+                    .to_string(),
+            );
+        }
         if self.protection.grant_ttl_secs < 30 || self.protection.grant_ttl_secs > 86_400 {
             errors.push("protection.grant_ttl_secs 必須介於 30 至 86400 秒之間".to_string());
         }
@@ -622,6 +633,17 @@ mod tests {
         let rendered = cfg.to_toml_pretty().expect("serialize");
         let parsed = Config::from_toml_str(&rendered).expect("deserialize");
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn validate_rejects_blank_session_log_dir() {
+        let mut cfg = Config::default();
+        cfg.general.session_log_dir = Some("   ".to_string());
+        let errs = cfg.validate().expect_err("blank session_log_dir must fail");
+        assert!(errs.iter().any(|e| e.contains("session_log_dir")));
+
+        cfg.general.session_log_dir = Some(".veriguard-session".to_string());
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

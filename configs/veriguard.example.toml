@@ -18,8 +18,10 @@ desktop_alert = true
 # Supports `~` expansion.
 vault_dir = "~/.local/share/veriguard/vault"
 
-# Optional directory for structured per-session audit logs (e.g. ML linter findings).
-# Defaults to `.veriguard-session` inside the project root when omitted.
+# Optional directory for per-session JSONL logs (ML linter findings consumed by
+# `audit-intent`). Relative paths resolve against the project root and `~` is
+# expanded. When omitted, logs stay under `<vault_dir>/<project-sha256>/audit/`.
+# Set this to e.g. `.veriguard-session` to keep session findings inside the project.
 # session_log_dir = ".veriguard-session"
 
 [immutable]

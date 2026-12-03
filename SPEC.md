@@ -72,7 +72,7 @@ All sections are optional; omitted sections fall back to documented defaults. Pa
 | `fail_closed` | `true` | Any error → exit 2. |
 | `desktop_alert` | `true` | OS notification on blocks. |
 | `vault_dir` | `~/.local/share/veriguard/vault` | Out-of-tree vault root (`~` expanded). |
-| `session_log_dir` | none | Optional directory for ML-linter session findings. |
+| `session_log_dir` | none | Optional directory for per-session ML-linter findings (`<session_id>.jsonl`). Relative paths resolve against the project root, `~` is expanded, and an empty string is a validation error. When omitted, findings live at `<vault_dir>/<project-hash>/audit/<session_id>.jsonl`. |
 | `audit_log` | `true` | Write structured audit events (`<vault>/<project>/audit/audit.jsonl`). |
 
 ### 3.2 `[immutable]` (legacy, backward compatible)

@@ -1,4 +1,4 @@
-use crate::config::{Config, MlLinterConfig};
+use crate::config::{expand_tilde, Config, MlLinterConfig};
 use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
 use chrono::Utc;
@@ -59,10 +59,28 @@ pub fn sanitize_session_id(session_id: Option<&str>) -> String {
     }
 }
 
-/// Return the JSONL audit log path for a given project and session:
-/// `<vault_dir>/<project-sha256>/audit/<session_id>.jsonl`
+/// Return the JSONL session log path for a given project and session.
+///
+/// - `[general].session_log_dir` set: `<session_log_dir>/<session_id>.jsonl`
+///   (relative paths resolve against the project root; `~` is expanded).
+/// - Otherwise: `<vault_dir>/<project-sha256>/audit/<session_id>.jsonl`.
 pub fn audit_log_path(config: &Config, project_root: &Path, session_id: Option<&str>) -> PathBuf {
     let sid = sanitize_session_id(session_id);
+    if let Some(configured) = config
+        .general
+        .session_log_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let base = expand_tilde(configured);
+        let base = if base.is_absolute() {
+            base
+        } else {
+            project_root.join(base)
+        };
+        return base.join(format!("{sid}.jsonl"));
+    }
     config
         .resolved_vault_dir()
         .join(project_hash(project_root))
@@ -1527,6 +1545,63 @@ def score_predictions(preds):
 
         let persisted = load_session_findings(&cfg, &root, Some("rt04-session")).unwrap();
         assert_eq!(persisted.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_log_dir_redirects_session_findings_away_from_vault() {
+        let root = unique_temp_dir("session_log_dir");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.general.session_log_dir = Some(".veriguard-session".to_string());
+
+        let finding = LintFinding {
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            session_id: "sess_1".to_string(),
+            file: "src/train.py".to_string(),
+            line: 1,
+            column: 1,
+            category: "TEST".to_string(),
+            rule: "test".to_string(),
+            message: "m".to_string(),
+            snippet: "s".to_string(),
+            newly_introduced: true,
+        };
+        let path =
+            append_session_findings(&cfg, &root, Some("sess/1"), std::slice::from_ref(&finding))
+                .unwrap();
+
+        // Relative `session_log_dir` resolves inside the project, and the vault
+        // is not touched.
+        assert_eq!(
+            path,
+            root.join(".veriguard-session").join("sess_1.jsonl"),
+            "relative session_log_dir must resolve against the project root"
+        );
+        assert!(path.is_file());
+        assert!(
+            !root.join("vault").exists(),
+            "configured session_log_dir must not silently fall back to the vault"
+        );
+        assert_eq!(
+            load_session_findings(&cfg, &root, Some("sess/1")).unwrap(),
+            vec![finding.clone()]
+        );
+
+        // Absolute paths are honored as-is.
+        let central = root.join("central");
+        cfg.general.session_log_dir = Some(central.to_string_lossy().to_string());
+        assert_eq!(
+            audit_log_path(&cfg, &root, Some("sess-2")),
+            central.join("sess-2.jsonl")
+        );
+
+        // Unset -> legacy vault location (backward compatible).
+        cfg.general.session_log_dir = None;
+        let vault_path = audit_log_path(&cfg, &root, Some("sess-3"));
+        assert!(vault_path.starts_with(root.join("vault")), "{vault_path:?}");
+        assert!(vault_path.ends_with("sess-3.jsonl"), "{vault_path:?}");
+
         let _ = fs::remove_dir_all(&root);
     }
 
