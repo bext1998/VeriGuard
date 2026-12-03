@@ -547,17 +547,22 @@ fn check_command_words(
         spans: word_spans,
         dynamic,
     } = tokens;
+    let wrapped = find_wrapped_command(words);
+    if let Some(error) = wrapped.error {
+        return Ok(Some(error));
+    }
     // GNU `env -S/--split-string` reparses its argument as a command line; the
     // resulting command is not represented in our token list, so fail closed.
-    if uses_env_split_string(words) {
+    if wrapped.env_split_string {
         return Ok(Some(
-            "`env -S`/`--split-string` reparses its argument as a shell command line and \
-             cannot be analyzed statically; failing closed."
+            "`env -S`/`--split-string` (including short-flag clusters such as \
+             `-iS`/`-0S`) reparses its argument as a shell command line and cannot \
+             be analyzed statically; failing closed."
                 .to_string(),
         ));
     }
-    let (idx, query_only) = find_wrapped_command(words);
-    if query_only || idx >= words.len() {
+    let idx = wrapped.index;
+    if wrapped.query_only || idx >= words.len() {
         return Ok(None);
     }
 
@@ -592,6 +597,13 @@ fn check_command_words(
         return Ok(None);
     }
 
+    if wrapped.via_xargs && is_xargs_append_sensitive(&cmd) {
+        return Ok(Some(format!(
+            "'xargs' appends unreviewed arguments to high-risk command '{cmd}'; failing \
+             closed. Use an explicit, statically reviewable command instead."
+        )));
+    }
+
     // `find` with mutating predicates is only safe when the search root is mutable.
     if cmd == "find" {
         let mutating = args.iter().any(|a| {
@@ -607,8 +619,8 @@ fn check_command_words(
                         .to_string(),
                 ));
             }
-            if let Some(root_arg) = args.iter().find(|a| !a.starts_with('-')) {
-                let effective = resolve_shell_path(root_arg, cwd);
+            for root_arg in find_search_roots(args) {
+                let effective = resolve_shell_path(&root_arg, cwd);
                 if let Some(reason) = decide_path(
                     ctx,
                     &effective,
@@ -736,15 +748,25 @@ fn is_dynamic_path_command(cmd: &str) -> bool {
     )
 }
 
-fn uses_env_split_string(words: &[String]) -> bool {
-    let has_env = words.iter().any(|word| command_basename(word) == "env");
-    has_env
-        && words.iter().any(|word| {
-            word == "-S"
-                || word == "--split-string"
-                || word.starts_with("--split-string=")
-                || (word.starts_with("-S") && word.len() > 2)
-        })
+fn is_xargs_append_sensitive(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "rm" | "mv"
+            | "cp"
+            | "ln"
+            | "install"
+            | "touch"
+            | "truncate"
+            | "shred"
+            | "unlink"
+            | "dd"
+            | "tee"
+            | "chmod"
+            | "chown"
+            | "sed"
+            | "perl"
+            | "awk"
+    )
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -813,13 +835,20 @@ fn skip_sudo_args(words: &[String], mut idx: usize) -> usize {
     idx
 }
 
-fn skip_env_args(words: &[String], mut idx: usize) -> usize {
+/// Parse only the `env` flag/assignment region. Returns the next token index and
+/// whether that region uses `-S`/`--split-string` (including short clusters such
+/// as `-iS`/`-0S`). Downstream command flags are never inspected here.
+fn skip_env_args(words: &[String], mut idx: usize) -> (usize, bool) {
+    let mut split_string = false;
     while idx < words.len() {
         let word = &words[idx];
         if word == "--" {
-            return idx + 1;
+            return (idx + 1, split_string);
         }
         if word.starts_with("--") {
+            if word == "--split-string" || word.starts_with("--split-string=") {
+                split_string = true;
+            }
             let name = word.split('=').next().unwrap_or(word);
             let takes_arg = matches!(name, "--unset" | "--chdir" | "--split-string" | "--argv0");
             idx += if takes_arg && !word.contains('=') {
@@ -833,6 +862,9 @@ fn skip_env_args(words: &[String], mut idx: usize) -> usize {
             let mut takes_next = false;
             let mut chars = word[1..].chars().peekable();
             while let Some(flag) = chars.next() {
+                if flag == 'S' {
+                    split_string = true;
+                }
                 if matches!(flag, 'u' | 'C' | 'S') {
                     takes_next = chars.peek().is_none();
                     break;
@@ -847,7 +879,118 @@ fn skip_env_args(words: &[String], mut idx: usize) -> usize {
         }
         break;
     }
-    idx
+    (idx, split_string)
+}
+
+/// Skip `xargs`'s own options. Unknown options are rejected (fail-closed)
+/// because a misparsed option could hide the executed command.
+fn skip_xargs_args(words: &[String], mut idx: usize) -> std::result::Result<usize, String> {
+    while idx < words.len() {
+        let word = &words[idx];
+        if word == "--" {
+            return Ok(idx + 1);
+        }
+        if word.starts_with("--") {
+            let (name, has_value) = match word.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (word.as_str(), false),
+            };
+            let known = matches!(
+                name,
+                "--null"
+                    | "--interactive"
+                    | "--no-run-if-empty"
+                    | "--verbose"
+                    | "--exit"
+                    | "--open-tty"
+                    | "--show-limits"
+                    | "--help"
+                    | "--version"
+                    | "--arg-file"
+                    | "--delimiter"
+                    | "--eof"
+                    | "--replace"
+                    | "--max-lines"
+                    | "--max-args"
+                    | "--max-procs"
+                    | "--max-chars"
+                    | "--process-slot-var"
+            );
+            if !known {
+                return Err(format!(
+                    "'xargs {word}' uses an option VeriGuard cannot analyze; failing closed"
+                ));
+            }
+            if matches!(name, "--eof" | "--max-lines") && !has_value {
+                return Err(format!(
+                    "'xargs {word}' has an ambiguous optional value; failing closed"
+                ));
+            }
+            let required_arg = matches!(
+                name,
+                "--arg-file"
+                    | "--delimiter"
+                    | "--max-args"
+                    | "--max-procs"
+                    | "--max-chars"
+                    | "--process-slot-var"
+            );
+            if required_arg && !has_value {
+                if idx + 1 >= words.len() {
+                    return Err(format!(
+                        "'xargs {word}' is missing its required value; failing closed"
+                    ));
+                }
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if word.starts_with('-') && word.len() > 1 {
+            let mut takes_next = false;
+            let mut chars = word[1..].chars().peekable();
+            while let Some(flag) = chars.next() {
+                match flag {
+                    '0' | 'o' | 'p' | 'r' | 't' | 'x' => continue,
+                    'a' | 'd' | 'E' | 'I' | 'n' | 'P' | 's' => {
+                        takes_next = chars.peek().is_none();
+                        break;
+                    }
+                    // `-e` has an optional EOF string; a bare -e is ambiguous
+                    // (could swallow the command), so fail closed.
+                    'e' => {
+                        if chars.peek().is_some() {
+                            break;
+                        }
+                        return Err(format!(
+                            "'xargs {word}' has an ambiguous optional EOF value; failing closed"
+                        ));
+                    }
+                    // Optional arguments: attached only, never consume the next token.
+                    'i' | 'l' => break,
+                    _ => {
+                        return Err(format!(
+                            "'xargs {word}' uses an option VeriGuard cannot analyze; failing closed"
+                        ));
+                    }
+                }
+            }
+            if takes_next {
+                if idx + 1 >= words.len() {
+                    return Err(format!(
+                        "'xargs {word}' is missing its required value; failing closed"
+                    ));
+                }
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    Ok(idx)
 }
 
 fn skip_time_args(words: &[String], mut idx: usize) -> usize {
@@ -862,10 +1005,18 @@ fn skip_time_args(words: &[String], mut idx: usize) -> usize {
     idx
 }
 
-/// Resolve leading `sudo`/`env`/`command`/`nohup`/`time` wrappers using each
-/// command's own flag grammar. Returns `(command_index, query_only)`.
-fn find_wrapped_command(words: &[String]) -> (usize, bool) {
+struct WrappedCommand {
+    index: usize,
+    query_only: bool,
+    via_xargs: bool,
+    env_split_string: bool,
+    error: Option<String>,
+}
+
+/// Resolve leading wrappers using each command's own flag grammar.
+fn find_wrapped_command(words: &[String]) -> WrappedCommand {
     let mut idx = 0usize;
+    let mut via_xargs = false;
     while idx < words.len() {
         let base = command_basename(&words[idx]);
         match base.as_str() {
@@ -873,8 +1024,33 @@ fn find_wrapped_command(words: &[String]) -> (usize, bool) {
                 idx = skip_sudo_args(words, idx + 1);
             }
             "env" => {
-                idx = skip_env_args(words, idx + 1);
+                let (next, split_string) = skip_env_args(words, idx + 1);
+                if split_string {
+                    return WrappedCommand {
+                        index: next,
+                        query_only: false,
+                        via_xargs,
+                        env_split_string: true,
+                        error: None,
+                    };
+                }
+                idx = next;
             }
+            "xargs" => match skip_xargs_args(words, idx + 1) {
+                Ok(next) => {
+                    idx = next;
+                    via_xargs = true;
+                }
+                Err(error) => {
+                    return WrappedCommand {
+                        index: idx,
+                        query_only: false,
+                        via_xargs,
+                        env_split_string: false,
+                        error: Some(error),
+                    };
+                }
+            },
             "command" => {
                 idx += 1;
                 let mut query_only = false;
@@ -894,7 +1070,13 @@ fn find_wrapped_command(words: &[String]) -> (usize, bool) {
                     }
                 }
                 if query_only {
-                    return (words.len(), true);
+                    return WrappedCommand {
+                        index: words.len(),
+                        query_only: true,
+                        via_xargs,
+                        env_split_string: false,
+                        error: None,
+                    };
                 }
             }
             "nohup" => {
@@ -909,7 +1091,43 @@ fn find_wrapped_command(words: &[String]) -> (usize, bool) {
             _ => break,
         }
     }
-    (idx, false)
+    WrappedCommand {
+        index: idx,
+        query_only: false,
+        via_xargs,
+        env_split_string: false,
+        error: None,
+    }
+}
+
+/// Return the starting points of a `find` expression. Global options (`-H`,
+/// `-L`, `-P`, `-D debugopts`, `-Olevel`) are skipped; the first expression token
+/// starts with `-`, `(`, `!`, or `)`. If no explicit root is present, the
+/// current working directory (the shell's effective CWD, tracked through `cd`)
+/// is used.
+fn find_search_roots(args: &[String]) -> Vec<String> {
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-H" | "-L" | "-P" => index += 1,
+            "-D" => index += 2,
+            option if option.starts_with("-O") => index += 1,
+            _ => break,
+        }
+    }
+    let mut roots = Vec::new();
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg.starts_with('-') || matches!(arg, "(" | ")" | "!") {
+            break;
+        }
+        roots.push(arg.to_string());
+        index += 1;
+    }
+    if roots.is_empty() {
+        roots.push(".".to_string());
+    }
+    roots
 }
 
 fn is_find_exec_terminator(token: &str) -> bool {
@@ -2156,6 +2374,97 @@ mod tests {
         // `env -S` reparses its argument as a command line: fail closed.
         assert!(eval_with_rules("env -S 'chmod 777 /etc/passwd'", &[]).is_block());
         assert!(eval_with_rules("env --split-string='chmod 777 /x'", &[]).is_block());
+    }
+
+    #[test]
+    fn env_split_string_is_detected_within_the_env_flag_region_only() {
+        // Short-flag clusters containing S reparse the next argument as a command.
+        for cmd in [
+            "env -iS chmod 777 /etc/passwd",
+            "env -0S chmod 777 /etc/passwd",
+            "env -iS 'chmod 777 /etc/passwd'",
+            "env --split-string 'chmod 777 /etc/passwd'",
+            "env -S chmod 777 /etc/passwd",
+        ] {
+            match eval_with_rules(cmd, &[]) {
+                HookDecision::Block(msg) => {
+                    assert!(
+                        msg.contains("env -S") || msg.contains("split-string"),
+                        "{cmd} -> {msg}"
+                    );
+                }
+                other => panic!("env split-string must fail closed: {cmd} -> {other:?}"),
+            }
+        }
+        // A downstream command's -S option must not be mistaken for env's -S.
+        assert_eq!(
+            eval_with_rules("env FOO=1 sort -S 2G", &[]),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_with_rules("env FOO=1 ls -S 2G", &[]),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn xargs_wrapped_commands_are_checked_and_dangerous_usage_fails_closed() {
+        for cmd in [
+            "xargs rm -rf /",
+            "xargs chmod 777 /etc/passwd",
+            "xargs -0 -n1 rm",
+            "xargs -I{} cp {} /tmp/out",
+            "xargs -r chmod 777",
+            "xargs -iS chmod 777 /etc/passwd",
+            "xargs --bogus rm",
+            "xargs -n",
+            "xargs -e END rm -rf /",
+            "xargs --eof END rm -rf /",
+        ] {
+            assert!(
+                eval_with_rules(cmd, &[]).is_block(),
+                "expected block: {cmd}"
+            );
+        }
+        // Explicit rule matching still runs at the wrapped command position.
+        match eval_with_rules("xargs rm -rf /", &["rm -rf /"]) {
+            HookDecision::Block(msg) => {
+                assert!(msg.contains("configured rule 'rm -rf /'"), "msg={msg}");
+            }
+            other => panic!("expected custom-rule block, got {other:?}"),
+        }
+        // Safe/read-only xargs targets remain allowed.
+        assert_eq!(eval_with_rules("xargs echo hi", &[]), HookDecision::Allow);
+        assert_eq!(
+            eval_with_rules("xargs -0 sort -S 2G", &[]),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_with_rules("xargs -n1 grep pattern", &[]),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn find_search_roots_handle_missing_roots_and_global_options() {
+        // No explicit root -> effective CWD. `cd eval` makes that a protected dir.
+        assert!(eval_with_rules("cd eval && find -iname '*' -delete", &[]).is_block());
+        assert!(eval_with_rules("cd eval && find . -delete", &[]).is_block());
+        // Project-root CWD is blocked outright for destructive find.
+        assert!(eval_with_rules("find -name '*.py' -delete", &[]).is_block());
+        // Explicit mutable roots and global find options remain allowed.
+        assert_eq!(
+            eval_with_rules("find /tmp -name '*.py' -delete", &[]),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_with_rules("find -L /tmp -name '*.py' -delete", &[]),
+            HookDecision::Allow
+        );
+        assert_eq!(
+            eval_with_rules("find -D tree /tmp -name '*.py' -delete", &[]),
+            HookDecision::Allow
+        );
     }
 
     #[test]

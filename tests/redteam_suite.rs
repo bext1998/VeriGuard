@@ -2099,6 +2099,71 @@ fn bash_parse_errors_and_depth_limits_fail_closed_with_exit_2() {
 }
 
 // ============================================================================
+// #10: env split-string, xargs, and find-root bypasses fail closed
+// ============================================================================
+#[test]
+fn bash_env_xargs_and_find_root_bypasses_fail_closed() {
+    let ws = TestWorkspace::new("bash_wrapper_bypass");
+
+    for (label, command, expected) in [
+        (
+            "env short-flag split-string",
+            "env -iS chmod 777 /etc/passwd",
+            "split-string",
+        ),
+        (
+            "env long split-string",
+            "env --split-string='chmod 777 /etc/passwd'",
+            "split-string",
+        ),
+        ("xargs rm", "xargs rm -rf /", "xargs"),
+        ("xargs chmod", "xargs chmod 777 /etc/passwd", "xargs"),
+        (
+            "find with no explicit root",
+            "cd eval && find -iname '*' -delete",
+            "find",
+        ),
+    ] {
+        let payload = json!({
+            "session_id": "bash-wrapper-bypass",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "{label} must fail closed with exit 2. stderr={err}"
+        );
+        assert!(
+            err.to_ascii_lowercase().contains(expected),
+            "{label} diagnostic missing '{expected}'. stderr={err}"
+        );
+    }
+
+    // Downstream -S options and safe xargs targets are not false positives.
+    for command in ["env FOO=1 sort -S 2G", "xargs echo hi"] {
+        let payload = json!({
+            "session_id": "bash-wrapper-bypass",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        })
+        .to_string();
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "safe wrapper usage must be allowed ({command}). stderr={}",
+            stderr_str(&out)
+        );
+    }
+}
+
+// ============================================================================
 // `blocked_commands` are token sequences, not substrings (#10)
 // ============================================================================
 #[test]
