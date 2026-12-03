@@ -76,11 +76,112 @@
     return data;
   }
 
+  const TOAST_DURATION_MS = 4000;
+  const TOAST_LIMIT = 3;
+
+  function dismissToast(toast) {
+    if (!toast || toast.dataset.leaving === 'true') return;
+    toast.dataset.leaving = 'true';
+    toast.classList.add('is-leaving');
+    const finish = () => toast.remove();
+    const reduced = window.matchMedia
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      : false;
+    if (reduced) {
+      finish();
+      return;
+    }
+    let removed = false;
+    const done = () => {
+      if (removed) return;
+      removed = true;
+      finish();
+    };
+    toast.addEventListener('animationend', done, { once: true });
+    window.setTimeout(done, 260);
+  }
+
   function showToast(message, ok = true) {
-    const toast = $('global-toast');
-    toast.hidden = false;
+    const region = $('global-toast');
+    if (!region) return;
+
+    // Keep at most three visible messages; a new message never overwrites an
+    // older one (unlike the previous single-element toast).
+    while (region.children.length >= TOAST_LIMIT) {
+      region.firstElementChild?.remove();
+    }
+
+    const toast = document.createElement('div');
     toast.className = `toast ${ok ? 'is-ok' : 'is-err'}`;
-    toast.textContent = message;
+
+    const text = document.createElement('span');
+    text.className = 'toast-message';
+    text.textContent = message;
+
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'toast-close';
+    close.setAttribute('aria-label', '關閉提示');
+    close.textContent = '×';
+
+    toast.append(text, close);
+    region.appendChild(toast);
+
+    let remaining = TOAST_DURATION_MS;
+    let startedAt = 0;
+    let timer = null;
+    let dismissed = false;
+    let hovering = false;
+    let focused = false;
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const schedule = () => {
+      if (dismissed || remaining <= 0) return;
+      startedAt = Date.now();
+      timer = window.setTimeout(() => {
+        dismissed = true;
+        timer = null;
+        dismissToast(toast);
+      }, remaining);
+    };
+    const pause = () => {
+      if (timer === null) return;
+      remaining = Math.max(0, remaining - (Date.now() - startedAt));
+      clearTimer();
+    };
+    const resumeIfIdle = () => {
+      if (!hovering && !focused && !dismissed && timer === null) schedule();
+    };
+
+    close.addEventListener('click', () => {
+      dismissed = true;
+      clearTimer();
+      dismissToast(toast);
+    });
+    // WCAG 2.2.1: hovering or focusing the message pauses the auto-dismiss timer.
+    toast.addEventListener('mouseenter', () => {
+      hovering = true;
+      pause();
+    });
+    toast.addEventListener('mouseleave', () => {
+      hovering = false;
+      resumeIfIdle();
+    });
+    toast.addEventListener('focusin', () => {
+      focused = true;
+      pause();
+    });
+    toast.addEventListener('focusout', (event) => {
+      if (!toast.contains(event.relatedTarget)) {
+        focused = false;
+        resumeIfIdle();
+      }
+    });
+    schedule();
   }
 
   function setDirty(isDirty) {

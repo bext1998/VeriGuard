@@ -1218,4 +1218,48 @@ mod tests {
             "textareas must explain that they resize vertically"
         );
     }
+
+    #[test]
+    fn ui_toasts_are_floating_auto_dismiss_and_tooltips_are_keyboard_accessible() {
+        // Fixed toast stack: never part of the document flow, animated in/out.
+        assert!(INDEX_HTML.contains("id=\"global-toast\" class=\"toast-region\""));
+        assert!(STYLE_CSS.contains(".toast-region"));
+        assert!(STYLE_CSS.contains("position: fixed"));
+        assert!(STYLE_CSS.contains("@keyframes toast-in"));
+        assert!(STYLE_CSS.contains("@keyframes toast-out"));
+
+        // Auto-dismiss after 4s, hover/focus pause, close button, max 3 stacked.
+        assert!(APP_JS.contains("TOAST_DURATION_MS = 4000"));
+        assert!(APP_JS.contains("TOAST_LIMIT = 3"));
+        assert!(APP_JS.contains("mouseenter"));
+        assert!(APP_JS.contains("focusin"));
+        assert!(APP_JS.contains("'aria-label', '關閉提示'"));
+        assert!(
+            !APP_JS.contains("toast.textContent = message"),
+            "the old single-overwriting toast must be gone"
+        );
+
+        // Keyboard-triggerable tooltips on the security-relevant controls.
+        for anchor in [
+            "btn-save-config",
+            "dirty-indicator",
+            "protection-locked-grant-mode",
+            "protection-default-tier",
+            "btn-approve-grant",
+            "btn-revoke-grant",
+            "btn-apply-scan",
+        ] {
+            assert!(
+                INDEX_HTML.contains(anchor),
+                "missing tooltip target {anchor}"
+            );
+        }
+        assert!(INDEX_HTML.contains("data-tooltip="));
+        assert!(STYLE_CSS.contains("[data-tooltip]:focus-visible::after"));
+        assert!(STYLE_CSS.contains("[data-tooltip]:focus-within::after"));
+
+        // Reduced motion disables the new slide/fade animations.
+        assert!(STYLE_CSS.contains("prefers-reduced-motion: reduce"));
+        assert!(APP_JS.contains("prefers-reduced-motion: reduce"));
+    }
 }

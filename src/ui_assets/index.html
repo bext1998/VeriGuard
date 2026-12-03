@@ -120,7 +120,7 @@
     </aside>
 
     <main id="main-content" class="main">
-      <div id="global-toast" class="toast" role="status" aria-live="polite" hidden></div>
+      <div id="global-toast" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
 
       <!-- 主設定表單：涵蓋 veriguard.toml 的全部 5 個區塊 -->
       <form id="config-form" method="POST" action="/api/config" aria-labelledby="config-form-heading" novalidate>
@@ -572,8 +572,8 @@
               </div>
               <p class="muted-text">核准時請先在清單中選取請求（點擊卡片），再點「核准所選請求」。</p>
               <div class="action-row">
-                <button type="button" id="btn-approve-grant" class="btn btn-primary btn-sm">核准所選請求</button>
-                <button type="button" id="btn-revoke-grant" class="btn btn-outline btn-sm">撤銷所選請求</button>
+                <button type="button" id="btn-approve-grant" class="btn btn-primary btn-sm" data-tooltip="只放行眼前這一個內容雜湊完全相符的修改，並寫入稽核紀錄；無法回復上一次已完成的修改。">核准所選請求</button>
+                <button type="button" id="btn-revoke-grant" class="btn btn-outline btn-sm" data-tooltip="撤銷後此 request_id 立即失效；代理必須重新觸發一次阻擋，才能取得新的放行請求。">撤銷所選請求</button>
               </div>
               <div class="separator"></div>
               <div class="field field-last">
@@ -591,7 +591,7 @@
             <div class="card-content">
               <div class="action-row">
                 <button type="button" id="btn-run-scan" class="btn btn-outline btn-sm">掃描專案</button>
-                <button type="button" id="btn-apply-scan" class="btn btn-primary btn-sm" disabled>套用所選建議</button>
+                <button type="button" id="btn-apply-scan" class="btn btn-primary btn-sm" disabled data-tooltip="把勾選的建議合併進 veriguard.toml；既有規則會保留，建議先確認差異或備份。">套用所選建議</button>
               </div>
               <div id="scan-results" class="field-last"><p class="muted-text">尚未掃描。</p></div>
             </div>
@@ -603,7 +603,7 @@
               <p class="card-desc">與 [immutable] 並行的新分級規則；明確規則優先於 legacy [immutable] 預設。核心信任邊界（~/.claude/**、~/.codex/**、.codex/hooks.json、.git/hooks/**、veriguard.toml）為 mandatory floor，恆為 locked 且不可降級。</p>
             </div>
             <div class="card-content">
-              <div class="field">
+              <div class="field" data-tooltip="allowed：locked 路徑仍可經人工單次核准放行；disabled：完全封死，任何人都無法放行。">
                 <label for="protection-locked-grant-mode">locked 路徑單次放行（locked_grant_mode）</label>
                 <select id="protection-locked-grant-mode" name="locked_grant_mode">
                   <option value="allowed">allowed（允許單次放行）</option>
@@ -614,14 +614,14 @@
                 <label for="protection-grant-ttl">放行有效時間（grant_ttl_secs，30 ~ 86400 秒）</label>
                 <input type="number" id="protection-grant-ttl" name="grant_ttl_secs" min="30" max="86400" value="900">
               </div>
-              <div class="field">
+              <div class="field" data-tooltip="none：未列出路徑只做 Vault 預寫快照；audit：允許寫入並額外留下稽核紀錄。">
                 <label for="protection-default-tier">未列出路徑預設（default_tier）</label>
                 <select id="protection-default-tier" name="default_tier">
                   <option value="none">none（僅 Vault 預寫快照，無額外訊息）</option>
                   <option value="audit">audit（寫入並記錄稽核）</option>
                 </select>
               </div>
-              <div class="field">
+              <div class="field" data-tooltip="locked/confirm 會阻擋寫入並要求人工單次核准；audit 只記錄；allow_single_grant=false 會封死該規則。">
                 <label for="protection-rules-json">分級規則（[[protection.rules]]，JSON 陣列）</label>
                 <textarea id="protection-rules-json" name="protection_rules" rows="7" spellcheck="false" title="可垂直拖曳調整高度（上限 60vh）" placeholder='[{"paths":["golden/**"],"tier":"locked","allow_single_grant":true,"note":"評估基準"}]'></textarea>
               </div>
@@ -644,8 +644,8 @@
         </section>
 
         <div class="sticky-save-bar" id="save-bar">
-          <span id="dirty-indicator" class="muted-text">已與磁碟上的設定同步</span>
-          <button type="submit" id="btn-save-config" class="btn btn-primary">儲存 veriguard.toml</button>
+          <span id="dirty-indicator" class="muted-text" tabindex="0" role="status" data-tooltip="目前表單內容與磁碟上的 veriguard.toml 不同；重新整理或關閉頁面會遺失未儲存的變更。">已與磁碟上的設定同步</span>
+          <button type="submit" id="btn-save-config" class="btn btn-primary" data-tooltip="驗證後寫入 veriguard.toml；舊內容可由 Vault 快照復原，但不會自動備份。">儲存 veriguard.toml</button>
         </div>
       </form>
 

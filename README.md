@@ -90,6 +90,7 @@ The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
 - Write the judge API key into an out-of-project `api_key_file` (with `0600` permissions on Unix, avoiding plaintext keys in `veriguard.toml` and avoiding DeepSeek Harness subprocess environment scrubbing).
 - Run a live **Test Connection** check against the configured auditor model before running an agent.
 - Edit `[general]`, `[immutable]`, `[bash_guard]`, `[ml_linter]`, and `RESEARCH_CONTRACT.md`, copy DeepSeek Harness / `dsh-TUI` snippets, and inspect read-only Vault snapshots.
+- Get floating, auto-dismissing save/approval toasts (hover/focus pauses the timer) and keyboard-accessible tooltips on security-sensitive controls; animations respect `prefers-reduced-motion`.
 
 ### Option 2: Manual File & CLI Configuration
 
