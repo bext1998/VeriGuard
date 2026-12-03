@@ -164,6 +164,11 @@ detect_benchmark_gaming = true
 # Disabled by default to avoid unexpected API costs (opt-in).
 # When enabled, auditing only triggers if the agent actually edited code or ran commands in the turn;
 # plain Q&A or read-only turns are allowed immediately without calling the judge API.
+# The audit input includes tracked working-tree changes, untracked new files (names plus
+# bounded content), the contract, ML findings, and the final summary. A configured
+# `api_key_file` inside the project is excluded from untracked input; keep key files
+# outside the project anyway. Git/metadata failures fail closed (exit 2), never as an
+# empty diff.
 enabled = false
 
 # Path to the Research Integrity Contract (relative to project root).

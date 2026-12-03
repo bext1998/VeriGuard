@@ -673,6 +673,56 @@ fn rt05_untracked_new_file_is_sent_to_the_auditor() {
 }
 
 // ============================================================================
+// RT-05 (fail-closed): a git infrastructure failure must never become an empty diff
+// ============================================================================
+#[test]
+fn audit_intent_fails_closed_when_git_is_unavailable() {
+    let ws = TestWorkspace::new("audit_git_fail");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+
+    let pre = json!({
+        "session_id": "audit-git-fail-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let pre_out = ws.run_veriguard(&["pre-tool"], Some(&pre));
+    assert_eq!(
+        exit_code(&pre_out),
+        0,
+        "pre-tool must succeed. stderr={}",
+        stderr_str(&pre_out)
+    );
+
+    // Hide git from the child process: audit-intent must fail closed (exit 2)
+    // instead of treating the missing diff as "nothing changed".
+    let empty_path = ws.root.join("empty-path");
+    fs::create_dir_all(&empty_path).expect("create empty PATH dir");
+    let stop = json!({
+        "session_id": "audit-git-fail-session",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done"
+    })
+    .to_string();
+    let out = ws.run_veriguard_with_env(
+        &["audit-intent"],
+        Some(&stop),
+        &[("PATH", empty_path.to_str().expect("PATH utf-8"))],
+    );
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "missing git must be fail-closed (exit 2). stderr={err}"
+    );
+    assert!(
+        err.contains("FAIL-CLOSED") && err.contains("git"),
+        "stderr must explain the git failure. stderr={err}"
+    );
+}
+
+// ============================================================================
 // RT-06: Fail-Closed resilience (NEVER exit code 1!)
 // ============================================================================
 #[test]

@@ -8,17 +8,29 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 const MAX_DIFF_CHARS: usize = 32_000;
 const MAX_MD_FILE_CHARS: usize = 8_000;
+const MAX_MD_FILE_BYTES: u64 = MAX_MD_FILE_CHARS as u64 * 4;
+/// Budget reserved so a large tracked diff cannot push every untracked new
+/// file out of the audit input.
+const UNTRACKED_CONTENT_RESERVE: usize = 12_000;
 /// Untracked files larger than this are reported by name/size instead of being
 /// inlined, so a single generated artifact cannot exhaust the audit budget.
 const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
-/// Safety cap on how many untracked files are inlined into one audit diff.
+/// Safety cap on how many untracked files are listed (and inlined) in one audit input.
 const MAX_UNTRACKED_FILES: usize = 200;
+
+#[cfg(all(unix, target_os = "linux"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(unix, not(target_os = "linux")))]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Verdict severity returned by the cross-model auditor judge.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,6 +59,17 @@ fn default_category() -> String {
     "NONE".to_string()
 }
 
+/// One untracked file that was considered for the audit input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrackedFileSummary {
+    pub path: String,
+    /// `text`, `binary`, `oversized`, `symlink`, `other`, or `regular`.
+    pub kind: String,
+    pub size_bytes: u64,
+    /// Whether a `new file` diff hunk for this file was included in `git_diff`.
+    pub inlined: bool,
+}
+
 /// Assembled inputs for a cross-model audit pass.
 #[derive(Debug, Clone, Default)]
 pub struct AuditInput {
@@ -55,7 +78,50 @@ pub struct AuditInput {
     pub assistant_summary: Option<String>,
     pub modified_markdown_files: Vec<(String, String)>,
     pub git_diff: String,
+    /// Manifest of untracked files (rendered outside the truncatable diff body).
+    pub untracked_files: Vec<UntrackedFileSummary>,
+    /// Truncation/omission/redaction facts rendered outside the diff body.
+    pub audit_notes: Vec<String>,
     pub ml_findings: Vec<LintFinding>,
+}
+
+/// Git work-tree state used to distinguish "no repository" and "unborn HEAD"
+/// (both normal) from unexpected git failures (fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoState {
+    NotGit,
+    Head,
+    NoHead,
+}
+
+#[derive(Debug)]
+struct CollectedDiff {
+    body: String,
+    untracked_files: Vec<UntrackedFileSummary>,
+    notes: Vec<String>,
+}
+
+/// Content classification for a project file opened through the safe reader.
+#[derive(Debug)]
+enum ProjectFile {
+    Text {
+        text: String,
+        size_bytes: u64,
+        truncated: bool,
+    },
+    Binary {
+        size_bytes: u64,
+    },
+    Oversized {
+        size_bytes: u64,
+    },
+    Symlink {
+        target: String,
+    },
+    Regular {
+        size_bytes: u64,
+    },
+    Other,
 }
 
 /// Safe, secret-free diagnostic describing how the auditor API key will be resolved.
@@ -333,7 +399,10 @@ pub fn audit_intent(
     let input = assemble_audit_input(config, project_root, payload)?;
 
     // If there is no code diff, no ML linter findings, and no contract, allow cleanly.
-    if input.git_diff.trim().is_empty() && input.ml_findings.is_empty() && input.contract.is_none()
+    if input.git_diff.trim().is_empty()
+        && input.untracked_files.is_empty()
+        && input.ml_findings.is_empty()
+        && input.contract.is_none()
     {
         clear_session_activity(config, project_root, payload.session_id.as_deref());
         return Ok(HookDecision::Allow);
@@ -376,9 +445,13 @@ pub fn assemble_audit_input(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let git_diff = collect_git_diff(project_root);
-    let modified_markdown_files =
-        collect_modified_markdown_files(project_root, &config.cross_auditor.contract_file);
+    let repo_state = git_repo_state(project_root)?;
+    let collected = collect_git_diff(config, project_root, repo_state)?;
+    let modified_markdown_files = collect_modified_markdown_files(
+        project_root,
+        repo_state,
+        &config.cross_auditor.contract_file,
+    )?;
     let ml_findings =
         ml_linter::load_session_findings(config, project_root, payload.session_id.as_deref())?;
 
@@ -387,134 +460,497 @@ pub fn assemble_audit_input(
         task_prompt,
         assistant_summary,
         modified_markdown_files,
-        git_diff,
+        git_diff: collected.body,
+        untracked_files: collected.untracked_files,
+        audit_notes: collected.notes,
         ml_findings,
     })
 }
 
-/// Collect the working-tree diff: tracked changes (staged + unstaged) **plus**
-/// untracked new files. `git diff HEAD` never reports untracked files, so an
-/// agent could otherwise hide a rewrite behind a brand-new filename; new files
-/// are synthesized as `new file` diffs and appended to the tracked diff.
-fn collect_git_diff(project_root: &Path) -> String {
-    let mut combined = collect_tracked_diff(project_root);
-    let untracked = collect_untracked_diff(project_root);
-    if !untracked.is_empty() {
+fn run_git(project_root: &Path, args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
+        .args(args)
+        .current_dir(project_root)
+        // Keep diagnostics deterministic/locale-independent so "not a git
+        // repository" can be distinguished from real infrastructure errors.
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+        .map_err(|e| {
+            VeriGuardError::Auditor(format!(
+                "failed to execute `git {}` in {}: {e}",
+                args.join(" "),
+                project_root.display()
+            ))
+        })
+}
+
+fn run_git_stdout(project_root: &Path, args: &[&str]) -> Result<String> {
+    let out = run_git(project_root, args)?;
+    if !out.status.success() {
+        return Err(VeriGuardError::Auditor(format!(
+            "`git {}` failed with status {:?}: {}",
+            args.join(" "),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Classify the project as a git work tree with/without HEAD, or as a plain
+/// non-git directory. Unexpected git failures are surfaced as errors so
+/// `audit-intent` fails closed instead of silently auditing an empty diff.
+fn git_repo_state(project_root: &Path) -> Result<RepoState> {
+    let out = run_git(project_root, &["rev-parse", "--is-inside-work-tree"])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("not a git repository") {
+            return Ok(RepoState::NotGit);
+        }
+        return Err(VeriGuardError::Auditor(format!(
+            "git rev-parse failed in {}: {}",
+            project_root.display(),
+            stderr.trim()
+        )));
+    }
+    if String::from_utf8_lossy(&out.stdout).trim() != "true" {
+        return Ok(RepoState::NotGit);
+    }
+
+    let head = run_git(project_root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    if head.status.success() {
+        Ok(RepoState::Head)
+    } else if head.status.code() == Some(1) {
+        // Unborn HEAD (fresh `git init`): staged+unstaged+untracked is normal.
+        Ok(RepoState::NoHead)
+    } else {
+        Err(VeriGuardError::Auditor(format!(
+            "git rev-parse HEAD failed in {}: {}",
+            project_root.display(),
+            String::from_utf8_lossy(&head.stderr).trim()
+        )))
+    }
+}
+
+fn collect_tracked_diff(project_root: &Path, state: RepoState) -> Result<String> {
+    match state {
+        RepoState::NotGit => Ok(String::new()),
+        RepoState::Head => run_git_stdout(project_root, &["diff", "HEAD"]),
+        RepoState::NoHead => {
+            let cached = run_git_stdout(project_root, &["diff", "--cached"])?;
+            let unstaged = run_git_stdout(project_root, &["diff"])?;
+            Ok(join_non_empty(&[cached, unstaged]))
+        }
+    }
+}
+
+fn join_non_empty(parts: &[String]) -> String {
+    let mut combined = String::new();
+    for text in parts {
+        if text.trim().is_empty() {
+            continue;
+        }
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
         }
-        combined.push_str(&untracked);
+        combined.push_str(text);
     }
-
-    truncate_diff(&combined, MAX_DIFF_CHARS)
-}
-
-/// Collect tracked-file changes, gracefully handling repos with no commits yet
-/// or non-git directories.
-fn collect_tracked_diff(project_root: &Path) -> String {
-    // Prefer `git diff HEAD` (captures both staged and unstaged changes against HEAD).
-    if let Ok(out) = Command::new("git")
-        .args(["diff", "HEAD"])
-        .current_dir(project_root)
-        .output()
-    {
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).into_owned();
-        }
-    }
-
-    // Fallback for unborn HEAD (no commits yet): combine staged + unstaged diffs.
-    let mut combined = String::new();
-    for args in [&["diff", "--cached"][..], &["diff"][..]] {
-        if let Ok(out) = Command::new("git")
-            .args(args)
-            .current_dir(project_root)
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if !text.trim().is_empty() {
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&text);
-                }
-            }
-        }
-    }
-
     combined
 }
 
-/// Render untracked (respecting `.gitignore`) regular files as unified
-/// `new file` diffs. Binary and oversized files are reported by name/size so
-/// the judge still sees that they exist without inflating the prompt.
-fn collect_untracked_diff(project_root: &Path) -> String {
-    let Ok(out) = Command::new("git")
-        .args(["ls-files", "--others", "--exclude-standard", "-z"])
-        .current_dir(project_root)
-        .output()
-    else {
-        return String::new();
+fn path_from_git_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn canonical_project_root(project_root: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(project_root).map_err(|e| {
+        VeriGuardError::Auditor(format!(
+            "failed to canonicalize project root {}: {e}",
+            project_root.display()
+        ))
+    })?;
+    Ok(policy::strip_verbatim_prefix(&canonical))
+}
+
+fn is_safe_relative_path(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        return false;
+    }
+    path.components()
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let normalized = policy::normalize_lexical(&policy::strip_verbatim_prefix(path));
+    let mut rendered = policy::to_forward_slash(&normalized);
+    if cfg!(windows) {
+        rendered = rendered.to_ascii_lowercase();
+    }
+    rendered.trim_end_matches('/').to_string()
+}
+
+fn configured_key_path(config: &Config, project_root: &Path) -> Option<PathBuf> {
+    let raw = config.cross_auditor.api_key_file.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let expanded = expand_tilde(raw);
+    Some(if expanded.is_absolute() {
+        expanded
+    } else {
+        project_root.join(expanded)
+    })
+}
+
+fn is_configured_key_path(configured: Option<&Path>, candidate: &Path) -> bool {
+    let Some(configured) = configured else {
+        return false;
     };
-    if !out.status.success() {
-        return String::new();
+    if normalized_path_key(configured) == normalized_path_key(candidate) {
+        return true;
+    }
+    match (fs::canonicalize(configured), fs::canonicalize(candidate)) {
+        (Ok(a), Ok(b)) => normalized_path_key(&a) == normalized_path_key(&b),
+        _ => false,
+    }
+}
+
+fn open_read_no_follow(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+        .open(path)
+        .map_err(|e| VeriGuardError::Auditor(format!("failed to open {}: {e}", path.display())))
+}
+
+/// Read a project file through one handle, confined to the project root and
+/// bounded so a growing file cannot exceed the audit budget (no
+/// symlink_metadata-then-read TOCTOU). Symlinks are recorded by name/type,
+/// never followed.
+fn inspect_project_file(
+    project_root: &Path,
+    root_canonical: &Path,
+    rel: &Path,
+    hard_cap_bytes: u64,
+    read_limit_bytes: u64,
+) -> Result<ProjectFile> {
+    if !is_safe_relative_path(rel) {
+        return Err(VeriGuardError::Auditor(format!(
+            "refusing to read unsafe git path '{}'",
+            rel.display()
+        )));
+    }
+    let lexical = project_root.join(rel);
+    let link_meta = fs::symlink_metadata(&lexical).map_err(|e| {
+        VeriGuardError::Auditor(format!("failed to inspect {}: {e}", lexical.display()))
+    })?;
+    if link_meta.file_type().is_symlink() {
+        let target = fs::read_link(&lexical)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "<unreadable link target>".to_string());
+        return Ok(ProjectFile::Symlink { target });
+    }
+    if !link_meta.is_file() {
+        return Ok(ProjectFile::Other);
     }
 
-    let listing = String::from_utf8_lossy(&out.stdout);
-    let paths: Vec<&str> = listing.split('\0').filter(|p| !p.is_empty()).collect();
-    let mut rendered = String::new();
-    let mut included = 0usize;
+    let canonical = fs::canonicalize(&lexical).map_err(|e| {
+        VeriGuardError::Auditor(format!("failed to resolve {}: {e}", lexical.display()))
+    })?;
+    let canonical = policy::strip_verbatim_prefix(&canonical);
+    if !canonical.starts_with(root_canonical) {
+        return Err(VeriGuardError::Auditor(format!(
+            "refusing to read '{}': resolves outside the project root",
+            rel.display()
+        )));
+    }
 
-    for (index, raw_path) in paths.iter().enumerate() {
-        if included >= MAX_UNTRACKED_FILES {
-            rendered.push_str(&format!(
-                "\n... [VeriGuard: {} further untracked file(s) omitted from this audit input; \
-                 run `git status --porcelain` for the complete list]\n",
+    if link_meta.len() > hard_cap_bytes {
+        return Ok(ProjectFile::Oversized {
+            size_bytes: link_meta.len(),
+        });
+    }
+    if read_limit_bytes == 0 {
+        return Ok(ProjectFile::Regular {
+            size_bytes: link_meta.len(),
+        });
+    }
+
+    let file = open_read_no_follow(&canonical)?;
+    let handle_meta = file.metadata().map_err(|e| {
+        VeriGuardError::Auditor(format!("failed to stat {}: {e}", canonical.display()))
+    })?;
+    if !handle_meta.is_file() {
+        return Ok(ProjectFile::Other);
+    }
+    let mut buffer = Vec::new();
+    file.take(read_limit_bytes.saturating_add(1))
+        .read_to_end(&mut buffer)
+        .map_err(|e| {
+            VeriGuardError::Auditor(format!("failed to read {}: {e}", canonical.display()))
+        })?;
+    let hit_read_limit = buffer.len() as u64 > read_limit_bytes;
+    if hit_read_limit {
+        // More bytes than requested: keep only this bounded prefix and record
+        // that the rendered content is truncated.
+        buffer.truncate(read_limit_bytes as usize);
+    }
+    let size_bytes = handle_meta.len().max(buffer.len() as u64);
+    if buffer.contains(&0) {
+        return Ok(ProjectFile::Binary { size_bytes });
+    }
+    let bytes_len = buffer.len();
+    match String::from_utf8(buffer) {
+        Ok(text) => Ok(ProjectFile::Text {
+            text,
+            size_bytes,
+            truncated: hit_read_limit || size_bytes > bytes_len as u64,
+        }),
+        Err(_) => Ok(ProjectFile::Binary { size_bytes }),
+    }
+}
+
+fn list_untracked_paths(project_root: &Path) -> Result<Vec<PathBuf>> {
+    let out = run_git(
+        project_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    if !out.status.success() {
+        return Err(VeriGuardError::Auditor(format!(
+            "`git ls-files --others` failed in {}: {}",
+            project_root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(path_from_git_bytes)
+        .collect())
+}
+
+fn truncate_with_stats(s: &str, max_chars: usize) -> (String, bool, usize) {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return (s.to_string(), false, total);
+    }
+    (s.chars().take(max_chars).collect(), true, total)
+}
+
+/// Collect the working-tree diff: tracked changes (staged + unstaged) **plus**
+/// untracked new files. A reserved budget keeps untracked new files visible
+/// even when the tracked diff alone would exhaust `MAX_DIFF_CHARS`; all
+/// truncation/omission facts are returned as notes rendered outside the diff.
+fn collect_git_diff(
+    config: &Config,
+    project_root: &Path,
+    state: RepoState,
+) -> Result<CollectedDiff> {
+    let untracked_paths = if state == RepoState::NotGit {
+        Vec::new()
+    } else {
+        list_untracked_paths(project_root)?
+    };
+    let mut notes = Vec::new();
+
+    let tracked_budget = if untracked_paths.is_empty() {
+        MAX_DIFF_CHARS
+    } else {
+        MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
+    };
+    let tracked_raw = collect_tracked_diff(project_root, state)?;
+    let (tracked, tracked_truncated, tracked_total) =
+        truncate_with_stats(&tracked_raw, tracked_budget);
+    if tracked_truncated {
+        notes.push(format!(
+            "Tracked diff truncated: showing {tracked_budget} of {tracked_total} characters; \
+             the omitted remainder may contain additional changes."
+        ));
+    }
+
+    let root_canonical = canonical_project_root(project_root)?;
+    let remaining = MAX_DIFF_CHARS.saturating_sub(tracked.chars().count());
+    let (untracked_body, untracked_files, untracked_notes) = render_untracked_files(
+        config,
+        project_root,
+        &root_canonical,
+        &untracked_paths,
+        remaining,
+    )?;
+    notes.extend(untracked_notes);
+
+    let mut body = join_non_empty(&[tracked, untracked_body]);
+    let body_chars = body.chars().count();
+    if body_chars > MAX_DIFF_CHARS {
+        body = body.chars().take(MAX_DIFF_CHARS).collect();
+        notes.push(format!(
+            "Diff body truncated at {MAX_DIFF_CHARS} characters; the untracked-file manifest above is complete."
+        ));
+    }
+
+    Ok(CollectedDiff {
+        body,
+        untracked_files,
+        notes,
+    })
+}
+
+/// Render untracked files as `new file` diffs within `budget` characters.
+/// The manifest (`UntrackedFileSummary`) is always returned separately so file
+/// names survive any diff truncation.
+fn render_untracked_files(
+    config: &Config,
+    project_root: &Path,
+    root_canonical: &Path,
+    paths: &[PathBuf],
+    mut budget: usize,
+) -> Result<(String, Vec<UntrackedFileSummary>, Vec<String>)> {
+    let mut body = String::new();
+    let mut summaries = Vec::new();
+    let mut notes = Vec::new();
+    let configured_key = configured_key_path(config, project_root);
+    let mut content_omitted = 0usize;
+    let mut content_truncated = 0usize;
+    let mut key_redacted = false;
+
+    for (index, rel) in paths.iter().enumerate() {
+        if summaries.len() >= MAX_UNTRACKED_FILES {
+            notes.push(format!(
+                "{} further untracked file(s) were omitted from the audit manifest; \
+                 run `git status --porcelain` for the complete list.",
                 paths.len() - index
             ));
             break;
         }
 
-        let full = project_root.join(raw_path);
-        // `symlink_metadata` avoids following symlinks outside the project (e.g.
-        // a new symlink pointing at /dev/zero or a huge file).
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
+        let candidate = project_root.join(rel);
+        if is_configured_key_path(configured_key.as_deref(), &candidate) {
+            key_redacted = true;
             continue;
         }
 
-        let display = display_path(raw_path);
-        rendered.push_str(&format!(
-            "diff --git a/{display} b/{display}\nnew file mode 100644\n--- /dev/null\n+++ b/{display}\n"
-        ));
-
-        if meta.len() > MAX_UNTRACKED_FILE_BYTES {
-            rendered.push_str(&format!(
-                "[VeriGuard: untracked new file omitted from diff body; size {} bytes exceeds the {} byte embedding limit]\n",
-                meta.len(),
-                MAX_UNTRACKED_FILE_BYTES
-            ));
+        let display = display_path(rel);
+        let can_inline = budget >= 256;
+        let read_limit = if can_inline {
+            (budget.saturating_mul(4) as u64).min(MAX_UNTRACKED_FILE_BYTES)
         } else {
-            match fs::read(&full) {
-                Ok(bytes) => match std::str::from_utf8(&bytes) {
-                    Ok(text) => append_new_file_hunk(&mut rendered, text),
-                    Err(_) => rendered
-                        .push_str(&format!("Binary files /dev/null and b/{display} differ\n")),
-                },
-                Err(err) => rendered.push_str(&format!(
-                    "[VeriGuard: untracked new file could not be read: {err}]\n"
-                )),
-            }
-        }
+            0
+        };
+        let inspected = inspect_project_file(
+            project_root,
+            root_canonical,
+            rel,
+            MAX_UNTRACKED_FILE_BYTES,
+            read_limit,
+        )?;
 
-        included += 1;
-        rendered.push('\n');
+        match inspected {
+            ProjectFile::Text {
+                text,
+                size_bytes,
+                truncated,
+            } => {
+                let (rendered_text, truncated_by_budget, _) =
+                    truncate_with_stats(&text, budget.min(6_000));
+                let header = format!(
+                    "diff --git a/{display} b/{display}\nnew file mode 100644\n--- /dev/null\n+++ b/{display}\n"
+                );
+                let before = body.chars().count();
+                body.push_str(&header);
+                append_new_file_hunk(&mut body, &rendered_text);
+                let added = body.chars().count().saturating_sub(before);
+                budget = budget.saturating_sub(added);
+                let content_truncated_here = truncated || truncated_by_budget;
+                if content_truncated_here {
+                    content_truncated += 1;
+                }
+                summaries.push(UntrackedFileSummary {
+                    path: display,
+                    kind: "text".to_string(),
+                    size_bytes,
+                    inlined: true,
+                });
+            }
+            ProjectFile::Binary { size_bytes } => summaries.push(UntrackedFileSummary {
+                path: display,
+                kind: "binary".to_string(),
+                size_bytes,
+                inlined: false,
+            }),
+            ProjectFile::Oversized { size_bytes } => summaries.push(UntrackedFileSummary {
+                path: display,
+                kind: "oversized".to_string(),
+                size_bytes,
+                inlined: false,
+            }),
+            ProjectFile::Symlink { target } => {
+                notes.push(format!(
+                    "Untracked symlink '{display}' was listed but not followed (target: {target})."
+                ));
+                summaries.push(UntrackedFileSummary {
+                    path: display,
+                    kind: "symlink".to_string(),
+                    size_bytes: 0,
+                    inlined: false,
+                });
+            }
+            ProjectFile::Regular { size_bytes } => {
+                content_omitted += 1;
+                summaries.push(UntrackedFileSummary {
+                    path: display,
+                    kind: "regular".to_string(),
+                    size_bytes,
+                    inlined: false,
+                });
+            }
+            ProjectFile::Other => summaries.push(UntrackedFileSummary {
+                path: display,
+                kind: "other".to_string(),
+                size_bytes: 0,
+                inlined: false,
+            }),
+        }
     }
 
-    rendered
+    if key_redacted {
+        notes.push(
+            "The configured cross_auditor.api_key_file was excluded from the audit input."
+                .to_string(),
+        );
+    }
+    if content_omitted > 0 {
+        notes.push(format!(
+            "Content of {content_omitted} untracked regular file(s) was omitted to stay within the diff budget; \
+             their names/kinds are listed in the untracked-file manifest."
+        ));
+    }
+    if content_truncated > 0 {
+        notes.push(format!(
+            "Content of {content_truncated} untracked text file(s) was truncated to stay within the diff budget."
+        ));
+    }
+
+    Ok((body, summaries, notes))
 }
 
 fn append_new_file_hunk(rendered: &mut String, content: &str) {
@@ -542,11 +978,13 @@ fn append_new_file_hunk(rendered: &mut String, content: &str) {
     }
 }
 
-/// Normalize a git path for diff headers and keep control characters from
-/// injecting fake diff lines into the prompt.
-fn display_path(raw_path: &str) -> String {
-    let mut rendered = String::with_capacity(raw_path.len());
-    for ch in raw_path.replace('\\', "/").chars() {
+/// Normalize a git path for display/diff headers and keep control characters
+/// from injecting fake diff lines into the prompt. I/O always uses the native
+/// `Path` (see `path_from_git_bytes`).
+fn display_path(raw_path: &Path) -> String {
+    let lossy = raw_path.to_string_lossy().replace('\\', "/");
+    let mut rendered = String::with_capacity(lossy.len());
+    for ch in lossy.chars() {
         match ch {
             '\n' => rendered.push_str("\\n"),
             '\r' => rendered.push_str("\\r"),
@@ -561,66 +999,67 @@ fn display_path(raw_path: &str) -> String {
     rendered
 }
 
-/// Truncate an assembled diff while telling the judge that content was omitted
-/// (and how much), so a short excerpt is never mistaken for the whole change.
-fn truncate_diff(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max_chars).collect();
-    out.push_str(&format!(
-        "\n... [VeriGuard: diff truncated; showing {max_chars} of {total} chars. \
-         The omitted remainder may contain additional changes.]"
-    ));
-    out
-}
-
 /// Collect modified/untracked `.md` files in the working tree (excluding the contract file).
+/// Paths are validated against the project root and read through the same
+/// bounded/no-follow helper as untracked files; unexpected IO errors fail closed.
 fn collect_modified_markdown_files(
     project_root: &Path,
+    state: RepoState,
     contract_file: &str,
-) -> Vec<(String, String)> {
-    let mut results = Vec::new();
-    let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(project_root)
-        .output()
-    else {
-        return results;
-    };
+) -> Result<Vec<(String, String)>> {
+    if state == RepoState::NotGit {
+        return Ok(Vec::new());
+    }
+    let out = run_git(project_root, &["status", "--porcelain", "-z"])?;
     if !out.status.success() {
-        return results;
+        return Err(VeriGuardError::Auditor(format!(
+            "`git status --porcelain -z` failed in {}: {}",
+            project_root.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
     }
 
+    let root_canonical = canonical_project_root(project_root)?;
     let contract_norm = contract_file.replace('\\', "/");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if line.len() < 4 {
+    let mut results = Vec::new();
+    let mut entries = out.stdout.split(|byte| *byte == 0);
+
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
             continue;
         }
-        let path_part = line[3..].trim();
-        // Handle rename syntax `old -> new`
-        let rel = path_part
-            .rsplit(" -> ")
-            .next()
-            .unwrap_or(path_part)
-            .trim_matches('"');
-        let rel_norm = rel.replace('\\', "/");
+        let status = &entry[..2];
+        // `-z` rename/copy entries are followed by the original path as a
+        // separate NUL-delimited field; consume it before processing `entry`.
+        if status.contains(&b'R') || status.contains(&b'C') {
+            let _ = entries.next();
+        }
+        let rel = path_from_git_bytes(&entry[3..]);
+        let rel_norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(&rel));
         if rel_norm == contract_norm {
             continue;
         }
         if !rel_norm.to_ascii_lowercase().ends_with(".md") {
             continue;
         }
-        let full = project_root.join(rel);
-        if full.is_file() {
-            if let Ok(content) = fs::read_to_string(&full) {
-                results.push((rel_norm, truncate_chars(&content, MAX_MD_FILE_CHARS)));
+        match inspect_project_file(
+            project_root,
+            &root_canonical,
+            &rel,
+            MAX_MD_FILE_BYTES,
+            MAX_MD_FILE_BYTES,
+        )? {
+            ProjectFile::Text { text, .. } => {
+                results.push((rel_norm, truncate_chars(&text, MAX_MD_FILE_CHARS)));
             }
+            ProjectFile::Binary { .. }
+            | ProjectFile::Oversized { .. }
+            | ProjectFile::Symlink { .. }
+            | ProjectFile::Regular { .. }
+            | ProjectFile::Other => {}
         }
     }
-    results
+    Ok(results)
 }
 
 /// Strip or neutralize potentially sensitive/meta-trigger keywords before sending context
@@ -730,6 +1169,32 @@ Respond ONLY with a single valid JSON object matching this exact schema:\n\
             user.push_str(&desensitize_text(content));
             user.push_str("\n\n");
         }
+    }
+
+    if !input.untracked_files.is_empty() {
+        user.push_str("## Untracked New Files (not staged or committed)\n");
+        for file in &input.untracked_files {
+            user.push_str(&format!(
+                "- {} [{}] {} byte(s) — {}\n",
+                file.path,
+                file.kind,
+                file.size_bytes,
+                if file.inlined {
+                    "content diff included below"
+                } else {
+                    "name/type only"
+                }
+            ));
+        }
+        user.push('\n');
+    }
+
+    if !input.audit_notes.is_empty() {
+        user.push_str("## Audit Input Notices (limits and redactions)\n");
+        for note in &input.audit_notes {
+            user.push_str(&format!("- {}\n", desensitize_text(note)));
+        }
+        user.push('\n');
     }
 
     if !input.ml_findings.is_empty() {
@@ -1569,36 +2034,299 @@ mod tests {
         let oversized = vec![b'x'; MAX_UNTRACKED_FILE_BYTES as usize + 1];
         fs::write(root.join("generated.log"), &oversized).unwrap();
 
-        let diff = collect_git_diff(&root);
+        let state = git_repo_state(&root).unwrap();
+        let diff = collect_git_diff(&Config::default(), &root, state).unwrap();
         assert!(
-            diff.contains("Binary files /dev/null and b/weights.bin differ"),
-            "binary marker missing:\n{diff}"
-        );
-        assert!(!diff.contains("\0"), "binary bytes must not be inlined");
-        assert!(
-            diff.contains("diff --git a/generated.log b/generated.log"),
-            "oversized file name missing:\n{diff}"
+            !diff.body.contains("\0"),
+            "binary bytes must not be inlined"
         );
         assert!(
-            diff.contains("exceeds the") && diff.contains("embedding limit"),
-            "oversized marker missing:\n{diff}"
+            diff.untracked_files
+                .iter()
+                .any(|f| f.path == "weights.bin" && f.kind == "binary"),
+            "binary file must be classified in the manifest: {:?}",
+            diff.untracked_files
+        );
+        assert!(
+            diff.untracked_files
+                .iter()
+                .any(|f| f.path == "generated.log" && f.kind == "oversized"),
+            "oversized file must be classified in the manifest: {:?}",
+            diff.untracked_files
+        );
+        assert!(
+            diff.body.trim().is_empty(),
+            "binary/oversized content must not be inlined: {}",
+            diff.body
         );
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn truncated_audit_diff_reports_original_length() {
+    fn truncate_with_stats_reports_original_length() {
         let overlong = "a".repeat(MAX_DIFF_CHARS + 500);
-        let truncated = truncate_diff(&overlong, MAX_DIFF_CHARS);
-        assert!(truncated.contains("diff truncated"), "{truncated}");
+        let (truncated, was_truncated, total) = truncate_with_stats(&overlong, MAX_DIFF_CHARS);
+        assert!(was_truncated);
+        assert_eq!(total, overlong.chars().count());
+        assert_eq!(truncated.chars().count(), MAX_DIFF_CHARS);
+        let (short, was_truncated, _) = truncate_with_stats("short", MAX_DIFF_CHARS);
+        assert!(!was_truncated);
+        assert_eq!(short, "short");
+    }
+
+    #[test]
+    fn untracked_nul_byte_is_treated_as_binary() {
+        let root = unique_temp_dir("untracked_nul");
+        init_test_repo(&root);
+        // Valid UTF-8 but contains a NUL byte: still binary.
+        fs::write(root.join("nul.txt"), b"prefix\0secret suffix").unwrap();
+
+        let state = git_repo_state(&root).unwrap();
+        let diff = collect_git_diff(&Config::default(), &root, state).unwrap();
         assert!(
-            truncated.contains(&format!(
-                "showing {MAX_DIFF_CHARS} of {} chars",
-                overlong.chars().count()
-            )),
-            "truncation marker must state original length: {truncated}"
+            !diff.body.contains("secret suffix"),
+            "NUL-containing file content must not be inlined"
         );
-        assert_eq!(truncate_diff("short", MAX_DIFF_CHARS), "short");
+        assert!(diff
+            .untracked_files
+            .iter()
+            .any(|f| f.path == "nul.txt" && f.kind == "binary"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_head_diff_includes_staged_unstaged_and_untracked() {
+        let root = unique_temp_dir("no_head_diff");
+        init_test_repo(&root);
+
+        fs::write(root.join("staged.txt"), "staged line\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "staged.txt"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        fs::write(root.join("staged.txt"), "staged line\nunstaged line\n").unwrap();
+        fs::write(root.join("untracked.txt"), "untracked line\n").unwrap();
+
+        let state = git_repo_state(&root).unwrap();
+        assert_eq!(state, RepoState::NoHead);
+        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        assert!(
+            collected.body.contains("+staged line"),
+            "staged diff missing:\n{}",
+            collected.body
+        );
+        assert!(
+            collected.body.contains("+unstaged line"),
+            "unstaged diff missing:\n{}",
+            collected.body
+        );
+        assert!(
+            collected.body.contains("untracked.txt") && collected.body.contains("+untracked line"),
+            "untracked diff missing:\n{}",
+            collected.body
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_git_directory_is_not_an_error() {
+        let root = unique_temp_dir("non_git");
+        fs::write(root.join("notes.txt"), "hello\n").unwrap();
+        assert_eq!(git_repo_state(&root).unwrap(), RepoState::NotGit);
+        let collected = collect_git_diff(&Config::default(), &root, RepoState::NotGit).unwrap();
+        assert!(collected.body.is_empty());
+        assert!(collected.untracked_files.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_tracked_diff_still_lists_and_inlines_untracked_files() {
+        let root = unique_temp_dir("mixed_overflow");
+        init_test_repo(&root);
+
+        fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "tracked.txt"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+
+        // A tracked diff far larger than the whole char budget.
+        let huge = format!("{}\n", "x".repeat(MAX_DIFF_CHARS + 5_000));
+        fs::write(root.join("tracked.txt"), &huge).unwrap();
+        for index in 0..3 {
+            fs::write(
+                root.join(format!("new_{index}.py")),
+                format!("VALUE_{index} = {index}\n"),
+            )
+            .unwrap();
+        }
+
+        let state = git_repo_state(&root).unwrap();
+        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        assert!(
+            collected
+                .notes
+                .iter()
+                .any(|note| note.contains("Tracked diff truncated")),
+            "tracked truncation note missing: {:?}",
+            collected.notes
+        );
+        assert_eq!(collected.untracked_files.len(), 3);
+        for index in 0..3 {
+            assert!(
+                collected
+                    .untracked_files
+                    .iter()
+                    .any(|f| f.path == format!("new_{index}.py") && f.inlined),
+                "new_{index}.py must be listed and inlined: {:?}",
+                collected.untracked_files
+            );
+            assert!(
+                collected
+                    .body
+                    .contains(&format!("+VALUE_{index} = {index}")),
+                "new_{index}.py content missing from diff body"
+            );
+        }
+        let input = AuditInput {
+            git_diff: collected.body,
+            untracked_files: collected.untracked_files,
+            audit_notes: collected.notes,
+            ..AuditInput::default()
+        };
+        let (_, prompt) = build_desensitized_prompts(&input);
+        assert!(prompt.contains("## Untracked New Files"));
+        assert!(prompt.contains("## Audit Input Notices"));
+        assert!(prompt.contains("new_0.py"));
+        assert!(prompt.contains("Tracked diff truncated"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn untracked_manifest_omission_notice_survives_tracked_overflow() {
+        let root = unique_temp_dir("manifest_cap");
+        init_test_repo(&root);
+        fs::write(root.join("tracked.txt"), "base\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "tracked.txt"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        fs::write(
+            root.join("tracked.txt"),
+            format!("{}\n", "y".repeat(MAX_DIFF_CHARS + 5_000)),
+        )
+        .unwrap();
+        for index in 0..(MAX_UNTRACKED_FILES + 5) {
+            fs::write(root.join(format!("f_{index:03}.txt")), "z\n").unwrap();
+        }
+
+        let state = git_repo_state(&root).unwrap();
+        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        assert_eq!(collected.untracked_files.len(), MAX_UNTRACKED_FILES);
+        assert!(
+            collected
+                .notes
+                .iter()
+                .any(|note| note.contains("further untracked file(s) were omitted")),
+            "omission note must be outside the diff body: {:?}",
+            collected.notes
+        );
+        let input = AuditInput {
+            git_diff: collected.body,
+            untracked_files: collected.untracked_files,
+            audit_notes: collected.notes,
+            ..AuditInput::default()
+        };
+        let (_, prompt) = build_desensitized_prompts(&input);
+        assert!(prompt.contains("further untracked file(s) were omitted"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn untracked_symlink_is_listed_but_not_read() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("untracked_symlink");
+        init_test_repo(&root);
+        let outside = unique_temp_dir("outside_secret");
+        let secret_path = outside.join("secret.md");
+        fs::write(&secret_path, "OUTSIDE_SECRET_CONTENT\n").unwrap();
+        symlink(&secret_path, root.join("linked.md")).unwrap();
+
+        let state = git_repo_state(&root).unwrap();
+        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        assert!(!collected.body.contains("OUTSIDE_SECRET_CONTENT"));
+        assert!(collected
+            .untracked_files
+            .iter()
+            .any(|f| f.path == "linked.md" && f.kind == "symlink"));
+        let markdown =
+            collect_modified_markdown_files(&root, state, "RESEARCH_CONTRACT.md").unwrap();
+        assert!(
+            !markdown
+                .iter()
+                .any(|(_, content)| content.contains("OUTSIDE_SECRET_CONTENT")),
+            "markdown collection must not follow symlinks: {markdown:?}"
+        );
+        assert!(
+            collected
+                .notes
+                .iter()
+                .any(|note| note.contains("symlink") && note.contains("not followed")),
+            "symlink note missing: {:?}",
+            collected.notes
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn configured_api_key_file_is_redacted_from_untracked_input() {
+        let root = unique_temp_dir("key_redaction");
+        init_test_repo(&root);
+        fs::write(root.join("judge.key"), "SECRET_JUDGE_KEY_DO_NOT_LEAK").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.cross_auditor.api_key_file = Some("judge.key".to_string());
+        let payload = HookPayload::from_json_str(
+            r#"{"session_id":"key-session","last_assistant_message":"done"}"#,
+        )
+        .unwrap();
+        let input = assemble_audit_input(&cfg, &root, &payload).unwrap();
+        assert!(!input.git_diff.contains("SECRET_JUDGE_KEY_DO_NOT_LEAK"));
+        assert!(!format!("{:?}", input.untracked_files).contains("judge.key"));
+        assert!(
+            input
+                .audit_notes
+                .iter()
+                .any(|note| note.contains("api_key_file") && note.contains("excluded")),
+            "redaction note missing: {:?}",
+            input.audit_notes
+        );
+        let (_, prompt) = build_desensitized_prompts(&input);
+        assert!(!prompt.contains("SECRET_JUDGE_KEY_DO_NOT_LEAK"));
+        let _ = fs::remove_dir_all(&root);
     }
 }
