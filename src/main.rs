@@ -349,7 +349,7 @@ fn help_schema() -> Value {
         "notes": [
             "Hook subcommands read one Hook JSON object from stdin.",
             "--format antigravity only changes hook subcommands; other commands ignore it with a warning.",
-            "On a block, report the 16-hex request_id to a human; agents must not run `veriguard approve` themselves.",
+            "On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line; if present give that id to a human (never self-approve). A sealed path (完全封死) has no approve line and no request id: ask the user to change veriguard.toml. delegated/audit tiers do not block.",
             "The CLI name is `veriguard`; there is no `vg` alias."
         ],
         "commands": [

@@ -123,6 +123,29 @@ fn agent_docs_schema_and_help_stay_in_sync() {
     let schema: Value = serde_json::from_slice(&schema_out.stdout).expect("valid schema JSON");
     assert_eq!(schema["name"], Value::String("veriguard".to_string()));
     assert!(schema["version"].is_string());
+    let notes = schema["notes"]
+        .as_array()
+        .expect("notes array")
+        .iter()
+        .filter_map(|note| note.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        notes.contains("veriguard approve <16-hex-id> --reason"),
+        "help --json notes must point at the approve line: {notes}"
+    );
+    assert!(
+        notes.contains("no request id"),
+        "help --json notes must explain sealed paths have no request id: {notes}"
+    );
+    assert!(
+        notes.contains("delegated/audit tiers do not block"),
+        "help --json notes must explain delegated/audit tiers: {notes}"
+    );
+    assert!(
+        !notes.contains("report the 16-hex request_id to a human"),
+        "stale unconditional request_id guidance must be gone: {notes}"
+    );
     let commands = schema["commands"]
         .as_array()
         .expect("commands must be an array");
