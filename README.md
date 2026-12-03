@@ -117,7 +117,7 @@ veriguard vault log --limit 20
 veriguard vault restore <snapshot-id>
 ```
 
-You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand.
+You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent`, while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output (and warn if the flag is present).
 
 ---
 

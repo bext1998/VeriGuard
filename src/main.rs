@@ -202,8 +202,18 @@ fn run_entrypoint() -> i32 {
     };
 
     let format = cli.format;
-    if format == OutputFormat::Antigravity {
+    if format == OutputFormat::Antigravity && is_hook_command(&cli.command) {
         return run_antigravity(cli);
+    }
+    if format == OutputFormat::Antigravity {
+        // `--format` only changes hook I/O. Human/CLI subcommands (`vault`, `ui`,
+        // `scan`, …) must still run normally instead of printing an empty `{}`.
+        eprintln!(
+            "[VeriGuard WARN] --format antigravity only applies to hook subcommands \
+             (session-init, pre-tool, post-ml-lint, post-tool, audit-intent); \
+             running `{}` with its normal output.",
+            command_label(&cli.command)
+        );
     }
 
     match execute(cli) {
@@ -227,6 +237,35 @@ fn run_entrypoint() -> i32 {
                 0
             }
         }
+    }
+}
+
+/// Subcommands that speak the hook protocol on stdin/stdout. Everything else is
+/// a human/CLI command and must never be routed through `run_antigravity`.
+fn is_hook_command(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::SessionInit
+            | Commands::PreTool
+            | Commands::PostMlLint
+            | Commands::PostTool
+            | Commands::AuditIntent
+    )
+}
+
+fn command_label(command: &Commands) -> &'static str {
+    match command {
+        Commands::SessionInit => "session-init",
+        Commands::PreTool => "pre-tool",
+        Commands::PostMlLint => "post-ml-lint",
+        Commands::PostTool => "post-tool",
+        Commands::AuditIntent => "audit-intent",
+        Commands::Approve { .. } => "approve",
+        Commands::Grants { .. } => "grants",
+        Commands::Scan { .. } => "scan",
+        Commands::Status { .. } => "status",
+        Commands::Vault { .. } => "vault",
+        Commands::Ui { .. } => "ui",
     }
 }
 

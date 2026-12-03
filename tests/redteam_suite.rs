@@ -1498,3 +1498,91 @@ fn rt10_read_only_access_to_protected_paths_is_allowed() {
         );
     }
 }
+
+// ============================================================================
+// `--format antigravity` must not swallow non-hook subcommands (#5)
+// ============================================================================
+#[test]
+fn antigravity_format_only_applies_to_hook_subcommands() {
+    let ws = TestWorkspace::new("antigravity_non_hook");
+
+    // `vault log` is not a hook subcommand: it must print the snapshot log,
+    // not a bare `{}` that silently hides the failure.
+    let out = ws.run_veriguard(
+        &["--format", "antigravity", "vault", "log", "--limit", "5"],
+        None,
+    );
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "vault log must succeed. stderr={}",
+        stderr_str(&out)
+    );
+    let stdout = stdout_str(&out);
+    assert!(
+        stdout.contains("No snapshots found in vault"),
+        "--format antigravity vault log must emit the normal vault log, got: {stdout:?}"
+    );
+    assert_ne!(stdout.trim(), "{}", "vault log must not collapse to `{{}}`");
+    assert!(
+        stderr_str(&out).contains("--format antigravity only applies to hook subcommands"),
+        "user must be told the format flag was ignored. stderr={}",
+        stderr_str(&out)
+    );
+
+    // `scan --json` is also a normal CLI command and must keep producing JSON.
+    let scan = ws.run_veriguard(&["--format", "antigravity", "scan", "--json"], None);
+    assert_eq!(
+        exit_code(&scan),
+        0,
+        "scan --json must succeed. stderr={}",
+        stderr_str(&scan)
+    );
+    let scan_stdout = stdout_str(&scan);
+    let parsed: Value = serde_json::from_str(&scan_stdout)
+        .unwrap_or_else(|e| panic!("scan --json output must be valid JSON: {e}\n{scan_stdout}"));
+    assert!(
+        parsed.get("suggestions").is_some(),
+        "scan output must be the real scan result, got: {scan_stdout}"
+    );
+
+    // Normal error handling still applies (fail-closed exit 2, never a silent `{}`).
+    let approve = ws.run_veriguard(
+        &["--format", "antigravity", "approve", "deadbeefdeadbeef"],
+        None,
+    );
+    assert_eq!(
+        exit_code(&approve),
+        2,
+        "approve of an unknown request must fail closed. stderr={}",
+        stderr_str(&approve)
+    );
+    assert!(
+        !stdout_str(&approve).trim().is_empty() || !stderr_str(&approve).trim().is_empty(),
+        "approve failure must produce a diagnostic"
+    );
+
+    // Hook subcommands keep using the Antigravity JSON protocol.
+    let hook_payload = json!({
+        "session_id": "agy-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/lib.py" }
+    })
+    .to_string();
+    let hook = ws.run_veriguard(
+        &["--format", "antigravity", "pre-tool"],
+        Some(&hook_payload),
+    );
+    assert_eq!(
+        exit_code(&hook),
+        0,
+        "antigravity pre-tool must succeed. stderr={}",
+        stderr_str(&hook)
+    );
+    assert!(
+        stdout_str(&hook).contains("\"decision\":\"allow\""),
+        "antigravity pre-tool must still emit a hook decision, got: {}",
+        stdout_str(&hook)
+    );
+}

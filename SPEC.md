@@ -253,7 +253,7 @@ Fail-closed principle: when a construct cannot be proven safe, it is blocked (lo
 
 ## 11. CLI & Web API Reference
 
-Subcommands (all accept global `--config`, `--project-root`, `--format`):
+Subcommands (all accept global `--config`, `--project-root`, `--format`). `--format antigravity` only changes hook I/O and applies to `session-init`, `pre-tool`, `post-ml-lint`, `post-tool`, and `audit-intent`; any other subcommand runs with its normal human/CLI output and prints a warning to stderr.
 
 | Subcommand | Purpose |
 | --- | --- |
