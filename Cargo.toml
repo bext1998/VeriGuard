@@ -18,7 +18,7 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.5"
 dirs = "5"
-getrandom = "0.2"
+getrandom = "0.4"
 globset = "0.4"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
