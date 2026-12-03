@@ -29,4 +29,4 @@ toml = "0.8"
 tree-sitter = "0.24"
 tree-sitter-bash = "0.23"
 tree-sitter-python = "0.23"
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", features = ["json"] }
