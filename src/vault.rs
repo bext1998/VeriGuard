@@ -1672,6 +1672,10 @@ mod tests {
             &objects_dir.join(&grant_hash),
             std::time::Duration::from_secs(7200),
         );
+        age_file(
+            &objects_dir.join(&baseline_hash),
+            std::time::Duration::from_secs(7200),
+        );
 
         // h1 is only referenced by the oldest snapshot, which retention drops.
         age_file(&objects_dir.join(&h1), std::time::Duration::from_secs(7200));
@@ -2029,6 +2033,35 @@ mod tests {
 
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_rejects_symlinked_objects_directory() {
+        use std::os::unix::fs::symlink;
+
+        let project = make_temp_dir("prune_obj_symlink_proj");
+        let vault_base = make_temp_dir("prune_obj_symlink_vault");
+        let outside = make_temp_dir("prune_obj_symlink_outside");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault = project_vault_dir(&cfg, &project);
+        fs::create_dir_all(&vault).unwrap();
+        symlink(&outside, vault.join("objects")).unwrap();
+
+        assert!(
+            prune_vault(
+                &cfg,
+                &project,
+                PruneOptions::from_config(&cfg).with_max_duration(None)
+            )
+            .is_err(),
+            "symlinked objects directory must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
