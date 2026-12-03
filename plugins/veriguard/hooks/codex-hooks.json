@@ -1,5 +1,5 @@
 {
-  "description": "VeriGuard v0.0.1 lifecycle hooks for OpenAI Codex CLI (fail-closed exit code 2)",
+  "description": "VeriGuard v0.1.0 lifecycle hooks for OpenAI Codex CLI (fail-closed exit code 2)",
   "hooks": {
     "SessionStart": [
       {
