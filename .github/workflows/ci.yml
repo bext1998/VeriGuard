@@ -73,7 +73,7 @@ jobs:
       - name: Build veriguard (debug)
         run: cargo build --bin veriguard
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: '20'
 
