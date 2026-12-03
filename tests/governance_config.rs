@@ -40,8 +40,8 @@ fn release_workflow_uses_least_privilege_and_validates_tags() {
     let ci =
         fs::read_to_string(manifest.join(".github/workflows/ci.yml")).expect("read CI workflow");
     assert!(
-        ci.contains("macos-latest"),
-        "CI must use a supported macOS runner"
+        ci.contains("macos-15"),
+        "CI must use the supported macOS 15 runner"
     );
     assert!(!ci.contains("macos-14"));
 
