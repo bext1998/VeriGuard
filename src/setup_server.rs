@@ -1017,7 +1017,7 @@ fn session_token_from_fill(
 }
 
 fn generate_session_token() -> Result<String> {
-    session_token_from_fill(|bytes| getrandom::getrandom(bytes).map_err(|err| err.to_string()))
+    session_token_from_fill(|bytes| getrandom::fill(bytes).map_err(|err| err.to_string()))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1170,23 +1170,25 @@ mod tests {
         let html = ureq::get(&base_url)
             .call()
             .expect("GET /")
-            .into_string()
+            .body_mut()
+            .read_to_string()
             .expect("html");
         assert!(html.contains(&token));
 
         // 2. Rejects unauthorized API call
         let unauth = ureq::get(&format!("{base_url}api/env")).call();
         match unauth {
-            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 403),
+            Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 403),
             other => panic!("expected 403, got {other:?}"),
         }
 
         // 3. Authorized /api/env succeeds
         let env: Value = ureq::get(&format!("{base_url}api/env"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .call()
             .expect("GET /api/env")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("env json");
         assert!(env["default_install_dir"].is_string());
 
@@ -1217,10 +1219,11 @@ mod tests {
 
         // 6. Graceful shutdown
         let shut: Value = ureq::post(&format!("{base_url}api/shutdown"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(json!({}))
             .expect("shutdown")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("json");
         assert_eq!(shut["ok"], Value::Bool(true));
         handle.join().expect("join").expect("clean exit");
