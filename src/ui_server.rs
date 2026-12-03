@@ -7,7 +7,6 @@ use crate::vault;
 use crate::{auditlog, Result, VeriGuardError};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -17,7 +16,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const INDEX_HTML: &str = include_str!("ui_assets/index.html");
 const STYLE_CSS: &str = include_str!("ui_assets/style.css");
@@ -86,7 +85,7 @@ impl UiServer {
         })?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
-        let token = generate_session_token(addr);
+        let token = generate_session_token()?;
 
         Ok(Self {
             listener,
@@ -715,26 +714,20 @@ fn is_allowed_localhost_host(host: &str) -> bool {
     matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
-fn generate_session_token(addr: SocketAddr) -> String {
-    let mut hasher = Sha256::new();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    hasher.update(now.as_nanos().to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    hasher.update(addr.to_string().as_bytes());
-    let stack_probe: usize = 0;
-    hasher.update((&stack_probe as *const usize as usize).to_le_bytes());
-    // `/dev/urandom` is an infinite character device: it never reaches EOF, so
-    // `fs::read` would grow the buffer until the process is OOM-killed. Read
-    // exactly 32 bytes instead (and stay quiet on platforms without the node).
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let mut extra = [0u8; 32];
-        if f.read_exact(&mut extra).is_ok() {
-            hasher.update(extra);
-        }
-    }
-    hex::encode(hasher.finalize())
+fn session_token_from_fill(
+    fill: impl FnOnce(&mut [u8; 32]) -> std::result::Result<(), String>,
+) -> Result<String> {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes).map_err(|err| {
+        VeriGuardError::Config(format!(
+            "failed to obtain a CSPRNG session token (failing closed): {err}"
+        ))
+    })?;
+    Ok(hex::encode(bytes))
+}
+
+fn generate_session_token() -> Result<String> {
+    session_token_from_fill(|bytes| getrandom::getrandom(bytes).map_err(|err| err.to_string()))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -877,8 +870,8 @@ mod tests {
     }
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
@@ -1357,5 +1350,20 @@ mod tests {
         // Reduced motion disables the new slide/fade animations.
         assert!(STYLE_CSS.contains("prefers-reduced-motion: reduce"));
         assert!(APP_JS.contains("prefers-reduced-motion: reduce"));
+    }
+
+    #[test]
+    fn ui_session_token_is_32_byte_csprng_and_fails_closed() {
+        let token_a = generate_session_token().expect("CSPRNG token");
+        let token_b = generate_session_token().expect("CSPRNG token");
+        assert_eq!(token_a.len(), 64, "32 bytes must hex-encode to 64 chars");
+        assert!(token_a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token_a, token_b);
+
+        let failed = session_token_from_fill(|_| Err("entropy unavailable".to_string()));
+        assert!(
+            failed.is_err(),
+            "token generation must fail closed when no CSPRNG is available"
+        );
     }
 }

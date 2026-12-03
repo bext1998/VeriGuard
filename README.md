@@ -96,7 +96,7 @@ veriguard ui
 veriguard ui --project-root /path/to/your/project --port 8765 --no-open
 ```
 
-The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
+The UI binds strictly to `127.0.0.1` with a per-session CSRF token generated from 32 bytes of OS CSPRNG entropy (startup fails closed if entropy is unavailable), and lets you:
 - Configure the **Cross-Model Auditor API** (`provider`, `model`, `endpoint_override`, `timeout_secs`, `contract_file`) with one-click provider presets.
 - Write the judge API key into an out-of-project `api_key_file` (with `0600` permissions on Unix, avoiding plaintext keys in `veriguard.toml` and avoiding DeepSeek Harness subprocess environment scrubbing).
 - Run a live **Test Connection** check against the configured auditor model before running an agent.

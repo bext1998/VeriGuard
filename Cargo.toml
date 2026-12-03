@@ -17,6 +17,7 @@ path = "src/bin/veriguard_setup.rs"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
+getrandom = "0.2"
 globset = "0.4"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,16 @@
+# Security-sensitive files require review from the maintainer.
+/src/policy.rs                     @bext1998
+/src/grants.rs                     @bext1998
+/src/bash_guard.rs                 @bext1998
+/src/ui_server.rs                  @bext1998
+/src/setup_server.rs               @bext1998
+/src/auditor.rs                    @bext1998
+/src/vault.rs                      @bext1998
+/src/config.rs                     @bext1998
+/.github/                          @bext1998
+/scripts/                          @bext1998
+/Cargo.toml                        @bext1998
+/Cargo.lock                        @bext1998
+/configs/veriguard.example.toml    @bext1998
+/plugins/veriguard/hooks/          @bext1998
+/plugins/dsh-veriguard/index.js    @bext1998

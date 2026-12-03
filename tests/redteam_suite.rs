@@ -1943,6 +1943,24 @@ fn antigravity_non_hook_commands_do_not_read_open_stdin() {
         .and_then(|rest| rest.split('"').next())
         .expect("session token in UI HTML")
         .to_string();
+    assert_eq!(
+        token.len(),
+        64,
+        "session token must be 32 random bytes as hex"
+    );
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(
+        token,
+        "0".repeat(64),
+        "token must not be a fixed placeholder"
+    );
+    match ureq::get(&format!("{url}/api/state")).call() {
+        Err(ureq::Error::Status(code, _)) => {
+            assert_eq!(code, 403, "missing token must be rejected")
+        }
+        other => panic!("missing session token must be rejected, got {other:?}"),
+    }
+
     let shutdown: Value = ureq::post(&format!("{url}/api/shutdown"))
         .set("X-VeriGuard-Token", &token)
         .send_json(json!({}))

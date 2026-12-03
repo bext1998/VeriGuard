@@ -275,7 +275,7 @@ Agent-facing contract: `veriguard --help` documents the exit-code contract and a
 | `vault log [--limit N] [--json]` | Snapshot inspection, disk-usage summary, and retention settings. |
 | `vault prune [--keep-days N] [--keep-snapshots N] [--dry-run] [--json]` | Apply snapshot retention, then GC CAS objects unreferenced by any remaining snapshot, baseline entry, or grant. |
 | `vault restore <id>` | Restore a snapshot byte-for-byte. |
-| `ui [--port P] [--no-open]` | Local Web UI (127.0.0.1, per-session token + CSP). |
+| `ui [--port P] [--no-open]` | Local Web UI (127.0.0.1, per-session token + CSP). The session token is 32 bytes from the OS CSPRNG (`getrandom`), hex-encoded; failure to obtain entropy aborts server startup (fail-closed). The setup wizard uses the same token generation. |
 | `help [--json]` | Human help (includes `EXIT CODES` / `AGENT NOTES`) or the machine-readable CLI schema (`name`, `version`, `exit_codes`, `notes`, `commands[]` with `stdin`/`json`/`exit_codes`/`summary`/`examples`). Works even when `veriguard.toml` is absent or corrupt. |
 
 Web API (token-gated): `GET /api/state` (config, grants, audit tail, protection entries, snapshots, contract), `POST /api/config`, `/api/key-file`, `/api/test-connection`, `/api/contract`, `/api/grants/approve`, `/api/grants/revoke`, `POST /api/scan/apply`, `GET /api/scan`, `GET /api/grants`, `POST /api/shutdown`.

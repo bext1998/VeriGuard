@@ -2,7 +2,7 @@ use crate::config::{expand_tilde, Config};
 use crate::{scanner, Result, VeriGuardError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const SETUP_HTML: &str = include_str!("setup_assets/index.html");
 const SETUP_CSS: &str = include_str!("setup_assets/style.css");
@@ -169,7 +169,7 @@ impl SetupServer {
         })?;
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
-        let token = generate_session_token(addr);
+        let token = generate_session_token()?;
 
         Ok(Self {
             listener,
@@ -1000,17 +1000,20 @@ fn is_allowed_localhost_host(host: &str) -> bool {
     matches!(host_only.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
-fn generate_session_token(addr: SocketAddr) -> String {
-    let mut hasher = Sha256::new();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    hasher.update(now.as_nanos().to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    hasher.update(addr.to_string().as_bytes());
-    let probe: usize = 0;
-    hasher.update((&probe as *const usize as usize).to_le_bytes());
-    hex::encode(hasher.finalize())
+fn session_token_from_fill(
+    fill: impl FnOnce(&mut [u8; 32]) -> std::result::Result<(), String>,
+) -> Result<String> {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes).map_err(|err| {
+        VeriGuardError::Config(format!(
+            "failed to obtain a CSPRNG setup session token (failing closed): {err}"
+        ))
+    })?;
+    Ok(hex::encode(bytes))
+}
+
+fn generate_session_token() -> Result<String> {
+    session_token_from_fill(|bytes| getrandom::getrandom(bytes).map_err(|err| err.to_string()))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1139,8 +1142,8 @@ mod tests {
     use super::*;
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
@@ -1220,5 +1223,20 @@ mod tests {
 
         let _ = fs::remove_dir_all(&proj);
         let _ = fs::remove_dir_all(&bundle);
+    }
+
+    #[test]
+    fn setup_session_token_is_32_byte_csprng_and_fails_closed() {
+        let token_a = generate_session_token().expect("CSPRNG token");
+        let token_b = generate_session_token().expect("CSPRNG token");
+        assert_eq!(token_a.len(), 64, "32 bytes must hex-encode to 64 chars");
+        assert!(token_a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token_a, token_b);
+
+        let failed = session_token_from_fill(|_| Err("entropy unavailable".to_string()));
+        assert!(
+            failed.is_err(),
+            "token generation must fail closed when no CSPRNG is available"
+        );
     }
 }

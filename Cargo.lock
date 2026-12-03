@@ -1088,6 +1088,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "getrandom",
  "globset",
  "hex",
  "serde",
