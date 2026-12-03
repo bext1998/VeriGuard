@@ -69,6 +69,17 @@ Because the bridge hooks into the DeepSeek Harness Host (Cordis) lifecycle layer
 
 Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
 
+### Agent skill pack & machine-readable CLI
+
+Claude Code's plugin ships a skill at [`plugins/veriguard/skills/veriguard/SKILL.md`](plugins/veriguard/skills/veriguard/SKILL.md) (canonical copy: [`docs/agent-playbook.md`](docs/agent-playbook.md)). It teaches an agent how to inspect protection tiers, interpret exit code `2`, recover from the vault, and — critically — hand the 16-hex `request_id` back to a human instead of self-approving.
+
+```bash
+veriguard --help          # human help + EXIT CODES / AGENT NOTES
+veriguard help --json     # machine-readable command/exit-code schema for agents
+```
+
+`tests/agent_docs.rs` runs in CI and fails if the skill/playbook mention a command that is missing from `--help`/`help --json`, or if their command lists drift apart.
+
 ---
 
 ## Configuration

@@ -21,11 +21,29 @@ enum OutputFormat {
     Antigravity,
 }
 
+const AFTER_HELP: &str = "\
+EXIT CODES:
+  0  allow / warn (warnings are printed to stderr)
+  2  deterministic block (policy violation, fail-closed infrastructure error,
+     malformed config, corrupt hook JSON, or auditor timeout)
+
+AGENT NOTES:
+  * Hook subcommands (session-init, pre-tool, post-ml-lint, post-tool,
+    audit-intent) read one Hook JSON object from stdin.
+  * --format antigravity only applies to those hook subcommands; human/CLI
+    subcommands ignore it and print a warning.
+  * On a block, read the 16-hex request_id from stderr and ask a human to run
+    `veriguard approve <request_id> --reason '...'`. Agents must not self-approve.
+  * Machine-readable CLI contract: `veriguard help --json`.
+  * The command is `veriguard` (no `vg` alias).";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "veriguard",
     version,
-    about = "Deterministic fail-closed runtime guardrails for autonomous AI coding agents"
+    about = "Deterministic fail-closed runtime guardrails for autonomous AI coding agents",
+    after_help = AFTER_HELP,
+    disable_help_subcommand = true
 )]
 struct Cli {
     /// Path to veriguard.toml (defaults to <project-root>/veriguard.toml)
@@ -46,19 +64,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Initialize session baselines and vault state (reads Hook JSON from stdin)
+    /// Hook: initialize session baselines and vault state (stdin Hook JSON; writes vault snapshots; exit 0/2)
     SessionInit,
 
-    /// Enforce immutable paths, bash AST guard, and pre-edit vault snapshots (reads Hook JSON from stdin)
+    /// Hook: enforce tiers + bash AST guard + pre-edit snapshots (stdin Hook JSON; exit 2 on block)
     PreTool,
 
-    /// Run post-edit ML/Python AST linter (reads Hook JSON from stdin)
+    /// Hook: run the post-edit ML/Python AST linter (stdin Hook JSON; writes session findings)
     PostMlLint,
 
-    /// Run post-tool finalization (ML lint + grant finalize + baseline update; reads Hook JSON from stdin)
+    /// Hook: ML lint + grant finalize + baseline update (stdin Hook JSON; writes vault/baseline)
     PostTool,
 
-    /// Approve a pending single-shot release request (releases only that exact modification)
+    /// Human: approve one pending single-shot release (content-hash verified; writes grant + audit)
     Approve {
         /// 16-hex request id from the block diagnostic (or shown in `veriguard ui`)
         request_id: String,
@@ -70,13 +88,13 @@ enum Commands {
         grantor: Option<String>,
     },
 
-    /// List or revoke single-shot release grants
+    /// Human: list or revoke single-shot release grants (revoke writes the grant record)
     Grants {
         #[command(subcommand)]
         action: Option<GrantsAction>,
     },
 
-    /// Scan the project and suggest a tiered protection checklist tailored to what exists
+    /// Scan the project and suggest tiered protection rules (--json; --apply writes veriguard.toml)
     Scan {
         /// Output machine-readable JSON instead of a checklist
         #[arg(long)]
@@ -86,25 +104,23 @@ enum Commands {
         apply: bool,
     },
 
-    /// Show protection tiers, delegated guards, pending grants, and recent audit events
+    /// Show protection tiers, delegated guards, pending grants, and recent audit events (--json)
     Status {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
 
-    /// Inspect or restore pre-edit snapshots from the VeriGuard vault
-
-    /// Run cross-model intent/contract auditor (reads Hook JSON from stdin)
+    /// Hook: cross-model intent/contract audit on Stop (stdin Hook JSON; may call the auditor; exit 2 on block)
     AuditIntent,
 
-    /// Inspect or restore pre-edit snapshots from the VeriGuard vault
+    /// Human: inspect, prune, or restore pre-edit vault snapshots
     Vault {
         #[command(subcommand)]
         action: VaultAction,
     },
 
-    /// Launch a local browser-based configuration UI for auditor API and guardrails settings
+    /// Launch the local browser configuration UI (127.0.0.1; writes veriguard.toml/contract via API)
     Ui {
         /// Local TCP port to bind on 127.0.0.1 (0 picks an available port automatically)
         #[arg(long, default_value_t = 0)]
@@ -113,6 +129,13 @@ enum Commands {
         /// Do not open the system browser automatically (useful in SSH or dsh-TUI sessions)
         #[arg(long, default_value_t = false)]
         no_open: bool,
+    },
+
+    /// Print CLI help, or the machine-readable command/exit-code schema with --json
+    Help {
+        /// Output the machine-readable schema used by agents and scripts
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -285,7 +308,64 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::Status { .. } => "status",
         Commands::Vault { .. } => "vault",
         Commands::Ui { .. } => "ui",
+        Commands::Help { .. } => "help",
     }
+}
+
+/// Machine-readable CLI contract for agents and scripts (`veriguard help --json`).
+fn help_schema() -> Value {
+    let hook = |name: &str, summary: &str, examples: Vec<&str>| {
+        json!({
+            "name": name,
+            "stdin": true,
+            "json": false,
+            "exit_codes": [0, 2],
+            "summary": summary,
+            "examples": examples,
+        })
+    };
+    let command =
+        |name: &str, stdin: bool, supports_json: bool, summary: &str, examples: Vec<&str>| {
+            json!({
+                "name": name,
+                "stdin": stdin,
+                "json": supports_json,
+                "exit_codes": [0, 2],
+                "summary": summary,
+                "examples": examples,
+            })
+        };
+
+    json!({
+        "name": "veriguard",
+        "version": env!("CARGO_PKG_VERSION"),
+        "exit_codes": {
+            "0": "allow or warn (warnings go to stderr)",
+            "2": "deterministic block, or fail-closed error (never 1)"
+        },
+        "notes": [
+            "Hook subcommands read one Hook JSON object from stdin.",
+            "--format antigravity only changes hook subcommands; other commands ignore it with a warning.",
+            "On a block, report the 16-hex request_id to a human; agents must not run `veriguard approve` themselves.",
+            "The CLI name is `veriguard`; there is no `vg` alias."
+        ],
+        "commands": [
+            hook("session-init", "Initialize session baselines and vault state.", vec!["veriguard session-init < hook.json"]),
+            hook("pre-tool", "Enforce tiered protection, bash AST guard, and pre-edit vault snapshots.", vec!["veriguard pre-tool < tool-call.json"]),
+            hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
+            hook("post-tool", "Run ML lint, finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json"]),
+            hook("audit-intent", "Run the cross-model contract audit on Stop.", vec!["veriguard audit-intent < stop.json"]),
+            command("approve", false, false, "Human-only single-shot approval (content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason 'approved by reviewer'"]),
+            command("grants", false, false, "List or revoke single-shot grant records.", vec!["veriguard grants list --limit 10", "veriguard grants revoke <request_id>"]),
+            command("scan", false, true, "Suggest tiered protection rules; --apply writes veriguard.toml.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply"]),
+            command("status", false, true, "Show protection tiers, pending grants, and the audit tail.", vec!["veriguard status --json"]),
+            command("vault log", false, true, "Show snapshots plus snapshot/CAS disk usage.", vec!["veriguard vault log --limit 20 --json"]),
+            command("vault prune", false, true, "Apply snapshot retention and garbage-collect unreferenced CAS objects.", vec!["veriguard vault prune --keep-snapshots 100 --dry-run", "veriguard vault prune --json"]),
+            command("vault restore", false, false, "Restore a snapshot byte-for-byte.", vec!["veriguard vault restore <snapshot_id>"]),
+            command("ui", false, false, "Launch the local Web UI.", vec!["veriguard ui --no-open"]),
+            command("help", false, true, "Print human help or this machine-readable schema.", vec!["veriguard help --json"]),
+        ],
+    })
 }
 
 fn discover_antigravity_root(cli: &Cli, payload: &HookPayload) -> Option<PathBuf> {
@@ -403,7 +483,8 @@ fn run_antigravity(cli: Cli) -> i32 {
         | Commands::Approve { .. }
         | Commands::Grants { .. }
         | Commands::Scan { .. }
-        | Commands::Status { .. } => Ok(HookDecision::Allow),
+        | Commands::Status { .. }
+        | Commands::Help { .. } => Ok(HookDecision::Allow),
     };
 
     match result {
@@ -464,7 +545,8 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
         | Commands::Approve { .. }
         | Commands::Grants { .. }
         | Commands::Scan { .. }
-        | Commands::Status { .. } => {
+        | Commands::Status { .. }
+        | Commands::Help { .. } => {
             json!({})
         }
     };
@@ -500,7 +582,8 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
         | Commands::Approve { .. }
         | Commands::Grants { .. }
         | Commands::Scan { .. }
-        | Commands::Status { .. } => json!({}),
+        | Commands::Status { .. }
+        | Commands::Help { .. } => json!({}),
     };
     println!("{out}");
 }
@@ -612,6 +695,18 @@ fn run_post_tool(
 }
 
 fn execute(cli: Cli) -> Result<HookDecision> {
+    // `help` must work even when the project has no (or a corrupt) veriguard.toml.
+    if let Commands::Help { json: json_flag } = &cli.command {
+        if *json_flag {
+            println!("{}", serde_json::to_string_pretty(&help_schema())?);
+        } else {
+            use clap::CommandFactory;
+            Cli::command().print_help()?;
+            println!();
+        }
+        return Ok(HookDecision::Allow);
+    }
+
     let explicit_project_root = cli.project_root.clone();
     let cwd = std::env::current_dir()?;
 
@@ -745,6 +840,7 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             Ok(HookDecision::Allow)
         }
         Commands::Ui { .. } => unreachable!("handled prior to Config::load"),
+        Commands::Help { .. } => unreachable!("handled prior to Config::load"),
     }
 }
 

@@ -257,6 +257,8 @@ Fail-closed principle: when a construct cannot be proven safe, it is blocked (lo
 
 Subcommands (all accept global `--config`, `--project-root`, `--format`). `--format antigravity` only changes hook I/O and applies to `session-init`, `pre-tool`, `post-ml-lint`, `post-tool`, and `audit-intent`; any other subcommand runs with its normal human/CLI output and prints a warning to stderr.
 
+Agent-facing contract: `veriguard --help` documents the exit-code contract and agent notes; `veriguard help --json` is the machine-readable schema. The canonical playbook is `docs/agent-playbook.md`, mirrored to `plugins/veriguard/skills/veriguard/SKILL.md`; `tests/agent_docs.rs` keeps the skill, playbook, schema, and `--help` text in sync. The CLI name is `veriguard` (there is no `vg` alias).
+
 | Subcommand | Purpose |
 | --- | --- |
 | `session-init` | Hook: vault bootstrap + baseline snapshot. |
@@ -272,6 +274,7 @@ Subcommands (all accept global `--config`, `--project-root`, `--format`). `--for
 | `vault prune [--keep-days N] [--keep-snapshots N] [--dry-run] [--json]` | Apply snapshot retention, then GC CAS objects unreferenced by any remaining snapshot, baseline entry, or grant. |
 | `vault restore <id>` | Restore a snapshot byte-for-byte. |
 | `ui [--port P] [--no-open]` | Local Web UI (127.0.0.1, per-session token + CSP). |
+| `help [--json]` | Human help (includes `EXIT CODES` / `AGENT NOTES`) or the machine-readable CLI schema (`name`, `version`, `exit_codes`, `notes`, `commands[]` with `stdin`/`json`/`exit_codes`/`summary`/`examples`). Works even when `veriguard.toml` is absent or corrupt. |
 
 Web API (token-gated): `GET /api/state` (config, grants, audit tail, protection entries, snapshots, contract), `POST /api/config`, `/api/key-file`, `/api/test-connection`, `/api/contract`, `/api/grants/approve`, `/api/grants/revoke`, `POST /api/scan/apply`, `GET /api/scan`, `GET /api/grants`, `POST /api/shutdown`.
 

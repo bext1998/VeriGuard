@@ -34,15 +34,16 @@ Notes:
 | `tests/redteam_suite.rs` | Black-box red-team contract (RT-01 … RT-10) — the behavioral source of truth |
 | `src/ui_assets/`, `src/setup_assets/` | Embedded Web UI / wizard frontends (no bundler; plain HTML/CSS/JS served by the Rust servers) |
 | `configs/` | `veriguard.example.toml`, `CONTRACT.example.md` |
-| `plugins/veriguard/` | Claude Code / Codex CLI hook JSON + plugin manifests |
+| `plugins/veriguard/` | Claude Code / Codex CLI hook JSON + plugin manifests + `skills/veriguard/SKILL.md` |
 | `plugins/dsh-veriguard/` | DeepSeek Harness bridge (ESM, zero runtime deps) |
+| `docs/agent-playbook.md` | Canonical agent playbook (mirrored to the plugin skill; checked by `tests/agent_docs.rs`) |
 
 ## Rules of thumb
 
 1. **Never weaken tests to make them pass.** If a test asserts old wording, update the assertion only when the new wording is intentional and documented (e.g. block messages became structured in v1.1).
 2. **Preserve the exit-code contract.** `Block` → 2, `Warn`/`Allow` → 0; infrastructure failures under `fail_closed = true` → 2. New failure paths must fail closed (treat unreadable state as "no permission"), never fail open.
 3. **Keep best-effort side effects best-effort.** Grant recording, baseline commits, audit-log writes must never change a guard decision (see `grants::record_pending`, `auditlog::try_append_event`). Errors surface as warnings or audit events, not blocks — except where the spec says otherwise (e.g. approve-time content verification).
-4. **Spec/code sync.** Behavior changes (tiers, grant lifecycle, bash classification, audit events, TOML schema) must update: `SPEC.md`, `README.md` (if user-visible), `configs/veriguard.example.toml`, and at least one red-team or unit test.
+4. **Spec/code sync.** Behavior changes (tiers, grant lifecycle, bash classification, audit events, TOML schema, CLI subcommands/flags) must update: `SPEC.md`, `README.md` (if user-visible), `configs/veriguard.example.toml`, and at least one red-team or unit test. CLI/help changes must also keep `docs/agent-playbook.md`, `plugins/veriguard/skills/veriguard/SKILL.md`, and `veriguard help --json` in sync (`tests/agent_docs.rs`).
 5. **Backward compatibility.** Existing `veriguard.toml` files and hook/CLI names keep working: `[immutable].paths` stays valid (mapped to locked rules), `post-ml-lint` remains an alias of `post-tool`. Bump behavior notes in the docs instead of breaking schemas.
 6. **Heredoc/JSON hygiene in hooks.** `plugins/veriguard/hooks/*.json` and `plugins/dsh-veriguard/**` are plain JSON/ESM with no build step; run `node --check` after edits and the plugin test suite before committing.
 7. **Unit tests must be hermetic.** Tests that trigger grants/audit writes set `cfg.general.vault_dir` to a temp dir (and often `audit_log = false`); do not let tests write into the real `~/.local/share/veriguard` vault.
