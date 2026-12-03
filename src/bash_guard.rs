@@ -1,5 +1,5 @@
 use crate::config::{expand_tilde, Config};
-use crate::policy::{enforce_protection_path, EnforceOutcome, ImmutableMatcher};
+use crate::policy::{enforce_protection_path, EnforceOutcome, ImmutableMatcher, ProtectionAttempt};
 use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
 use std::collections::HashMap;
@@ -140,23 +140,16 @@ fn evaluate_bash_inner(
         VeriGuardError::BashGuard("tree-sitter-bash failed to parse command".to_string())
     })?;
 
-    let mut env: HashMap<String, String> = HashMap::new();
-    let mut cwd = initial_cwd.to_path_buf();
-    let mut dir_stack: Vec<PathBuf> = Vec::new();
-    let mut violation: Option<String> = None;
+    let mut state = WalkState {
+        env: HashMap::new(),
+        cwd: initial_cwd.to_path_buf(),
+        dir_stack: Vec::new(),
+        violation: None,
+    };
 
-    walk_ast(
-        tree.root_node(),
-        trimmed.as_bytes(),
-        ctx,
-        &mut env,
-        &mut cwd,
-        &mut dir_stack,
-        depth,
-        &mut violation,
-    )?;
+    walk_ast(tree.root_node(), trimmed.as_bytes(), ctx, depth, &mut state)?;
 
-    if let Some(reason) = violation {
+    if let Some(reason) = state.violation {
         return Ok(HookDecision::Block(reason));
     }
 
@@ -229,33 +222,46 @@ fn is_bare_command_token(token: &str) -> bool {
         && !token.contains('$')
 }
 
+/// Mutable state threaded through the recursive bash AST walk.
+struct WalkState {
+    env: HashMap<String, String>,
+    cwd: PathBuf,
+    dir_stack: Vec<PathBuf>,
+    violation: Option<String>,
+}
+
 fn walk_ast(
     node: Node,
     src: &[u8],
     ctx: &GuardCtx<'_>,
-    env: &mut HashMap<String, String>,
-    cwd: &mut PathBuf,
-    dir_stack: &mut Vec<PathBuf>,
     depth: usize,
-    violation: &mut Option<String>,
+    state: &mut WalkState,
 ) -> Result<()> {
-    if violation.is_some() {
+    if state.violation.is_some() {
         return Ok(());
     }
 
     match node.kind() {
         "variable_assignment" => {
-            record_variable_assignment(node, src, env);
+            record_variable_assignment(node, src, &mut state.env);
         }
         "file_redirect" => {
-            if let Some(reason) = check_file_redirect(node, src, ctx, env, cwd)? {
-                *violation = Some(reason);
+            if let Some(reason) = check_file_redirect(node, src, ctx, &state.env, &state.cwd)? {
+                state.violation = Some(reason);
                 return Ok(());
             }
         }
         "command" => {
-            if let Some(reason) = check_command_node(node, src, ctx, env, cwd, dir_stack, depth)? {
-                *violation = Some(reason);
+            if let Some(reason) = check_command_node(
+                node,
+                src,
+                ctx,
+                &mut state.env,
+                &mut state.cwd,
+                &mut state.dir_stack,
+                depth,
+            )? {
+                state.violation = Some(reason);
                 return Ok(());
             }
         }
@@ -264,8 +270,8 @@ fn walk_ast(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_ast(child, src, ctx, env, cwd, dir_stack, depth, violation)?;
-        if violation.is_some() {
+        walk_ast(child, src, ctx, depth, state)?;
+        if state.violation.is_some() {
             break;
         }
     }
@@ -306,16 +312,14 @@ fn decide_path(
     header: &str,
     advice: Option<&str>,
 ) -> Result<Option<String>> {
-    match enforce_protection_path(
-        ctx.config,
-        ctx.project_root,
-        ctx.matcher,
-        ctx.tool,
-        ctx.session_id,
-        effective,
+    let attempt = ProtectionAttempt {
+        tool: ctx.tool,
+        session_id: ctx.session_id,
+        raw_path: effective,
         header,
         advice,
-    )? {
+    };
+    match enforce_protection_path(ctx.config, ctx.project_root, ctx.matcher, &attempt)? {
         EnforceOutcome::Block(reason) => Ok(Some(reason)),
         _ => Ok(None),
     }
@@ -1119,10 +1123,8 @@ pub fn analyze_python_script_read_only(script: &str) -> bool {
 }
 
 fn analyze_python_node(node: Node, src: &[u8]) -> bool {
-    if node.kind() == "call" {
-        if !analyze_python_call(node, src) {
-            return false;
-        }
+    if node.kind() == "call" && !analyze_python_call(node, src) {
+        return false;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {

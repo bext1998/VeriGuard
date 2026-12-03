@@ -616,6 +616,15 @@ pub enum EnforceOutcome {
     Block(String),
 }
 
+/// One attempted write against the protection index.
+pub struct ProtectionAttempt<'a> {
+    pub tool: &'a str,
+    pub session_id: Option<&'a str>,
+    pub raw_path: &'a str,
+    pub header: &'a str,
+    pub advice: Option<&'a str>,
+}
+
 /// Enforce tiered protection for one target path.
 ///
 /// For locked/confirm paths, an active single-shot grant (approved by a human)
@@ -628,12 +637,10 @@ pub fn enforce_protection_path(
     config: &Config,
     project_root: &Path,
     matcher: &ImmutableMatcher,
-    tool: &str,
-    session_id: Option<&str>,
-    raw_path: &str,
-    header: &str,
-    advice: Option<&str>,
+    attempt: &ProtectionAttempt<'_>,
 ) -> Result<EnforceOutcome> {
+    let raw_path = attempt.raw_path;
+    let tool = attempt.tool;
     let Some((pattern, entry)) = matcher.match_protection(raw_path) else {
         if config.protection.default_tier == DefaultTier::Audit {
             auditlog::try_append_event(
@@ -722,13 +729,13 @@ pub fn enforce_protection_path(
                 config,
                 project_root,
                 tool,
-                session_id,
+                attempt.session_id,
                 &resolved_str,
                 raw_path,
                 &pattern,
                 &entry,
-                header,
-                advice,
+                attempt.header,
+                attempt.advice,
             );
             Ok(EnforceOutcome::Block(reason))
         }
@@ -874,18 +881,18 @@ pub fn evaluate_pre_tool(
     let session = payload.session_id.as_deref();
 
     for path in &target_paths {
-        match enforce_protection_path(
-            config,
-            project_root,
-            &matcher,
+        let header = format!("Tool '{tool}' attempted to modify a protected path");
+        let attempt = ProtectionAttempt {
             tool,
-            session,
-            path,
-            &format!("Tool '{tool}' attempted to modify a protected path"),
-            Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）"),
-        )? {
-            EnforceOutcome::Block(reason) => return Ok(HookDecision::Block(reason)),
-            _ => {}
+            session_id: session,
+            raw_path: path,
+            header: &header,
+            advice: Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）"),
+        };
+        if let EnforceOutcome::Block(reason) =
+            enforce_protection_path(config, project_root, &matcher, &attempt)?
+        {
+            return Ok(HookDecision::Block(reason));
         }
     }
 

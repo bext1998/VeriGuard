@@ -72,22 +72,12 @@ impl Default for ProtectionRule {
 }
 
 /// One delegated-guard entry: paths already guarded by the project's own checks.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DelegatedRule {
     pub paths: Vec<String>,
     pub guard: Option<String>,
     pub note: Option<String>,
-}
-
-impl Default for DelegatedRule {
-    fn default() -> Self {
-        Self {
-            paths: Vec::new(),
-            guard: None,
-            note: None,
-        }
-    }
 }
 
 /// Tiered protection configuration (`[protection]` in `veriguard.toml`).
@@ -239,19 +229,14 @@ impl Default for MlLinterConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditorProvider {
+    #[default]
     Google,
     Openai,
     Anthropic,
     OpenaiCompatible,
-}
-
-impl Default for AuditorProvider {
-    fn default() -> Self {
-        Self::Google
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

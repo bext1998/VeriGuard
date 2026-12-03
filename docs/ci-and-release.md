@@ -14,9 +14,9 @@
 ## 本機重現 CI
 
 ```bash
-# 格式與 lint
+# 格式與 lint（兩者都是阻擋性閘門）
 cargo fmt --all -- --check
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 
 # 單元測試 + Red-Team 驗收套件
 cargo test --all-targets --locked --no-fail-fast
@@ -104,4 +104,4 @@ cargo build --release --locked --bin veriguard-setup
 - Apple Silicon runner 交叉編譯 `x86_64-apple-darwin` 不需要額外 linker；`aarch64-unknown-linux-gnu` 則需要 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER`。
 - dsh 插件的測試以 `node:path` 的宿主語意撰寫（例如 `C:\project\src	rain.py` 只有在 Windows 才算絕對路徑），因此 `plugin-js` job 固定在 `windows-latest` 執行；若要在 Linux/macOS 也跑，需先把測試改成平台無關（見 issue）。
 - 每個 job 都設了 `timeout-minutes`：卡住的工作會在時限內失敗，而不是吃掉 runner。
-- clippy 目前以「不阻擋」方式執行（`cargo clippy --all-targets`，未加 `-D warnings`）。等到既有 warning 清零後，請改成 `-- -D warnings`（追蹤於 issue「ci: 程式碼未通過 rustfmt，clippy 有 12 個 warning」）。
+- clippy 是阻擋性閘門：CI 執行 `cargo clippy --all-targets -- -D warnings`，任何新 warning 都會讓三平台建置失敗。本機提交前請先跑同一道命令（必要時 `cargo fmt --all` 先整理格式；`rustfmt.toml` 固定 edition 為 2021）。

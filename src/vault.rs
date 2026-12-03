@@ -406,11 +406,9 @@ pub fn run_restore(config: &Config, project_root: &Path, snapshot_id: &str) -> R
             }
             fs::write(&dest, bytes)?;
             restored_count += 1;
-        } else if dest.exists() {
-            if dest.is_file() {
-                fs::remove_file(&dest)?;
-                deleted_count += 1;
-            }
+        } else if dest.exists() && dest.is_file() {
+            fs::remove_file(&dest)?;
+            deleted_count += 1;
         }
     }
 

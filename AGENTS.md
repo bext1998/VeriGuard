@@ -13,7 +13,7 @@ Guidance for AI coding agents (and humans) working **inside the VeriGuard reposi
 cargo build                 # debug binary -> target/debug/veriguard(.exe)
 cargo test                  # unit tests (in src/*) + integration/red-team (tests/redteam_suite.rs)
 cargo build --release       # release binary
-cargo fmt && cargo clippy   # CI runs these (see .github/workflows/ci.yml)
+cargo fmt && cargo clippy --all-targets -- -D warnings   # CI gates (see .github/workflows/ci.yml)
 
 # dsh-veriguard plugin tests (node >= 20; same command CI uses)
 cd plugins/dsh-veriguard
@@ -51,7 +51,7 @@ Notes:
 ## Versioning & CI
 
 - Versions are kept in lockstep across `Cargo.toml`, plugin manifests, and templates (`scripts/check-version.sh` runs in CI). Check `plugins/*/plugin.json` and `configs/veriguard.example.toml` headers when bumping.
-- CI runs `cargo fmt --all -- --check` (blocking), `cargo clippy --all-targets` (non-blocking), `cargo build/test --all-targets --locked` on Linux/macOS/Windows, plus the plugin suite (`node --test test/*.test.mjs` with `VERIGUARD_TEST_BIN`) and the Windows installer build. Keep `cargo fmt --check` green locally before pushing; do not add new clippy warnings.
+- CI runs `cargo fmt --all -- --check` (blocking) and `cargo clippy --all-targets -- -D warnings` (blocking), `cargo build/test --all-targets --locked` on Linux/macOS/Windows, plus the plugin suite (`node --test test/*.test.mjs` with `VERIGUARD_TEST_BIN`) and the Windows installer build. Keep both gates green locally before pushing; do not add new clippy warnings.
 
 ## Security-sensitive areas
 

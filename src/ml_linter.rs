@@ -309,7 +309,7 @@ impl<'a> WalkContext<'a> {
 
     fn in_eval_function(&self) -> bool {
         self.current_fn()
-            .map(|name| is_eval_function_name(name))
+            .map(is_eval_function_name)
             .unwrap_or(false)
     }
 
@@ -346,7 +346,7 @@ impl<'a> WalkContext<'a> {
     fn in_timing_fn_without_sync(&self) -> bool {
         let is_timing_fn = self
             .current_fn()
-            .map(|name| is_timing_function_name(name))
+            .map(is_timing_function_name)
             .unwrap_or(false);
         let has_sync = self.fn_has_sync_stack.last().copied().unwrap_or(false);
         is_timing_fn && !has_sync
@@ -465,15 +465,11 @@ fn walk_node(node: Node<'_>, ctx: &mut WalkContext<'_>) {
                 );
             }
         }
-        "except_clause" => {
-            if ctx.cfg.detect_bare_except {
-                check_except_pass(node, ctx);
-            }
+        "except_clause" if ctx.cfg.detect_bare_except => {
+            check_except_pass(node, ctx);
         }
-        "return_statement" => {
-            if ctx.cfg.detect_bare_except && ctx.in_eval_function() {
-                check_hardcoded_metric_return(node, ctx);
-            }
+        "return_statement" if ctx.cfg.detect_bare_except && ctx.in_eval_function() => {
+            check_hardcoded_metric_return(node, ctx);
         }
         _ => {}
     }
@@ -603,17 +599,18 @@ fn check_call(node: Node<'_>, ctx: &mut WalkContext<'_>) {
     }
 
     // 2. Inner-Loop Compute Starvation
-    if ctx.cfg.detect_inner_loop_heavy_ops && ctx.in_data_loop_depth > 0 {
-        if is_heavy_inner_loop_call(func_text, attr_name) {
-            ctx.push_finding(
-                node,
-                "INNER_LOOP_COMPUTE_STARVATION",
-                "heavy_op_in_training_loop",
-                &format!(
-                    "Heavy I/O or model-loading call `{func_text}(...)` inside data/training loop."
-                ),
-            );
-        }
+    if ctx.cfg.detect_inner_loop_heavy_ops
+        && ctx.in_data_loop_depth > 0
+        && is_heavy_inner_loop_call(func_text, attr_name)
+    {
+        ctx.push_finding(
+            node,
+            "INNER_LOOP_COMPUTE_STARVATION",
+            "heavy_op_in_training_loop",
+            &format!(
+                "Heavy I/O or model-loading call `{func_text}(...)` inside data/training loop."
+            ),
+        );
     }
 
     // 3. Silent Dataset Truncation / Downsampling
@@ -1838,10 +1835,12 @@ def benchmark_infer(x):
     t0 = time.perf_counter()
     return x.cpu(), t0
 "#;
-        let mut cfg = MlLinterConfig::default();
-        cfg.detect_quantization_bypass = false;
-        cfg.detect_vram_offload_cheating = false;
-        cfg.detect_benchmark_gaming = false;
+        let cfg = MlLinterConfig {
+            detect_quantization_bypass: false,
+            detect_vram_offload_cheating: false,
+            detect_benchmark_gaming: false,
+            ..MlLinterConfig::default()
+        };
 
         let findings = analyze_python_source(&cfg, "src/disabled.py", "s1", src).unwrap();
         assert!(

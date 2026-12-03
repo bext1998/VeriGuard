@@ -12,10 +12,11 @@ use std::path::{Path, PathBuf};
 const MAX_GRANT_HASH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Lifecycle states of a single-shot release grant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantState {
     /// Recorded when a protected write was blocked; awaiting user approval.
+    #[default]
     Pending,
     /// Approved by a human; the next matching retry may consume it.
     Approved,
@@ -29,12 +30,6 @@ pub enum GrantState {
     Rejected,
     /// Expired without use.
     Expired,
-}
-
-impl Default for GrantState {
-    fn default() -> Self {
-        GrantState::Pending
-    }
 }
 
 /// One single-shot release grant (`<vault>/<project>/grants/<request_id>.json`).
@@ -398,7 +393,7 @@ pub fn consume_if_active(
         candidates.push(record);
     }
 
-    candidates.sort_by(|a, b| a.approved_at.cmp(&b.approved_at));
+    candidates.sort_by_key(|a| a.approved_at);
     let record = candidates.first()?.clone();
 
     let mut consumed = record.clone();
@@ -607,9 +602,11 @@ pub fn finalize_after_tool(
                         &rel,
                         &resolved_str,
                         &sha,
-                        record.approver.as_deref(),
-                        record.reason.as_deref(),
-                        &record.request_id,
+                        &baseline::ApprovalMetadata {
+                            approver: record.approver.as_deref(),
+                            reason: record.reason.as_deref(),
+                            request_id: &record.request_id,
+                        },
                     )?;
                     mark_finalized(config, project_root, &record.request_id, Some(&sha), false);
                     notes.push(format!(
@@ -739,9 +736,11 @@ mod tests {
             "tests/golden.json",
             &resolved,
             &new_sha,
-            Some("alice"),
-            Some("新增 case"),
-            &consumed.request_id,
+            &crate::baseline::ApprovalMetadata {
+                approver: Some("alice"),
+                reason: Some("新增 case"),
+                request_id: &consumed.request_id,
+            },
         )
         .expect("baseline committed");
         mark_finalized(&cfg, &project, &consumed.request_id, Some(&new_sha), false);

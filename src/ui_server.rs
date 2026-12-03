@@ -962,8 +962,8 @@ mod tests {
                     .map(|p| p.as_str().unwrap())
             })
             .collect();
-        assert!(suggested_paths.iter().any(|p| *p == "eval/**"));
-        assert!(!suggested_paths.iter().any(|p| *p == "benchmarks/**"));
+        assert!(suggested_paths.contains(&"eval/**"));
+        assert!(!suggested_paths.contains(&"benchmarks/**"));
 
         // 2. Applying the golden suggestion records a locked tier rule.
         let golden_idx = suggestions
@@ -985,13 +985,10 @@ mod tests {
 
         // 3. State exposes grants + protection entries.
         let state = get("/api/state");
-        assert!(
-            state["protection_entries"]
-                .as_array()
-                .expect("entries")
-                .len()
-                > 0
-        );
+        assert!(!state["protection_entries"]
+            .as_array()
+            .expect("entries")
+            .is_empty());
         assert_eq!(state["grants"].as_array().map(Vec::len), Some(0));
 
         // 4. Approving an unknown request id returns a 400 (not a panic/fail-open).

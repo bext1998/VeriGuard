@@ -83,8 +83,7 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
             if file_count > MAX_SCAN_FILES {
                 break;
             }
-            let mut parts = rel.split('/');
-            while let Some(part) = parts.next() {
+            for part in rel.split('/') {
                 dir_names.insert(part.to_string());
             }
             all_rel_paths.push(rel.clone());

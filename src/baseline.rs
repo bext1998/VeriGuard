@@ -97,6 +97,13 @@ pub fn update_entry(
     save(config, project_root, &baseline)
 }
 
+/// Human-approval metadata recorded with an approved baseline commit.
+pub struct ApprovalMetadata<'a> {
+    pub approver: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub request_id: &'a str,
+}
+
 /// Record the approved new content of a protected file into the CAS vault and
 /// the baseline registry, then emit audit events.
 ///
@@ -107,9 +114,7 @@ pub fn commit_approved_content(
     rel_path: &str,
     resolved_path: &str,
     new_sha256: &str,
-    approved_by: Option<&str>,
-    approval_reason: Option<&str>,
-    request_id: &str,
+    approval: &ApprovalMetadata<'_>,
 ) -> Result<String> {
     let path = Path::new(resolved_path);
     let bytes = fs::read(path).map_err(|e| {
@@ -137,8 +142,8 @@ pub fn commit_approved_content(
                 rel_path.to_string()
             },
             updated_at: Utc::now().to_rfc3339(),
-            approved_by: approved_by.map(str::to_string),
-            approval_reason: approval_reason.map(str::to_string),
+            approved_by: approval.approver.map(str::to_string),
+            approval_reason: approval.reason.map(str::to_string),
         },
     )?;
 
@@ -148,13 +153,13 @@ pub fn commit_approved_content(
         crate::auditlog::make_event(
             "baseline_updated",
             json!({
-                "request_id": request_id,
+                "request_id": approval.request_id,
                 "key": key,
                 "path": resolved_path,
                 "rel_path": rel_path,
                 "new_sha256": new_sha256,
-                "approved_by": approved_by,
-                "approval_reason": approval_reason,
+                "approved_by": approval.approver,
+                "approval_reason": approval.reason,
             }),
         ),
     );
