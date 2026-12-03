@@ -1189,6 +1189,20 @@ mod tests {
     }
 
     #[test]
+    fn ui_vault_usage_and_integer_validation() {
+        assert!(INDEX_HTML.contains("id=\"vault-usage\""));
+        assert!(APP_JS.contains("Vault 用量（邏輯位元組）"));
+        assert!(APP_JS.contains("vault_usage"));
+        assert!(APP_JS.contains("vault_usage_error"));
+        assert!(APP_JS.contains("snapshots_error"));
+        assert!(APP_JS.contains("valueAsNumber"));
+        assert!(APP_JS.contains("Number.isInteger(value)"));
+        assert!(APP_JS.contains("readIntegerField"));
+        assert!(INDEX_HTML.contains("id=\"general-vault-retention-days\""));
+        assert!(INDEX_HTML.contains("id=\"general-vault-max-snapshots\""));
+    }
+
+    #[test]
     fn ui_textarea_resize_controls_and_height_bounds() {
         // Blink/WebKit get a contrasting vertical grip instead of the UA triangle.
         assert!(
@@ -1252,26 +1266,56 @@ mod tests {
     }
 
     #[test]
-    fn ui_toasts_are_floating_auto_dismiss_and_tooltips_are_keyboard_accessible() {
+    fn ui_toasts_queue_tooltips_are_real_nodes_and_copy_is_accurate() {
         // Fixed toast stack: never part of the document flow, animated in/out.
         assert!(INDEX_HTML.contains("id=\"global-toast\" class=\"toast-region\""));
         assert!(STYLE_CSS.contains(".toast-region"));
-        assert!(STYLE_CSS.contains("position: fixed"));
         assert!(STYLE_CSS.contains("@keyframes toast-in"));
         assert!(STYLE_CSS.contains("@keyframes toast-out"));
 
-        // Auto-dismiss after 4s, hover/focus pause, close button, max 3 stacked.
+        // Auto-dismiss after 4s, hover/focus pause, queue (not eviction) for 4+.
         assert!(APP_JS.contains("TOAST_DURATION_MS = 4000"));
         assert!(APP_JS.contains("TOAST_LIMIT = 3"));
-        assert!(APP_JS.contains("mouseenter"));
-        assert!(APP_JS.contains("focusin"));
+        assert!(APP_JS.contains("toastState.queue"));
+        assert!(APP_JS.contains("promoteQueuedToast"));
+        assert!(
+            !APP_JS.contains("firstElementChild?.remove()"),
+            "fourth toast must queue instead of evicting a visible one"
+        );
+        assert!(
+            APP_JS.contains("entry.remaining = 0") && APP_JS.contains("resumeToast"),
+            "paused-at-zero boundary must dismiss on resume"
+        );
+        assert!(APP_JS.contains("event.key !== 'Escape'"));
+        assert!(APP_JS.contains("restoreFocus"));
         assert!(APP_JS.contains("'aria-label', '關閉提示'"));
         assert!(
             !APP_JS.contains("toast.textContent = message"),
             "the old single-overwriting toast must be gone"
         );
 
-        // Keyboard-triggerable tooltips on the security-relevant controls.
+        // Scrollable stack that avoids the sticky save bar.
+        assert!(STYLE_CSS.contains("max-height: calc(100vh - 7rem)"));
+        assert!(STYLE_CSS.contains("overflow-y: auto"));
+        assert!(STYLE_CSS.contains("inset-block-end: 5.5rem"));
+
+        // Real role=tooltip node + aria-describedby + viewport-aware placement.
+        assert!(APP_JS.contains("'role', 'tooltip'"));
+        assert!(APP_JS.contains("aria-describedby"));
+        assert!(APP_JS.contains("vg-tooltip"));
+        assert!(APP_JS.contains("positionTooltip"));
+        assert!(APP_JS.contains("window.innerWidth") && APP_JS.contains("window.innerHeight"));
+        assert!(APP_JS.contains("enhanceDisabledTooltips"));
+        assert!(STYLE_CSS.contains(".vg-tooltip"));
+        assert!(STYLE_CSS.contains(".tooltip-anchor"));
+
+        // Persistent inline feedback for save failures.
+        assert!(INDEX_HTML.contains("id=\"config-feedback\""));
+        assert!(INDEX_HTML.contains("id=\"contract-feedback\""));
+        assert!(APP_JS.contains("setConfigFeedback"));
+        assert!(APP_JS.contains("setContractFeedback"));
+
+        // Security-relevant copy is accurate and keyboard-reachable.
         for anchor in [
             "btn-save-config",
             "dirty-indicator",
@@ -1286,26 +1330,18 @@ mod tests {
                 "missing tooltip target {anchor}"
             );
         }
-        assert!(INDEX_HTML.contains("data-tooltip="));
-        assert!(STYLE_CSS.contains("[data-tooltip]:focus-visible::after"));
-        assert!(STYLE_CSS.contains("[data-tooltip]:focus-within::after"));
+        assert!(INDEX_HTML.contains("修改前內容雜湊"));
+        assert!(INDEX_HTML.contains("不會建立 Vault 快照"));
+        assert!(INDEX_HTML.contains("allow_single_grant=false 只封死"));
+        assert!(INDEX_HTML.contains("tabindex=\"0\" data-tooltip"));
+
+        // State tint over an opaque popover keeps text contrast >= 4.5:1.
+        assert!(STYLE_CSS.contains("background-color: var(--popover)"));
+        assert!(STYLE_CSS.contains("linear-gradient(var(--ok-bg)"));
+        assert!(STYLE_CSS.contains("linear-gradient(var(--destructive-bg)"));
 
         // Reduced motion disables the new slide/fade animations.
         assert!(STYLE_CSS.contains("prefers-reduced-motion: reduce"));
         assert!(APP_JS.contains("prefers-reduced-motion: reduce"));
-    }
-
-    #[test]
-    fn ui_vault_usage_and_integer_validation() {
-        assert!(INDEX_HTML.contains("id=\"vault-usage\""));
-        assert!(APP_JS.contains("Vault 用量（邏輯位元組）"));
-        assert!(APP_JS.contains("vault_usage"));
-        assert!(APP_JS.contains("vault_usage_error"));
-        assert!(APP_JS.contains("snapshots_error"));
-        assert!(APP_JS.contains("valueAsNumber"));
-        assert!(APP_JS.contains("Number.isInteger(value)"));
-        assert!(APP_JS.contains("readIntegerField"));
-        assert!(INDEX_HTML.contains("id=\"general-vault-retention-days\""));
-        assert!(INDEX_HTML.contains("id=\"general-vault-max-snapshots\""));
     }
 }

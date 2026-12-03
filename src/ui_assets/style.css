@@ -857,14 +857,18 @@ button:focus-visible {
 /* Floating toast stack: fixed to the viewport, never shifts page layout. */
 .toast-region {
   position: fixed;
-  inset-block-end: 1rem;
+  /* Leave room for the sticky save bar below. */
+  inset-block-end: 5.5rem;
   inset-inline-end: 1rem;
   z-index: 90;
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
   width: min(24rem, calc(100vw - 2rem));
-  pointer-events: none;
+  max-height: calc(100vh - 7rem);
+  overflow-y: auto;
+  pointer-events: auto;
+  scrollbar-width: thin;
 }
 
 .toast {
@@ -887,14 +891,18 @@ button:focus-visible {
   animation: toast-out 160ms ease-in both;
 }
 
+/* State tint is layered over the opaque popover colour so text contrast stays
+   >= 4.5:1 instead of relying on a translucent background. */
 .toast.is-ok {
-  background: var(--ok-bg);
+  background-color: var(--popover);
+  background-image: linear-gradient(var(--ok-bg), var(--ok-bg));
   border-color: var(--ok-border);
   color: var(--ok);
 }
 
 .toast.is-err {
-  background: var(--destructive-bg);
+  background-color: var(--popover);
+  background-image: linear-gradient(var(--destructive-bg), var(--destructive-bg));
   border-color: var(--destructive-border);
   color: var(--destructive);
 }
@@ -957,19 +965,12 @@ button:focus-visible {
   }
 }
 
-/* Keyboard-accessible tooltips: hover, :focus-visible, and wrapper :focus-within. */
-[data-tooltip] {
-  position: relative;
-}
-
-[data-tooltip]::after {
-  content: attr(data-tooltip);
-  position: absolute;
-  inset-block-end: calc(100% + 0.5rem);
-  inset-inline-start: 50%;
-  z-index: 95;
-  width: max-content;
-  max-width: min(22rem, 80vw);
+/* Real role=tooltip node; JS positions it inside the viewport and links it via
+   aria-describedby. */
+.vg-tooltip {
+  position: fixed;
+  z-index: 200;
+  max-width: min(24rem, 90vw);
   padding: 0.45rem 0.6rem;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-hover);
@@ -981,38 +982,25 @@ button:focus-visible {
   text-align: start;
   white-space: normal;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.5);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transform: translateX(-50%) translateY(4px);
-  transition: opacity 120ms ease, transform 120ms ease, visibility 0s linear 120ms;
+  pointer-events: auto;
 }
 
-[data-tooltip]:hover::after,
-[data-tooltip]:focus-visible::after,
-[data-tooltip]:focus-within::after {
-  opacity: 1;
-  visibility: visible;
-  transform: translateX(-50%) translateY(0);
-  transition: opacity 140ms ease, transform 140ms ease;
-}
-
-[data-tooltip].muted-text {
+[data-tooltip] {
   cursor: help;
+}
+
+.tooltip-anchor {
+  display: inline-flex;
+}
+
+.textarea-resize-controls .btn {
+  min-height: 32px;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .toast,
   .toast.is-leaving {
     animation: none;
-  }
-
-  [data-tooltip]::after,
-  [data-tooltip]:hover::after,
-  [data-tooltip]:focus-visible::after,
-  [data-tooltip]:focus-within::after {
-    transition: none;
-    transform: translateX(-50%);
   }
 }
 

@@ -74,6 +74,20 @@
     return value;
   }
 
+  function setConfigFeedback(message, ok) {
+    const feedback = $('config-feedback');
+    if (!feedback) return;
+    feedback.className = `inline-feedback ${ok ? 'is-ok' : 'is-err'}`;
+    feedback.textContent = message;
+  }
+
+  function setContractFeedback(message, ok) {
+    const feedback = $('contract-feedback');
+    if (!feedback) return;
+    feedback.className = `inline-feedback ${ok ? 'is-ok' : 'is-err'}`;
+    feedback.textContent = message;
+  }
+
   async function api(path, options = {}) {
     const headers = {
       'X-VeriGuard-Token': token,
@@ -99,38 +113,106 @@
 
   const TOAST_DURATION_MS = 4000;
   const TOAST_LIMIT = 3;
+  const toastState = { visible: [], queue: [] };
 
-  function dismissToast(toast) {
-    if (!toast || toast.dataset.leaving === 'true') return;
-    toast.dataset.leaving = 'true';
-    toast.classList.add('is-leaving');
-    const finish = () => toast.remove();
+  function clearToastTimer(entry) {
+    if (entry.timer !== null) {
+      window.clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+  }
+
+  function scheduleToastTimer(entry) {
+    if (entry.dismissed || entry.timer !== null) return;
+    if (entry.remaining <= 0) {
+      dismissToast(entry, { restoreFocus: true });
+      return;
+    }
+    entry.startedAt = Date.now();
+    entry.timer = window.setTimeout(() => {
+      entry.timer = null;
+      if (entry.hovered || entry.focused) {
+        // Paused at the boundary: resume() will dismiss immediately.
+        entry.remaining = 0;
+        return;
+      }
+      dismissToast(entry);
+    }, entry.remaining);
+  }
+
+  function pauseToast(entry) {
+    if (entry.timer === null) return;
+    entry.remaining = Math.max(0, entry.remaining - (Date.now() - entry.startedAt));
+    clearToastTimer(entry);
+  }
+
+  function resumeToast(entry) {
+    if (entry.dismissed || entry.timer !== null) return;
+    if (entry.hovered || entry.focused) return;
+    if (entry.remaining <= 0) {
+      dismissToast(entry, { restoreFocus: true });
+      return;
+    }
+    scheduleToastTimer(entry);
+  }
+
+  function promoteQueuedToast() {
+    while (toastState.visible.length < TOAST_LIMIT && toastState.queue.length > 0) {
+      const entry = toastState.queue.shift();
+      if (entry && !entry.dismissed) mountToast(entry);
+    }
+  }
+
+  function removeToastEntry(entry) {
+    const index = toastState.visible.indexOf(entry);
+    if (index >= 0) toastState.visible.splice(index, 1);
+    entry.element.remove();
+    if (
+      entry.restoreFocus &&
+      entry.previousFocus &&
+      entry.previousFocus.isConnected
+    ) {
+      entry.previousFocus.focus({ preventScroll: true });
+    }
+    promoteQueuedToast();
+  }
+
+  function dismissToast(entry, { restoreFocus = false } = {}) {
+    if (!entry || entry.dismissed) return;
+    entry.dismissed = true;
+    clearToastTimer(entry);
+    entry.restoreFocus =
+      restoreFocus || entry.element.contains(document.activeElement);
+    entry.element.classList.add('is-leaving');
     const reduced = window.matchMedia
       ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
       : false;
     if (reduced) {
-      finish();
+      removeToastEntry(entry);
       return;
     }
     let removed = false;
     const done = () => {
       if (removed) return;
       removed = true;
-      finish();
+      removeToastEntry(entry);
     };
-    toast.addEventListener('animationend', done, { once: true });
+    entry.element.addEventListener('animationend', done, { once: true });
     window.setTimeout(done, 260);
+  }
+
+  function mountToast(entry) {
+    const region = $('global-toast');
+    if (!region) return;
+    entry.remaining = TOAST_DURATION_MS;
+    region.appendChild(entry.element);
+    toastState.visible.push(entry);
+    scheduleToastTimer(entry);
   }
 
   function showToast(message, ok = true) {
     const region = $('global-toast');
     if (!region) return;
-
-    // Keep at most three visible messages; a new message never overwrites an
-    // older one (unlike the previous single-element toast).
-    while (region.children.length >= TOAST_LIMIT) {
-      region.firstElementChild?.remove();
-    }
 
     const toast = document.createElement('div');
     toast.className = `toast ${ok ? 'is-ok' : 'is-err'}`;
@@ -146,64 +228,189 @@
     close.textContent = '×';
 
     toast.append(text, close);
-    region.appendChild(toast);
-
-    let remaining = TOAST_DURATION_MS;
-    let startedAt = 0;
-    let timer = null;
-    let dismissed = false;
-    let hovering = false;
-    let focused = false;
-    const clearTimer = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-    };
-    const schedule = () => {
-      if (dismissed || remaining <= 0) return;
-      startedAt = Date.now();
-      timer = window.setTimeout(() => {
-        dismissed = true;
-        timer = null;
-        dismissToast(toast);
-      }, remaining);
-    };
-    const pause = () => {
-      if (timer === null) return;
-      remaining = Math.max(0, remaining - (Date.now() - startedAt));
-      clearTimer();
-    };
-    const resumeIfIdle = () => {
-      if (!hovering && !focused && !dismissed && timer === null) schedule();
+    const entry = {
+      element: toast,
+      remaining: TOAST_DURATION_MS,
+      startedAt: 0,
+      timer: null,
+      hovered: false,
+      focused: false,
+      dismissed: false,
+      restoreFocus: false,
+      previousFocus:
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null,
     };
 
     close.addEventListener('click', () => {
-      dismissed = true;
-      clearTimer();
-      dismissToast(toast);
+      dismissToast(entry, { restoreFocus: true });
     });
     // WCAG 2.2.1: hovering or focusing the message pauses the auto-dismiss timer.
     toast.addEventListener('mouseenter', () => {
-      hovering = true;
-      pause();
+      entry.hovered = true;
+      pauseToast(entry);
     });
     toast.addEventListener('mouseleave', () => {
-      hovering = false;
-      resumeIfIdle();
+      entry.hovered = false;
+      resumeToast(entry);
     });
     toast.addEventListener('focusin', () => {
-      focused = true;
-      pause();
+      entry.focused = true;
+      pauseToast(entry);
     });
     toast.addEventListener('focusout', (event) => {
       if (!toast.contains(event.relatedTarget)) {
-        focused = false;
-        resumeIfIdle();
+        entry.focused = false;
+        resumeToast(entry);
       }
     });
-    schedule();
+
+    // Fourth and later messages wait in the queue instead of evicting a toast
+    // that may be hovered or focused.
+    if (toastState.visible.length < TOAST_LIMIT) {
+      mountToast(entry);
+    } else {
+      toastState.queue.push(entry);
+    }
   }
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const focused = toastState.visible.find((entry) =>
+      entry.element.contains(document.activeElement)
+    );
+    const entry = focused || toastState.visible[toastState.visible.length - 1];
+    if (entry) {
+      event.preventDefault();
+      dismissToast(entry, { restoreFocus: true });
+      return;
+    }
+    hideTooltip();
+  });
+
+  // ---------------------------------------------------------------------------
+  // Real role=tooltip node with viewport-aware placement (hover + keyboard)
+  // ---------------------------------------------------------------------------
+  const tooltipState = { element: null, target: null, hideTimer: null };
+
+  function ensureTooltipElement() {
+    if (tooltipState.element) return tooltipState.element;
+    let element = document.getElementById('vg-tooltip');
+    if (!element) {
+      element = document.createElement('div');
+      element.id = 'vg-tooltip';
+      element.className = 'vg-tooltip';
+      element.setAttribute('role', 'tooltip');
+      element.hidden = true;
+      document.body.append(element);
+      element.addEventListener('mouseenter', () => {
+        if (tooltipState.hideTimer !== null) {
+          window.clearTimeout(tooltipState.hideTimer);
+          tooltipState.hideTimer = null;
+        }
+      });
+      element.addEventListener('mouseleave', scheduleTooltipHide);
+    }
+    tooltipState.element = element;
+    return element;
+  }
+
+  function positionTooltip(target) {
+    const element = ensureTooltipElement();
+    const rect = target.getBoundingClientRect();
+    const tip = element.getBoundingClientRect();
+    const margin = 8;
+    let left = rect.left + rect.width / 2 - tip.width / 2;
+    left = Math.max(margin, Math.min(left, window.innerWidth - tip.width - margin));
+    let top = rect.top - tip.height - margin;
+    let placement = 'top';
+    if (top < margin) {
+      top = rect.bottom + margin;
+      placement = 'bottom';
+    }
+    if (top + tip.height > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - tip.height - margin);
+    }
+    element.style.left = `${Math.round(left)}px`;
+    element.style.top = `${Math.round(top)}px`;
+    element.dataset.placement = placement;
+  }
+
+  function showTooltip(target) {
+    const text = target.getAttribute('data-tooltip');
+    if (!text) return;
+    const element = ensureTooltipElement();
+    if (tooltipState.hideTimer !== null) {
+      window.clearTimeout(tooltipState.hideTimer);
+      tooltipState.hideTimer = null;
+    }
+    tooltipState.target = target;
+    target.setAttribute('aria-describedby', 'vg-tooltip');
+    element.textContent = text;
+    element.hidden = false;
+    positionTooltip(target);
+  }
+
+  function hideTooltip() {
+    if (tooltipState.hideTimer !== null) {
+      window.clearTimeout(tooltipState.hideTimer);
+      tooltipState.hideTimer = null;
+    }
+    tooltipState.target = null;
+    if (tooltipState.element) {
+      tooltipState.element.hidden = true;
+      tooltipState.element.textContent = '';
+    }
+  }
+
+  function scheduleTooltipHide() {
+    if (tooltipState.hideTimer !== null) window.clearTimeout(tooltipState.hideTimer);
+    tooltipState.hideTimer = window.setTimeout(() => hideTooltip(), 120);
+  }
+
+  function bindTooltips(root = document) {
+    root.querySelectorAll('[data-tooltip]').forEach((target) => {
+      if (target.dataset.tooltipBound === 'true') return;
+      target.dataset.tooltipBound = 'true';
+      target.addEventListener('mouseenter', () => showTooltip(target));
+      target.addEventListener('mouseleave', scheduleTooltipHide);
+      target.addEventListener('focusin', (event) => {
+        showTooltip(target);
+        if (event.target instanceof HTMLElement) {
+          event.target.setAttribute('aria-describedby', 'vg-tooltip');
+        }
+      });
+      target.addEventListener('focusout', scheduleTooltipHide);
+      target.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') hideTooltip();
+      });
+    });
+  }
+
+  // Disabled buttons cannot receive focus, so wrap them in a focusable anchor
+  // that exposes the same explanation to keyboard users.
+  function enhanceDisabledTooltips() {
+    document.querySelectorAll('button[data-tooltip]:disabled').forEach((button) => {
+      if (button.closest('.tooltip-anchor')) return;
+      const wrapper = document.createElement('span');
+      wrapper.className = 'tooltip-anchor';
+      wrapper.tabIndex = 0;
+      wrapper.setAttribute('data-tooltip', button.getAttribute('data-tooltip'));
+      wrapper.setAttribute(
+        'aria-label',
+        `${button.textContent.trim()}（目前停用）：${button.getAttribute('data-tooltip')}`
+      );
+      button.removeAttribute('data-tooltip');
+      button.before(wrapper);
+      wrapper.append(button);
+    });
+  }
+
+  window.addEventListener('resize', hideTooltip);
+  window.addEventListener('scroll', () => {
+    if (tooltipState.target) positionTooltip(tooltipState.target);
+  }, true);
 
   function setDirty(isDirty) {
     state.dirty = isDirty;
@@ -882,12 +1089,17 @@
         syncAria(firstInvalid);
         firstInvalid.focus();
       }
+      setConfigFeedback(
+        '表單有必填或格式錯誤的欄位，請修正後再儲存。',
+        false
+      );
       showToast('表單有必填或格式錯誤的欄位，請修正後再儲存。', false);
       return;
     }
 
     const saveBtn = $('btn-save-config');
     saveBtn.disabled = true;
+    setConfigFeedback('正在儲存 veriguard.toml…', true);
     try {
       const payload = collectConfigFromForm();
       const res = await api('/api/config', { method: 'POST', body: payload });
@@ -896,8 +1108,10 @@
       pill.className = 'pill pill-ok';
       pill.textContent = '已儲存 veriguard.toml';
       setDirty(false);
+      setConfigFeedback(res.message || '設定已成功儲存。', true);
       showToast(res.message || '設定已成功儲存。', true);
     } catch (err) {
+      setConfigFeedback(`儲存失敗：${err.message}`, false);
       showToast(`儲存失敗：${err.message}`, false);
     } finally {
       saveBtn.disabled = false;
@@ -988,6 +1202,7 @@
     e.preventDefault();
     const btn = $('btn-save-contract');
     btn.disabled = true;
+    setContractFeedback('正在儲存契約檔…', true);
     try {
       const res = await api('/api/contract', {
         method: 'POST',
@@ -997,8 +1212,10 @@
         },
       });
       $('contract-path-label').textContent = `目前契約檔：${res.path}`;
+      setContractFeedback(res.message || '契約檔已儲存。', true);
       showToast(res.message || '契約檔已儲存。', true);
     } catch (err) {
+      setContractFeedback(`儲存契約檔失敗：${err.message}`, false);
       showToast(`儲存契約檔失敗：${err.message}`, false);
     } finally {
       btn.disabled = false;
@@ -1086,6 +1303,8 @@
     });
   }
 
+  enhanceDisabledTooltips();
+  bindTooltips();
   enhanceTextareaResize();
   loadState();
 })();
