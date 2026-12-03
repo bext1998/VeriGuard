@@ -616,8 +616,8 @@ pub enum EnforceOutcome {
     Block(String),
 }
 
-/// One attempted write against the protection index.
-pub struct ProtectionAttempt<'a> {
+/// One attempted write against the protection index (internal grouping).
+pub(crate) struct ProtectionAttempt<'a> {
     pub tool: &'a str,
     pub session_id: Option<&'a str>,
     pub raw_path: &'a str,
@@ -625,7 +625,10 @@ pub struct ProtectionAttempt<'a> {
     pub advice: Option<&'a str>,
 }
 
-/// Enforce tiered protection for one target path.
+/// Enforce tiered protection for one target path (public compatibility entry).
+///
+/// This signature is part of the public Rust API; the internal grouping struct
+/// is only an implementation detail to keep the hot path readable.
 ///
 /// For locked/confirm paths, an active single-shot grant (approved by a human)
 /// is consumed atomically to release exactly this modification; otherwise the
@@ -633,7 +636,29 @@ pub struct ProtectionAttempt<'a> {
 /// recorded for the Web UI / CLI approval flow. Audit/delegated paths are
 /// permitted and logged. Best-effort side effects (grants, audit log) never
 /// change the decision.
+#[allow(clippy::too_many_arguments)]
+// Public API compatibility: downstream callers depend on this exact 8-argument signature.
 pub fn enforce_protection_path(
+    config: &Config,
+    project_root: &Path,
+    matcher: &ImmutableMatcher,
+    tool: &str,
+    session_id: Option<&str>,
+    raw_path: &str,
+    header: &str,
+    advice: Option<&str>,
+) -> Result<EnforceOutcome> {
+    let attempt = ProtectionAttempt {
+        tool,
+        session_id,
+        raw_path,
+        header,
+        advice,
+    };
+    enforce_protection_path_with_attempt(config, project_root, matcher, &attempt)
+}
+
+pub(crate) fn enforce_protection_path_with_attempt(
     config: &Config,
     project_root: &Path,
     matcher: &ImmutableMatcher,
@@ -745,6 +770,8 @@ pub fn enforce_protection_path(
 /// Build the structured block diagnostic and record the pending release request.
 /// Recording the request and the audit event is best-effort and never alters the outcome.
 #[allow(clippy::too_many_arguments)]
+// The diagnostic intentionally carries the resolved context (tool/session/path/rule/tier/
+// source/advice); grouping it would just move the same context into another struct.
 pub fn build_block_message(
     config: &Config,
     project_root: &Path,
@@ -890,7 +917,7 @@ pub fn evaluate_pre_tool(
             advice: Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）"),
         };
         if let EnforceOutcome::Block(reason) =
-            enforce_protection_path(config, project_root, &matcher, &attempt)?
+            enforce_protection_path_with_attempt(config, project_root, &matcher, &attempt)?
         {
             return Ok(HookDecision::Block(reason));
         }
@@ -1339,6 +1366,26 @@ mod tests {
             tool_input,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn public_enforce_protection_api_signature_remains_compatible() {
+        let cfg = Config::default();
+        let root = test_root();
+        let matcher = ImmutableMatcher::new(&cfg, &root).unwrap();
+        // The original 8-argument public signature must keep compiling.
+        let outcome = enforce_protection_path(
+            &cfg,
+            &root,
+            &matcher,
+            "Edit",
+            None,
+            "src/lib.rs",
+            "compatibility check",
+            None,
+        )
+        .unwrap();
+        assert!(matches!(outcome, EnforceOutcome::Allow));
     }
 
     #[test]

@@ -602,11 +602,9 @@ pub fn finalize_after_tool(
                         &rel,
                         &resolved_str,
                         &sha,
-                        &baseline::ApprovalMetadata {
-                            approver: record.approver.as_deref(),
-                            reason: record.reason.as_deref(),
-                            request_id: &record.request_id,
-                        },
+                        record.approver.as_deref(),
+                        record.reason.as_deref(),
+                        &record.request_id,
                     )?;
                     mark_finalized(config, project_root, &record.request_id, Some(&sha), false);
                     notes.push(format!(
@@ -736,11 +734,9 @@ mod tests {
             "tests/golden.json",
             &resolved,
             &new_sha,
-            &crate::baseline::ApprovalMetadata {
-                approver: Some("alice"),
-                reason: Some("新增 case"),
-                request_id: &consumed.request_id,
-            },
+            Some("alice"),
+            Some("新增 case"),
+            &consumed.request_id,
         )
         .expect("baseline committed");
         mark_finalized(&cfg, &project, &consumed.request_id, Some(&new_sha), false);

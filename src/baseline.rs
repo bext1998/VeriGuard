@@ -97,18 +97,48 @@ pub fn update_entry(
     save(config, project_root, &baseline)
 }
 
-/// Human-approval metadata recorded with an approved baseline commit.
-pub struct ApprovalMetadata<'a> {
-    pub approver: Option<&'a str>,
-    pub reason: Option<&'a str>,
-    pub request_id: &'a str,
+/// Human-approval metadata recorded with an approved baseline commit (internal).
+struct ApprovalMetadata<'a> {
+    approver: Option<&'a str>,
+    reason: Option<&'a str>,
+    request_id: &'a str,
 }
 
 /// Record the approved new content of a protected file into the CAS vault and
 /// the baseline registry, then emit audit events.
 ///
+/// This signature is part of the public Rust API; the internal `ApprovalMetadata`
+/// struct only groups the three approval fields for readability.
+///
 /// Returns the stored new hash when the update happened.
+#[allow(clippy::too_many_arguments)]
+// Public API compatibility: downstream callers depend on this exact 8-argument signature.
 pub fn commit_approved_content(
+    config: &Config,
+    project_root: &Path,
+    rel_path: &str,
+    resolved_path: &str,
+    new_sha256: &str,
+    approved_by: Option<&str>,
+    approval_reason: Option<&str>,
+    request_id: &str,
+) -> Result<String> {
+    let approval = ApprovalMetadata {
+        approver: approved_by,
+        reason: approval_reason,
+        request_id,
+    };
+    commit_approved_content_with_metadata(
+        config,
+        project_root,
+        rel_path,
+        resolved_path,
+        new_sha256,
+        &approval,
+    )
+}
+
+fn commit_approved_content_with_metadata(
     config: &Config,
     project_root: &Path,
     rel_path: &str,
@@ -183,6 +213,33 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn public_commit_api_signature_remains_compatible() {
+        let base = temp_dir("api_compat");
+        let project = base.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("golden.json");
+        fs::write(&file, "{\"acc\":0.9}\n").unwrap();
+        let sha = crate::grants::current_file_sha(file.to_str().unwrap()).unwrap();
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = base.join("vault").to_string_lossy().to_string();
+
+        // The original 8-argument public signature must keep compiling.
+        let stored = commit_approved_content(
+            &cfg,
+            &project,
+            "golden.json",
+            file.to_str().unwrap(),
+            &sha,
+            Some("alice"),
+            Some("reviewed"),
+            "0123456789abcdef",
+        )
+        .unwrap();
+        assert_eq!(stored, sha);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

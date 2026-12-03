@@ -1,5 +1,7 @@
 use crate::config::{expand_tilde, Config};
-use crate::policy::{enforce_protection_path, EnforceOutcome, ImmutableMatcher, ProtectionAttempt};
+use crate::policy::{
+    enforce_protection_path_with_attempt, EnforceOutcome, ImmutableMatcher, ProtectionAttempt,
+};
 use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
 use std::collections::HashMap;
@@ -377,7 +379,8 @@ fn decide_path(
         header,
         advice,
     };
-    match enforce_protection_path(ctx.config, ctx.project_root, ctx.matcher, &attempt)? {
+    match enforce_protection_path_with_attempt(ctx.config, ctx.project_root, ctx.matcher, &attempt)?
+    {
         EnforceOutcome::Block(reason) => Ok(Some(reason)),
         _ => Ok(None),
     }
