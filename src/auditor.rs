@@ -1295,12 +1295,10 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
     let api_key = resolve_api_key(config, endpoint_override.as_deref())?;
 
     let timeout = Duration::from_secs(config.cross_auditor.timeout_secs.max(1));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(timeout)
-        .timeout_read(timeout)
-        .timeout_write(timeout)
-        .timeout(timeout)
+    let http_config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
         .build();
+    let agent = ureq::Agent::new_with_config(http_config);
 
     let model = &config.cross_auditor.model;
 
@@ -1316,7 +1314,7 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
             let mut r = agent.post(&url);
             if endpoint_override.is_some() {
                 if let Some(ref k) = api_key {
-                    r = r.set("x-goog-api-key", k);
+                    r = r.header("x-goog-api-key", k);
                 }
             }
             let combined = format!("{system_prompt}\n\n{user_prompt}");
@@ -1334,7 +1332,7 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
                 .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string());
             let mut r = agent.post(&url);
             if let Some(ref k) = api_key {
-                r = r.set("Authorization", &format!("Bearer {k}"));
+                r = r.header("Authorization", &format!("Bearer {k}"));
             }
             let payload = json!({
                 "model": model,
@@ -1350,9 +1348,9 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
         AuditorProvider::Anthropic => {
             let url = endpoint_override
                 .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string());
-            let mut r = agent.post(&url).set("anthropic-version", "2023-06-01");
+            let mut r = agent.post(&url).header("anthropic-version", "2023-06-01");
             if let Some(ref k) = api_key {
-                r = r.set("x-api-key", k);
+                r = r.header("x-api-key", k);
             }
             let payload = json!({
                 "model": model,
@@ -1373,7 +1371,7 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
             })?;
             let mut r = agent.post(&url);
             if let Some(ref k) = api_key {
-                r = r.set("Authorization", &format!("Bearer {k}"));
+                r = r.header("Authorization", &format!("Bearer {k}"));
             }
             let payload = json!({
                 "model": model,
@@ -1388,13 +1386,14 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
         }
     };
 
-    let response = req
-        .set("Content-Type", "application/json")
+    let mut response = req
+        .header("Content-Type", "application/json")
         .send_json(body)
         .map_err(|e| VeriGuardError::Auditor(format!("judge HTTP request failed: {e}")))?;
 
     response
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .map_err(|e| VeriGuardError::Auditor(format!("failed to read judge HTTP response: {e}")))
 }
 

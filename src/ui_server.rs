@@ -748,7 +748,7 @@ fn session_token_from_fill(
 }
 
 fn generate_session_token() -> Result<String> {
-    session_token_from_fill(|bytes| getrandom::getrandom(bytes).map_err(|err| err.to_string()))
+    session_token_from_fill(|bytes| getrandom::fill(bytes).map_err(|err| err.to_string()))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -882,12 +882,13 @@ mod tests {
     /// threaded, so an unanswered request must fail the test instead of
     /// blocking the CI runner forever.
     fn test_http_agent() -> ureq::Agent {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(10))
-            .timeout_write(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .build()
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_per_read(Some(Duration::from_secs(10)))
+            .timeout_per_write(Some(Duration::from_secs(10)))
+            .build();
+        ureq::Agent::new_with_config(config)
     }
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -947,27 +948,29 @@ mod tests {
 
         let get = |path: &str| -> Value {
             http.get(&format!("{base_url}{}", path.trim_start_matches('/')))
-                .set("X-VeriGuard-Token", &token)
+                .header("X-VeriGuard-Token", &token)
                 .call()
                 .expect("GET")
-                .into_json()
+                .body_mut()
+                .read_json()
                 .expect("json")
         };
         let post = |path: &str, body: Value| -> Value {
             http.post(&format!("{base_url}{}", path.trim_start_matches('/')))
-                .set("X-VeriGuard-Token", &token)
+                .header("X-VeriGuard-Token", &token)
                 .send_json(body)
                 .expect("POST")
-                .into_json()
+                .body_mut()
+                .read_json()
                 .expect("json")
         };
         let post_status = |path: &str, body: Value| -> u16 {
             match http
                 .post(&format!("{base_url}{}", path.trim_start_matches('/')))
-                .set("X-VeriGuard-Token", &token)
+                .header("X-VeriGuard-Token", &token)
                 .send_json(body)
             {
-                Err(ureq::Error::Status(code, _)) => code,
+                Err(ureq::Error::StatusCode(code)) => code,
                 other => panic!("expected HTTP error status, got {other:?}"),
             }
         };
@@ -1076,26 +1079,30 @@ mod tests {
         let http = test_http_agent();
 
         // 1. HTML index includes embedded session token & CSP header
-        let index_resp = http.get(&base_url).call().expect("GET /");
+        let mut index_resp = http.get(&base_url).call().expect("GET /");
         assert_eq!(index_resp.status(), 200);
-        assert!(index_resp.header("Content-Security-Policy").is_some());
-        let html = index_resp.into_string().expect("html body");
+        assert!(index_resp
+            .headers()
+            .get("Content-Security-Policy")
+            .is_some());
+        let html = index_resp.body_mut().read_to_string().expect("html body");
         assert!(html.contains(&token));
 
         // 2. API rejects missing token with 403
         let unauth = http.get(&format!("{base_url}api/state")).call();
         match unauth {
-            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 403),
+            Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 403),
             other => panic!("expected 403 for missing token, got {other:?}"),
         }
 
         // 3. API state returns defaults when veriguard.toml does not exist yet
         let state: Value = http
             .get(&format!("{base_url}api/state"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .call()
             .expect("GET /api/state")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("state json");
         assert_eq!(state["config_exists"], Value::Bool(false));
 
@@ -1103,13 +1110,13 @@ mod tests {
         let inside_key = project_dir.join("leak.key");
         let bad_key_res = http
             .post(&format!("{base_url}api/key-file"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "path": inside_key.display().to_string(),
                 "api_key": "sk-test-secret"
             }));
         match bad_key_res {
-            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 400),
+            Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 400),
             other => panic!("expected 400 for in-project key file, got {other:?}"),
         }
 
@@ -1117,13 +1124,14 @@ mod tests {
         let outside_key = external_dir.join("judge.key");
         let ok_key: Value = http
             .post(&format!("{base_url}api/key-file"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "path": outside_key.display().to_string(),
                 "api_key": "sk-test-secret-123"
             }))
             .expect("POST /api/key-file")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("key json");
         assert_eq!(ok_key["ok"], Value::Bool(true));
         assert_eq!(ok_key["key_status"]["ready"], Value::Bool(true));
@@ -1142,10 +1150,11 @@ mod tests {
 
         let save_res: Value = http
             .post(&format!("{base_url}api/config"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(serde_json::to_value(&cfg).expect("cfg value"))
             .expect("POST /api/config")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("save json");
         assert_eq!(save_res["ok"], Value::Bool(true));
         assert!(config_path.is_file());
@@ -1155,10 +1164,11 @@ mod tests {
         // 7. Test connection against local mock judge server
         let test_res: Value = http
             .post(&format!("{base_url}api/test-connection"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(serde_json::to_value(&cfg).expect("cfg value"))
             .expect("POST /api/test-connection")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("test json");
         assert_eq!(test_res["ok"], Value::Bool(true));
         assert_eq!(test_res["verdict_parsed"], Value::Bool(true));
@@ -1167,25 +1177,26 @@ mod tests {
         // 8. Contract path traversal rejected; valid contract saved
         let bad_contract = http
             .post(&format!("{base_url}api/contract"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "contract_file": "../escape.md",
                 "content": "bad"
             }));
         match bad_contract {
-            Err(ureq::Error::Status(code, _)) => assert_eq!(code, 400),
+            Err(ureq::Error::StatusCode(code)) => assert_eq!(code, 400),
             other => panic!("expected 400 for contract traversal, got {other:?}"),
         }
 
         let ok_contract: Value = http
             .post(&format!("{base_url}api/contract"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(json!({
                 "contract_file": "RESEARCH_CONTRACT.md",
                 "content": "# My Contract\n"
             }))
             .expect("POST /api/contract")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("contract json");
         assert_eq!(ok_contract["ok"], Value::Bool(true));
         assert_eq!(
@@ -1196,10 +1207,11 @@ mod tests {
         // 9. Graceful shutdown
         let shut: Value = http
             .post(&format!("{base_url}api/shutdown"))
-            .set("X-VeriGuard-Token", &token)
+            .header("X-VeriGuard-Token", &token)
             .send_json(json!({}))
             .expect("POST /api/shutdown")
-            .into_json()
+            .body_mut()
+            .read_json()
             .expect("shutdown json");
         assert_eq!(shut["ok"], Value::Bool(true));
         server_thread
