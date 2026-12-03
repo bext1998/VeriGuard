@@ -816,25 +816,41 @@ pub fn build_block_message(
     header: &str,
     advice: Option<&str>,
 ) -> String {
-    let rel = project_relative_path(project_root, Path::new(resolved_path)).unwrap_or_default();
-    let old_sha = grants::current_file_sha(resolved_path);
+    let is_token_secret = entry.source.contains("approval token");
+    let safe_path = if is_token_secret {
+        "<approval-token>"
+    } else {
+        resolved_path
+    };
+    let safe_display = if is_token_secret {
+        "<approval-token>"
+    } else {
+        display_path
+    };
+    let rel = project_relative_path(project_root, Path::new(safe_path)).unwrap_or_default();
+    let old_sha = grants::current_file_sha(safe_path);
     let project_hash_str = vault::project_hash(project_root);
-    let request_id =
-        grants::compute_request_id(&project_hash_str, &rel, old_sha.as_deref(), tool, pattern);
+    let request_id = if is_token_secret {
+        String::new()
+    } else {
+        grants::compute_request_id(&project_hash_str, &rel, old_sha.as_deref(), tool, pattern)
+    };
 
-    let _ = grants::record_pending(
-        config,
-        project_root,
-        &grants::PendingRequest {
-            rel_path: &rel,
-            resolved_path,
-            rule: pattern,
-            tier: entry.tier_label(),
-            tool,
-            old_sha256: old_sha.as_deref(),
-            session_id,
-        },
-    );
+    if !is_token_secret {
+        let _ = grants::record_pending(
+            config,
+            project_root,
+            &grants::PendingRequest {
+                rel_path: &rel,
+                resolved_path: safe_path,
+                rule: pattern,
+                tier: entry.tier_label(),
+                tool,
+                old_sha256: old_sha.as_deref(),
+                session_id,
+            },
+        );
+    }
 
     auditlog::try_append_event(
         config,
@@ -842,8 +858,8 @@ pub fn build_block_message(
         auditlog::make_event(
             "blocked",
             json!({
-                "path": resolved_path,
-                "display_path": display_path,
+                "path": safe_path,
+                "display_path": safe_display,
                 "rule": pattern,
                 "tier": entry.tier_label(),
                 "source": entry.source,
@@ -870,7 +886,7 @@ pub fn build_block_message(
 
     // No "[VeriGuard BLOCK]" prefix here: the CLI layer adds it exactly once.
     let mut msg = format!("{header}\n").to_string();
-    msg.push_str(&format!("  檔案: {display_path}\n"));
+    msg.push_str(&format!("  檔案: {safe_display}\n"));
     msg.push_str(&format!(
         "  級別: {}（{grant_state}）\n",
         entry.tier_label()
