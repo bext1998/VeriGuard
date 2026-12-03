@@ -1189,30 +1189,38 @@ mod tests {
     }
 
     #[test]
-    fn ui_textarea_resize_grip_is_themed_and_height_bounded() {
-        // Blink/WebKit get a zinc-themed grip instead of the UA white triangle.
+    fn ui_textarea_resize_controls_and_height_bounds() {
+        // Blink/WebKit get a contrasting vertical grip instead of the UA triangle.
         assert!(
             STYLE_CSS.contains("textarea::-webkit-resizer"),
             "WebKit/Blink resize grip must be styled"
         );
         assert!(
-            STYLE_CSS.contains("--border-hover"),
-            "resize grip must use the dark-theme border token"
+            STYLE_CSS.contains("data:image/svg+xml") && STYLE_CSS.contains("a1a1aa"),
+            "resize grip must use the high-contrast vertical icon"
         );
-        // Firefox cannot style its native grip: resize is disabled there so the
-        // white UA triangle cannot appear.
+        // Firefox cannot style its native grip: resize is disabled there, with
+        // explicit keyboard/touch controls replacing it.
         assert!(
             STYLE_CSS.contains("@supports (-moz-appearance: none)"),
             "Firefox fallback must hide the native resizer"
         );
-        // No field may grow past the viewport (the sticky save bar must stay visible).
         assert!(
-            STYLE_CSS.contains("max-height: 60vh"),
-            "textareas must be capped at 60vh"
+            STYLE_CSS.contains("min-height: min(4.5rem, 55vh)")
+                && STYLE_CSS.contains("min(8rem, 55vh)")
+                && STYLE_CSS.contains("min(16rem, 55vh)"),
+            "short viewports must constrain min-height below max-height"
         );
         assert!(
-            STYLE_CSS.contains("#contract-editor"),
-            "contract editor needs its own height bounds"
+            STYLE_CSS.contains("max-height: 60vh") && STYLE_CSS.contains("overflow: auto"),
+            "textareas must keep scrolling and stay capped at 60vh"
+        );
+        assert!(
+            APP_JS.contains("textarea-resize-controls")
+                && APP_JS.contains("aria-describedby")
+                && APP_JS.contains("展開高度")
+                && APP_JS.contains("重設高度"),
+            "keyboard/touch expand+reset controls and a described hint are required"
         );
         for id in [
             "immutable-paths",
@@ -1228,9 +1236,19 @@ mod tests {
             );
         }
         assert!(
-            INDEX_HTML.contains("title=\"可垂直拖曳調整高度"),
-            "textareas must explain that they resize vertically"
+            INDEX_HTML.contains("可用下方按鈕展開／重設高度"),
+            "textarea hint must not promise a drag handle Firefox cannot show"
         );
+
+        // Contract save controls stay visible in a sticky bar.
+        assert!(INDEX_HTML.contains("contract-save-bar"));
+        assert!(STYLE_CSS.contains(".contract-save-bar"));
+        let contract_form = INDEX_HTML
+            .split("id=\"contract-form\"")
+            .nth(1)
+            .expect("contract form");
+        assert!(contract_form.contains("id=\"btn-save-contract\""));
+        assert!(contract_form.contains("sticky-save-bar"));
     }
 
     #[test]

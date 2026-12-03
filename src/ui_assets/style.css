@@ -522,23 +522,21 @@ textarea {
   font-size: 0.825rem;
   line-height: 1.55;
   resize: vertical;
-  /* Never let a drag push the sticky save bar out of the viewport. */
-  min-height: 4.5rem;
+  /* Never let a drag (or a short viewport) push the sticky save bar away. */
+  min-height: min(4.5rem, 55vh);
   max-height: 60vh;
   overflow: auto;
 }
 
-/* Themed resize grip for Blink/WebKit. Firefox cannot style its native grip,
-   so resize is disabled there instead of showing an unstyled white triangle
-   (no field can exceed the 60vh cap either way). */
+/* Themed vertical resize grip for Blink/WebKit. #a1a1aa on the card background
+   keeps the handle at well over 3:1 contrast; Firefox disables its native grip
+   below and uses the explicit expand/reset buttons instead. */
 textarea::-webkit-resizer {
   background-color: var(--card);
-  background-image:
-    linear-gradient(135deg, transparent 0 42%, var(--border-hover) 42% 50%, transparent 50% 60%,
-      var(--border-hover) 60% 68%, transparent 68% 78%, var(--border-hover) 78% 86%, transparent 86%);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cg stroke='%23a1a1aa' stroke-width='1.4' stroke-linecap='round'%3E%3Cpath d='M3 2v6M5 2v6M7 2v6'/%3E%3C/g%3E%3C/svg%3E");
   background-repeat: no-repeat;
-  background-position: bottom right;
-  background-size: 100% 100%;
+  background-position: center;
+  background-size: 10px 10px;
   border-block-end: 1px solid var(--input);
   border-inline-end: 1px solid var(--input);
   border-end-end-radius: var(--radius-sm);
@@ -550,14 +548,37 @@ textarea::-webkit-resizer {
   }
 }
 
+textarea.is-expanded {
+  height: 60vh !important;
+  max-height: 60vh;
+}
+
 /* Compact editors keep enough room for their JSON/document content. */
 #protection-rules-json,
 #protection-delegated-json {
-  min-height: 8rem;
+  min-height: min(8rem, 55vh);
 }
 
 #contract-editor {
-  min-height: 16rem;
+  min-height: min(16rem, 55vh);
+}
+
+/* Keyboard/touch height controls injected for every textarea. */
+.textarea-resize-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-block-start: 0.4rem;
+}
+
+.resize-hint {
+  flex: 1 1 13rem;
+  font-size: 0.75rem;
+}
+
+.contract-save-bar {
+  margin-block-start: 1rem;
 }
 
 input:focus-visible,

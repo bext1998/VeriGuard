@@ -1032,5 +1032,60 @@
     }
   });
 
+  // ---------------------------------------------------------------------------
+  // Textarea height controls (keyboard/touch; Firefox has no native resizer)
+  // ---------------------------------------------------------------------------
+  function enhanceTextareaResize() {
+    document.querySelectorAll('textarea').forEach((textarea, index) => {
+      if (textarea.dataset.resizeEnhanced === 'true') return;
+      textarea.dataset.resizeEnhanced = 'true';
+      const field = textarea.closest('.field') || textarea.parentElement;
+      const label =
+        field?.querySelector('label')?.textContent?.trim() ||
+        `文字欄位 ${index + 1}`;
+      const hintId = `${textarea.id || `textarea-${index}`}-resize-hint`;
+
+      const controls = document.createElement('div');
+      controls.className = 'textarea-resize-controls';
+
+      const hint = document.createElement('span');
+      hint.className = 'resize-hint muted-text';
+      hint.id = hintId;
+      hint.textContent =
+        '可用按鈕展開或重設高度；支援的瀏覽器也可拖曳右下角。';
+
+      const expand = document.createElement('button');
+      expand.type = 'button';
+      expand.className = 'btn btn-outline btn-sm';
+      expand.textContent = '展開高度';
+      expand.setAttribute('aria-label', `展開${label}高度`);
+      expand.addEventListener('click', () => {
+        textarea.classList.add('is-expanded');
+        textarea.focus();
+      });
+
+      const reset = document.createElement('button');
+      reset.type = 'button';
+      reset.className = 'btn btn-outline btn-sm';
+      reset.textContent = '重設高度';
+      reset.setAttribute('aria-label', `重設${label}高度`);
+      reset.addEventListener('click', () => {
+        textarea.classList.remove('is-expanded');
+        textarea.style.height = '';
+        textarea.focus();
+      });
+
+      const describedBy = textarea.getAttribute('aria-describedby');
+      textarea.setAttribute(
+        'aria-describedby',
+        describedBy ? `${describedBy} ${hintId}` : hintId
+      );
+      controls.append(hint, expand, reset);
+      if (field) field.append(controls);
+      else textarea.after(controls);
+    });
+  }
+
+  enhanceTextareaResize();
   loadState();
 })();
