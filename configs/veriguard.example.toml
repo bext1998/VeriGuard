@@ -28,9 +28,10 @@ vault_dir = "~/.local/share/veriguard/vault"
 # session_log_dir = ".veriguard-session"
 
 # Vault retention (applied automatically by `session-init`, and on demand via
-# `veriguard vault prune`). 0 disables that dimension. Snapshots older than the
-# day limit OR beyond the newest-N limit are deleted, then CAS objects no longer
-# referenced by any snapshot, approved baseline, or grant are garbage-collected.
+# `veriguard vault prune`). 0 disables that dimension. The newest session-init
+# baseline and in-progress-session snapshots are always protected; retention then
+# applies to the remaining snapshots. Every snapshot/baseline/grant reference is
+# validated before deletion, and CAS objects are collected only when unreferenced.
 vault_retention_days = 30
 vault_max_snapshots = 500
 

@@ -68,8 +68,7 @@ pub fn load(config: &Config, project_root: &Path) -> Result<Baseline> {
     })
 }
 
-/// Persist the baseline atomically.
-pub fn save(config: &Config, project_root: &Path, baseline: &Baseline) -> Result<()> {
+fn save_locked(config: &Config, project_root: &Path, baseline: &Baseline) -> Result<()> {
     let path = baseline_path(config, project_root);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -84,8 +83,13 @@ pub fn save(config: &Config, project_root: &Path, baseline: &Baseline) -> Result
     Ok(())
 }
 
-/// Insert or update one baseline entry.
-pub fn update_entry(
+/// Persist the baseline atomically under the project vault lock.
+pub fn save(config: &Config, project_root: &Path, baseline: &Baseline) -> Result<()> {
+    let _lock = vault::lock_project_vault(config, project_root)?;
+    save_locked(config, project_root, baseline)
+}
+
+fn update_entry_locked(
     config: &Config,
     project_root: &Path,
     key: &str,
@@ -94,7 +98,18 @@ pub fn update_entry(
     let mut baseline = load(config, project_root)?;
     baseline.entries.insert(key.to_string(), entry);
     baseline.updated_at = Some(Utc::now().to_rfc3339());
-    save(config, project_root, &baseline)
+    save_locked(config, project_root, &baseline)
+}
+
+/// Insert or update one baseline entry under the project vault lock.
+pub fn update_entry(
+    config: &Config,
+    project_root: &Path,
+    key: &str,
+    entry: BaselineEntry,
+) -> Result<()> {
+    let _lock = vault::lock_project_vault(config, project_root)?;
+    update_entry_locked(config, project_root, key, entry)
 }
 
 /// Human-approval metadata recorded with an approved baseline commit (internal).
@@ -146,13 +161,14 @@ fn commit_approved_content_with_metadata(
     new_sha256: &str,
     approval: &ApprovalMetadata<'_>,
 ) -> Result<String> {
+    let _lock = vault::lock_project_vault(config, project_root)?;
     let path = Path::new(resolved_path);
     let bytes = fs::read(path).map_err(|e| {
         crate::VeriGuardError::Vault(format!(
             "failed to read approved content {resolved_path}: {e}"
         ))
     })?;
-    let stored_hash = vault::store_cas_object_pub(config, project_root, &bytes)?;
+    let stored_hash = vault::store_cas_object_locked(config, project_root, &bytes)?;
     if stored_hash != new_sha256 {
         return Err(crate::VeriGuardError::Vault(format!(
             "content hash drift for {resolved_path}: expected {new_sha256}, stored {stored_hash}"
@@ -160,7 +176,7 @@ fn commit_approved_content_with_metadata(
     }
 
     let key = baseline_key(rel_path, resolved_path);
-    update_entry(
+    update_entry_locked(
         config,
         project_root,
         &key,

@@ -235,11 +235,16 @@ impl UiServer {
             String::new()
         };
 
-        let snapshots = vault::list_snapshots(&config, &self.project_root)
-            .unwrap_or_default()
-            .into_iter()
-            .take(20)
-            .collect::<Vec<_>>();
+        let (snapshots, snapshots_error) = match vault::list_snapshots(&config, &self.project_root)
+        {
+            Ok(snapshots) => (snapshots.into_iter().take(20).collect::<Vec<_>>(), None),
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        };
+        let (vault_usage, vault_usage_error) =
+            match vault::vault_disk_usage(&config, &self.project_root) {
+                Ok(usage) => (Some(usage), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
 
         grants::expire_stale(&config, &self.project_root);
         let grant_records = grants::list(&config, &self.project_root);
@@ -282,6 +287,9 @@ impl UiServer {
                 "template": CONTRACT_TEMPLATE,
             },
             "snapshots": snapshots,
+            "snapshots_error": snapshots_error,
+            "vault_usage": vault_usage,
+            "vault_usage_error": vault_usage_error,
             "grants": grant_records,
             "audit_tail": audit_tail,
             "protection_entries": protection_entries,
@@ -991,6 +999,11 @@ mod tests {
             .expect("entries")
             .is_empty());
         assert_eq!(state["grants"].as_array().map(Vec::len), Some(0));
+        // Vault usage/error fields are always present so the UI can distinguish
+        // "empty" from "failed to read" instead of silently showing nothing.
+        assert!(state.get("vault_usage").is_some());
+        assert!(state.get("vault_usage_error").is_some());
+        assert!(state.get("snapshots_error").is_some());
 
         // 4. Approving an unknown request id returns a 400 (not a panic/fail-open).
         assert_eq!(
@@ -1262,5 +1275,19 @@ mod tests {
         // Reduced motion disables the new slide/fade animations.
         assert!(STYLE_CSS.contains("prefers-reduced-motion: reduce"));
         assert!(APP_JS.contains("prefers-reduced-motion: reduce"));
+    }
+
+    #[test]
+    fn ui_vault_usage_and_integer_validation() {
+        assert!(INDEX_HTML.contains("id=\"vault-usage\""));
+        assert!(APP_JS.contains("Vault 用量（邏輯位元組）"));
+        assert!(APP_JS.contains("vault_usage"));
+        assert!(APP_JS.contains("vault_usage_error"));
+        assert!(APP_JS.contains("snapshots_error"));
+        assert!(APP_JS.contains("valueAsNumber"));
+        assert!(APP_JS.contains("Number.isInteger(value)"));
+        assert!(APP_JS.contains("readIntegerField"));
+        assert!(INDEX_HTML.contains("id=\"general-vault-retention-days\""));
+        assert!(INDEX_HTML.contains("id=\"general-vault-max-snapshots\""));
     }
 }

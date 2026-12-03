@@ -125,7 +125,7 @@ pub fn current_file_sha(path_str: &str) -> Option<String> {
 }
 
 /// Persist a grant record atomically (tmp file + rename, with a plain-write fallback).
-fn write_grant(
+fn write_grant_locked(
     config: &Config,
     project_root: &Path,
     record: &GrantRecord,
@@ -142,6 +142,15 @@ fn write_grant(
         let _ = fs::remove_file(&tmp);
     }
     Ok(())
+}
+
+fn write_grant(
+    config: &Config,
+    project_root: &Path,
+    record: &GrantRecord,
+) -> std::result::Result<(), String> {
+    let _lock = vault::lock_project_vault(config, project_root).map_err(|e| e.to_string())?;
+    write_grant_locked(config, project_root, record)
 }
 
 fn load_grant(config: &Config, project_root: &Path, request_id: &str) -> Option<GrantRecord> {
@@ -489,28 +498,56 @@ pub fn revoke(
 
 /// List all grant records for a project, newest first.
 pub fn list(config: &Config, project_root: &Path) -> Vec<GrantRecord> {
+    list_strict(config, project_root).unwrap_or_default()
+}
+
+/// Strict variant used by destructive maintenance (prune): any unreadable or
+/// corrupt grant record aborts before deletion instead of silently dropping a
+/// content reference.
+pub fn list_strict(
+    config: &Config,
+    project_root: &Path,
+) -> std::result::Result<Vec<GrantRecord>, crate::VeriGuardError> {
     let dir = grants_dir(config, project_root);
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return Vec::new();
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(crate::VeriGuardError::Vault(format!(
+                "failed to read grants directory {}: {err}",
+                dir.display()
+            )));
+        }
     };
     let mut records = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            crate::VeriGuardError::Vault(format!(
+                "failed to read grants directory {}: {err}",
+                dir.display()
+            ))
+        })?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(record) = serde_json::from_str::<GrantRecord>(&raw) {
-                records.push(record);
-            }
-        }
+        let raw = fs::read_to_string(&path).map_err(|err| {
+            crate::VeriGuardError::Vault(format!(
+                "failed to read grant record {}: {err}",
+                path.display()
+            ))
+        })?;
+        let record = serde_json::from_str::<GrantRecord>(&raw).map_err(|err| {
+            crate::VeriGuardError::Vault(format!("corrupt grant record {}: {err}", path.display()))
+        })?;
+        records.push(record);
     }
     records.sort_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| b.request_id.cmp(&a.request_id))
     });
-    records
+    Ok(records)
 }
 
 /// Expire stale pending requests in place (housekeeping for the UI list).

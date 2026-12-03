@@ -993,6 +993,23 @@ fn vault_log_json_and_prune_retention() {
         );
     }
 
+    // These are finished sessions for this test: drop activity markers so the
+    // snapshots are retention candidates rather than protected in-progress ones.
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let audit_dir = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir).join("audit");
+    if let Ok(entries) = fs::read_dir(&audit_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("activity") {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
     let log = ws.run_veriguard(&["vault", "log", "--json"], None);
     assert_eq!(
         exit_code(&log),

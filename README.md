@@ -135,8 +135,12 @@ veriguard vault restore <snapshot-id>
 
 Retention is also applied automatically by `session-init`; configure it with
 `[general].vault_retention_days` and `vault_max_snapshots` (`0` disables either dimension).
-Snapshots referenced by nothing are dropped, but CAS objects are kept while any
-remaining snapshot, `baseline.json` entry, or grant still references them.
+The newest session-init baseline and snapshots belonging to an in-progress session
+(with an `audit/<session>.activity` marker) are protected from retention; older baselines
+and finished sessions become candidates. The whole prune is validated against every
+snapshot, baseline entry, and grant before deleting anything, runs under a per-project
+vault lock, and only then collects unreferenced CAS objects older than one hour.
+`vault restore` uses the same lock and atomic file publication.
 
 You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
 

@@ -150,6 +150,118 @@ pub fn project_vault_dir(config: &Config, project_root: &Path) -> PathBuf {
     config.resolved_vault_dir().join(project_hash(project_root))
 }
 
+/// Automatic snapshot pruning must not stall the session-start hook.
+const AUTO_PRUNE_TIME_BUDGET: Duration = Duration::from_secs(2);
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn reject_symlink(path: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_symlink_or_reparse(&meta) => Err(VeriGuardError::Vault(format!(
+            "refusing to use {label} '{}': symlink/reparse point is not allowed inside a project vault",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Reject symlink/junction `snapshots/`, `objects/`, `grants/`, and `audit/`
+/// directories inside a project vault (including the lock file).
+fn ensure_vault_layout_safe(vault_root: &Path) -> Result<()> {
+    reject_symlink(vault_root, "project vault")?;
+    for (name, label) in [
+        ("snapshots", "snapshots directory"),
+        ("objects", "CAS objects directory"),
+        ("grants", "grants directory"),
+        ("audit", "audit directory"),
+        (".lock", "vault lock file"),
+    ] {
+        reject_symlink(&vault_root.join(name), label)?;
+    }
+    Ok(())
+}
+
+/// Exclusive per-project vault lock. Dropping the guard releases the OS lock.
+pub(crate) struct ProjectVaultLock {
+    _file: fs::File,
+}
+
+pub(crate) fn lock_project_vault(config: &Config, project_root: &Path) -> Result<ProjectVaultLock> {
+    let vault_root = project_vault_dir(config, project_root);
+    fs::create_dir_all(&vault_root)?;
+    ensure_vault_layout_safe(&vault_root)?;
+    let lock_path = vault_root.join(".lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to open vault lock {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+    file.lock().map_err(|err| {
+        VeriGuardError::Vault(format!(
+            "failed to lock project vault {}: {err}",
+            vault_root.display()
+        ))
+    })?;
+    Ok(ProjectVaultLock { _file: file })
+}
+
+/// Write a file through a temporary file + rename so readers never observe a
+/// partially written snapshot/baseline/restored file.
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tmp".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    fs::write(&tmp, bytes)?;
+    if let Err(rename_err) = fs::rename(&tmp, path) {
+        // Windows cannot rename over an existing file. Holders of the project
+        // vault lock serialize writers, so remove-then-rename is acceptable.
+        if path.exists() {
+            fs::remove_file(path)?;
+            fs::rename(&tmp, path).map_err(|err| {
+                let _ = fs::remove_file(&tmp);
+                VeriGuardError::Vault(format!(
+                    "failed to publish {} (rename failed: {rename_err}; retry failed: {err})",
+                    path.display()
+                ))
+            })?;
+        } else {
+            let _ = fs::remove_file(&tmp);
+            return Err(VeriGuardError::Vault(format!(
+                "failed to publish {}: {rename_err}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Initialize a VeriGuard session: ensure vault directories exist and capture a
 /// baseline CAS snapshot of non-ignored project files.
 pub fn init_session(
@@ -158,10 +270,12 @@ pub fn init_session(
     payload: &HookPayload,
 ) -> Result<HookDecision> {
     let vault_root = project_vault_dir(config, project_root);
+    let lock = lock_project_vault(config, project_root)?;
     let objects_dir = vault_root.join("objects");
     let snapshots_dir = vault_root.join("snapshots");
     fs::create_dir_all(&objects_dir)?;
     fs::create_dir_all(&snapshots_dir)?;
+    ensure_vault_layout_safe(&vault_root)?;
 
     let mut entries = Vec::new();
     if project_root.exists() {
@@ -203,10 +317,13 @@ pub fn init_session(
         .unwrap_or("default");
 
     let _meta = write_snapshot(&snapshots_dir, session_id, "session_init", entries)?;
+    // Release the lock before pruning (prune acquires its own exclusive lock).
+    drop(lock);
 
     // Retention housekeeping is best-effort: a failed prune must never prevent
     // the session from starting (and must never change a guard decision).
-    let prune_options = PruneOptions::from_config(config);
+    let prune_options =
+        PruneOptions::from_config(config).with_max_duration(Some(AUTO_PRUNE_TIME_BUDGET));
     if !prune_options.is_disabled() {
         match prune_vault(config, project_root, prune_options) {
             Ok(report) if report.removed_snapshots > 0 || report.removed_objects > 0 => {
@@ -239,10 +356,12 @@ pub fn snapshot_before_edit(
     }
 
     let vault_root = project_vault_dir(config, project_root);
+    let lock = lock_project_vault(config, project_root)?;
     let objects_dir = vault_root.join("objects");
     let snapshots_dir = vault_root.join("snapshots");
     fs::create_dir_all(&objects_dir)?;
     fs::create_dir_all(&snapshots_dir)?;
+    ensure_vault_layout_safe(&vault_root)?;
 
     let root_norm = normalize_lexical(project_root);
     let root_canon = fs::canonicalize(project_root)
@@ -299,6 +418,7 @@ pub fn snapshot_before_edit(
         .unwrap_or("unknown");
 
     let _meta = write_snapshot(&snapshots_dir, session_id, tool_name, entries)?;
+    drop(lock);
     Ok(())
 }
 
@@ -322,54 +442,16 @@ fn read_snapshots_with_paths(snapshots_dir: &Path) -> Result<Vec<(PathBuf, Snaps
     Ok(snapshots)
 }
 
-/// List all snapshots stored for `project_root`, sorted newest-first.
+/// List all snapshots stored for `project_root`, sorted newest-first by the
+/// snapshot's own timestamp (not filesystem mtime).
 pub fn list_snapshots(config: &Config, project_root: &Path) -> Result<Vec<SnapshotMetadata>> {
-    let snapshots_dir = project_vault_dir(config, project_root).join("snapshots");
+    let vault_root = project_vault_dir(config, project_root);
+    ensure_vault_layout_safe(&vault_root)?;
+    let snapshots_dir = vault_root.join("snapshots");
     let mut snapshots: Vec<SnapshotMetadata> = read_snapshots_with_paths(&snapshots_dir)?
         .into_iter()
         .map(|(_, meta)| meta)
         .collect();
-    snapshots.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
-    Ok(snapshots)
-}
-
-/// List only the newest `limit` snapshots: mtimes are used to pre-filter, so the
-/// JSON documents of older snapshots are never parsed for a simple `vault log`.
-pub fn list_snapshots_recent(
-    config: &Config,
-    project_root: &Path,
-    limit: usize,
-) -> Result<Vec<SnapshotMetadata>> {
-    let snapshots_dir = project_vault_dir(config, project_root).join("snapshots");
-    if !snapshots_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
-    for entry in fs::read_dir(&snapshots_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        files.push((path, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
-    }
-    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-    files.truncate(limit);
-
-    let mut snapshots = Vec::new();
-    for (path, _) in files {
-        let raw = fs::read_to_string(&path)?;
-        let meta: SnapshotMetadata = serde_json::from_str(&raw).map_err(|e| {
-            VeriGuardError::Vault(format!("corrupt snapshot metadata {}: {e}", path.display()))
-        })?;
-        snapshots.push(meta);
-    }
     snapshots.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
     Ok(snapshots)
 }
@@ -432,6 +514,7 @@ fn recursive_dir_size(dir: &Path) -> u64 {
 /// Compute snapshot/CAS/total disk usage for one project's vault.
 pub fn vault_disk_usage(config: &Config, project_root: &Path) -> Result<VaultDiskUsage> {
     let vault_root = project_vault_dir(config, project_root);
+    ensure_vault_layout_safe(&vault_root)?;
     let (snapshot_count, snapshot_bytes) =
         flat_dir_usage(&vault_root.join("snapshots"), Some("json"))?;
     let (object_count, object_bytes) = flat_dir_usage(&vault_root.join("objects"), None)?;
@@ -450,10 +533,13 @@ pub fn vault_disk_usage(config: &Config, project_root: &Path) -> Result<VaultDis
 pub struct PruneOptions {
     /// Delete snapshots older than this many days (0 = disabled).
     pub keep_days: u64,
-    /// Keep at most this many newest snapshots (0 = disabled).
+    /// Keep at most this many newest non-protected snapshots (0 = disabled).
     pub keep_snapshots: u64,
     /// Report what would be removed without deleting anything.
     pub dry_run: bool,
+    /// Optional wall-clock budget for planning. Exceeding it aborts before any
+    /// deletion (used by automatic prune on `session-init`).
+    pub max_duration: Option<Duration>,
 }
 
 impl PruneOptions {
@@ -462,6 +548,7 @@ impl PruneOptions {
             keep_days: config.general.vault_retention_days,
             keep_snapshots: config.general.vault_max_snapshots,
             dry_run: false,
+            max_duration: None,
         }
     }
 
@@ -484,12 +571,18 @@ impl PruneOptions {
         self.dry_run = dry_run;
         self
     }
+
+    pub fn with_max_duration(mut self, max_duration: Option<Duration>) -> Self {
+        self.max_duration = max_duration;
+        self
+    }
 }
 
 /// Outcome of [`prune_vault`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PruneReport {
     pub dry_run: bool,
+    pub protected_snapshots: usize,
     pub kept_snapshots: usize,
     pub removed_snapshots: usize,
     pub kept_objects: usize,
@@ -501,84 +594,208 @@ fn is_sha256_hex(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Apply snapshot retention, then garbage-collect CAS objects that are no longer
-/// referenced by any remaining snapshot, approved baseline entry, or grant.
-///
-/// Unreferenced objects younger than [`CAS_GC_GRACE`] are kept to avoid racing a
-/// concurrent edit. Corrupt snapshot metadata aborts the whole prune (fail-closed).
-pub fn prune_vault(
+fn validate_sha256(hash: &str, label: &str) -> Result<()> {
+    if is_sha256_hex(hash) {
+        Ok(())
+    } else {
+        Err(VeriGuardError::Vault(format!(
+            "corrupt {label}: expected a 64-hex SHA-256, got '{hash}'"
+        )))
+    }
+}
+
+fn check_prune_deadline(deadline: Option<Instant>, phase: &str) -> Result<()> {
+    if let Some(deadline) = deadline {
+        if Instant::now() >= deadline {
+            return Err(VeriGuardError::Vault(format!(
+                "vault prune planning exceeded its time budget during {phase}; no files were deleted"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Sanitized session ids that currently have an `.activity` marker.
+fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
+    let audit_dir = vault_root.join("audit");
+    let entries = match fs::read_dir(&audit_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to read audit directory {} for active sessions: {err}",
+                audit_dir.display()
+            )));
+        }
+    };
+    let mut ids = HashSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to read audit directory {}: {err}",
+                audit_dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("activity") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            ids.insert(stem.to_string());
+        }
+    }
+    Ok(ids)
+}
+
+struct PrunePlan {
+    keep_ids: HashSet<String>,
+    protected_snapshots: usize,
+    remove_snapshot_paths: Vec<PathBuf>,
+    objects_to_delete: Vec<(PathBuf, u64)>,
+    kept_objects: usize,
+    reclaimed_bytes: u64,
+}
+
+fn build_prune_plan(
     config: &Config,
     project_root: &Path,
+    vault_root: &Path,
     options: PruneOptions,
-) -> Result<PruneReport> {
-    let vault_root = project_vault_dir(config, project_root);
+) -> Result<PrunePlan> {
+    // Validate the effective (possibly CLI-overridden) retention parameters.
+    if options.keep_days > 36_500 {
+        return Err(VeriGuardError::Vault(format!(
+            "keep_days {} exceeds the supported maximum (36500)",
+            options.keep_days
+        )));
+    }
+    if options.keep_snapshots > 1_000_000 {
+        return Err(VeriGuardError::Vault(format!(
+            "keep_snapshots {} exceeds the supported maximum (1000000)",
+            options.keep_snapshots
+        )));
+    }
     let snapshots_dir = vault_root.join("snapshots");
     let objects_dir = vault_root.join("objects");
-    let mut report = PruneReport {
-        dry_run: options.dry_run,
-        ..PruneReport::default()
-    };
+    let deadline = options
+        .max_duration
+        .map(|duration| Instant::now() + duration);
 
     let mut snapshots = read_snapshots_with_paths(&snapshots_dir)?;
     snapshots.sort_by(|(_, a), (_, b)| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
 
+    // Validate every reference before planning any deletion.
+    for (_, meta) in &snapshots {
+        check_prune_deadline(deadline, "snapshot validation")?;
+        for file in &meta.files {
+            if file.existed && file.sha256.is_none() {
+                return Err(VeriGuardError::Vault(format!(
+                    "corrupt snapshot '{}': {} has no SHA-256",
+                    meta.id, file.rel_path
+                )));
+            }
+            if let Some(hash) = &file.sha256 {
+                validate_sha256(hash, &format!("snapshot '{}' entry", meta.id))?;
+            }
+        }
+    }
+
+    let baseline = crate::baseline::load(config, project_root)?;
+    for entry in baseline.entries.values() {
+        check_prune_deadline(deadline, "baseline validation")?;
+        validate_sha256(&entry.sha256, "baseline entry")?;
+    }
+    let grants = crate::grants::list_strict(config, project_root)?;
+    for record in &grants {
+        check_prune_deadline(deadline, "grant validation")?;
+        if let Some(hash) = &record.old_sha256 {
+            validate_sha256(hash, "grant old_sha256")?;
+        }
+        if let Some(hash) = &record.new_sha256 {
+            validate_sha256(hash, "grant new_sha256")?;
+        }
+    }
+
+    let active_sessions = active_session_ids(vault_root)?;
+    let newest_session_init = snapshots
+        .iter()
+        .find(|(_, meta)| meta.tool_name == "session_init")
+        .map(|(_, meta)| meta.id.clone());
+
     let cutoff = if options.keep_days > 0 {
-        let days = options.keep_days.min(i64::MAX as u64) as i64;
-        Some(Utc::now() - chrono::Duration::days(days))
+        // The value is bounded above, so this cannot overflow; checked_sub_signed
+        // still avoids panicking on an unexpected clock/date edge.
+        let cutoff = Utc::now()
+            .checked_sub_signed(chrono::Duration::days(options.keep_days as i64))
+            .ok_or_else(|| VeriGuardError::Vault("retention cutoff is out of range".to_string()))?;
+        Some(cutoff)
     } else {
         None
     };
     let max_snapshots = usize::try_from(options.keep_snapshots).unwrap_or(usize::MAX);
 
     let mut keep_ids: HashSet<String> = HashSet::new();
-    let mut remove_paths: Vec<PathBuf> = Vec::new();
-    for (index, (path, meta)) in snapshots.iter().enumerate() {
-        let too_old = cutoff.map(|c| meta.timestamp < c).unwrap_or(false);
-        let over_count = max_snapshots > 0 && index >= max_snapshots;
+    let mut remove_snapshot_paths = Vec::new();
+    let mut protected_snapshots = 0usize;
+    let mut kept_candidates = 0usize;
+    let mut reclaimed_bytes = 0u64;
+
+    for (path, meta) in &snapshots {
+        check_prune_deadline(deadline, "retention plan")?;
+        let sanitized_session =
+            crate::ml_linter::sanitize_session_id(Some(meta.session_id.as_str()));
+        let protected = newest_session_init.as_deref() == Some(meta.id.as_str())
+            || active_sessions.contains(&sanitized_session);
+        if protected {
+            protected_snapshots += 1;
+            keep_ids.insert(meta.id.clone());
+            continue;
+        }
+
+        let too_old = cutoff
+            .map(|cutoff| meta.timestamp < cutoff)
+            .unwrap_or(false);
+        let over_count = max_snapshots > 0 && kept_candidates >= max_snapshots;
         if too_old || over_count {
-            report.removed_snapshots += 1;
-            if let Ok(meta) = fs::metadata(path) {
-                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta.len());
+            if let Ok(file_meta) = fs::metadata(path) {
+                reclaimed_bytes = reclaimed_bytes.saturating_add(file_meta.len());
             }
-            remove_paths.push(path.clone());
+            remove_snapshot_paths.push(path.clone());
         } else {
-            report.kept_snapshots += 1;
+            kept_candidates += 1;
             keep_ids.insert(meta.id.clone());
         }
     }
 
-    if !options.dry_run {
-        for path in &remove_paths {
-            fs::remove_file(path)?;
-        }
-    }
-
     let mut referenced: HashSet<String> = HashSet::new();
-    for (_, meta) in snapshots.iter().filter(|(_, m)| keep_ids.contains(&m.id)) {
+    for (_, meta) in snapshots
+        .iter()
+        .filter(|(_, meta)| keep_ids.contains(&meta.id))
+    {
         for file in &meta.files {
             if let Some(hash) = &file.sha256 {
                 referenced.insert(hash.clone());
             }
         }
     }
-    for entry in crate::baseline::load(config, project_root)?
-        .entries
-        .values()
-    {
+    for entry in baseline.entries.values() {
         referenced.insert(entry.sha256.clone());
     }
-    for record in crate::grants::list(config, project_root) {
-        if let Some(hash) = record.old_sha256 {
-            referenced.insert(hash);
+    for record in &grants {
+        if let Some(hash) = &record.old_sha256 {
+            referenced.insert(hash.clone());
         }
-        if let Some(hash) = record.new_sha256 {
-            referenced.insert(hash);
+        if let Some(hash) = &record.new_sha256 {
+            referenced.insert(hash.clone());
         }
     }
 
+    let mut objects_to_delete = Vec::new();
+    let mut kept_objects = 0usize;
     if objects_dir.exists() {
         let now = SystemTime::now();
         for entry in fs::read_dir(&objects_dir)? {
+            check_prune_deadline(deadline, "CAS object scan")?;
             let entry = entry?;
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -587,14 +804,12 @@ pub fn prune_vault(
             if !is_sha256_hex(name) {
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
+            let meta = entry.metadata()?;
             if !meta.is_file() {
                 continue;
             }
             if referenced.contains(name) {
-                report.kept_objects += 1;
+                kept_objects += 1;
                 continue;
             }
             let old_enough = meta
@@ -604,17 +819,57 @@ pub fn prune_vault(
                 .map(|age| age >= CAS_GC_GRACE)
                 .unwrap_or(false);
             if !old_enough {
-                report.kept_objects += 1;
+                kept_objects += 1;
                 continue;
             }
-            report.removed_objects += 1;
-            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta.len());
-            if !options.dry_run {
-                fs::remove_file(&path)?;
-            }
+            reclaimed_bytes = reclaimed_bytes.saturating_add(meta.len());
+            objects_to_delete.push((path, meta.len()));
         }
     }
 
+    Ok(PrunePlan {
+        keep_ids,
+        protected_snapshots,
+        remove_snapshot_paths,
+        objects_to_delete,
+        kept_objects,
+        reclaimed_bytes,
+    })
+}
+
+/// Apply snapshot retention, then garbage-collect CAS objects that are no longer
+/// referenced by any remaining snapshot, approved baseline entry, or grant.
+///
+/// The whole operation holds the per-project vault lock. All references are read
+/// and SHA-256 validated before any deletion; `--dry-run` uses the same plan and
+/// simply skips the deletes.
+pub fn prune_vault(
+    config: &Config,
+    project_root: &Path,
+    options: PruneOptions,
+) -> Result<PruneReport> {
+    let _lock = lock_project_vault(config, project_root)?;
+    let vault_root = project_vault_dir(config, project_root);
+    let plan = build_prune_plan(config, project_root, &vault_root, options)?;
+
+    let report = PruneReport {
+        dry_run: options.dry_run,
+        protected_snapshots: plan.protected_snapshots,
+        kept_snapshots: plan.keep_ids.len(),
+        removed_snapshots: plan.remove_snapshot_paths.len(),
+        kept_objects: plan.kept_objects,
+        removed_objects: plan.objects_to_delete.len(),
+        reclaimed_bytes: plan.reclaimed_bytes,
+    };
+
+    if !options.dry_run {
+        for path in &plan.remove_snapshot_paths {
+            fs::remove_file(path)?;
+        }
+        for (path, _) in &plan.objects_to_delete {
+            fs::remove_file(path)?;
+        }
+    }
     Ok(report)
 }
 
@@ -626,7 +881,10 @@ pub fn run_log(
     json_output: bool,
 ) -> Result<()> {
     let max_entries = limit.unwrap_or(20);
-    let snapshots = list_snapshots_recent(config, project_root, max_entries)?;
+    // Select by the snapshot's own timestamp (not filesystem mtime) so
+    // `vault log --limit` always reflects the newest logical snapshots.
+    let mut snapshots = list_snapshots(config, project_root)?;
+    snapshots.truncate(max_entries);
     let usage = vault_disk_usage(config, project_root)?;
 
     if json_output {
@@ -707,20 +965,22 @@ pub fn run_prune(
     }
     if report.dry_run {
         println!(
-            "Vault prune (dry-run): would remove {} snapshot(s) and {} CAS object(s), reclaiming {} bytes; {} snapshot(s) and {} object(s) kept.",
+            "Vault prune (dry-run): would remove {} snapshot(s) and {} CAS object(s), reclaiming {} bytes; {} snapshot(s) ({} protected) and {} object(s) kept.",
             report.removed_snapshots,
             report.removed_objects,
             report.reclaimed_bytes,
             report.kept_snapshots,
+            report.protected_snapshots,
             report.kept_objects,
         );
     } else {
         println!(
-            "Vault prune: removed {} snapshot(s) and {} CAS object(s), reclaimed {} bytes; {} snapshot(s) and {} object(s) kept.",
+            "Vault prune: removed {} snapshot(s) and {} CAS object(s), reclaimed {} bytes; {} snapshot(s) ({} protected) and {} object(s) kept.",
             report.removed_snapshots,
             report.removed_objects,
             report.reclaimed_bytes,
             report.kept_snapshots,
+            report.protected_snapshots,
             report.kept_objects,
         );
     }
@@ -730,7 +990,11 @@ pub fn run_prune(
 /// Restore all files from `snapshot_id` directly from CAS back into `project_root`,
 /// bypassing git completely. Files recorded with `existed == false` are removed.
 pub fn run_restore(config: &Config, project_root: &Path, snapshot_id: &str) -> Result<()> {
+    // Hold the project vault lock for the whole restore: a concurrent prune must
+    // not collect objects while we are reading them.
+    let _lock = lock_project_vault(config, project_root)?;
     let vault_root = project_vault_dir(config, project_root);
+    ensure_vault_layout_safe(&vault_root)?;
     let objects_dir = vault_root.join("objects");
     let snapshots = list_snapshots(config, project_root)?;
 
@@ -769,6 +1033,7 @@ pub fn run_restore(config: &Config, project_root: &Path, snapshot_id: &str) -> R
                     target_snap.id, file.rel_path
                 ))
             })?;
+            validate_sha256(hash, "snapshot restore hash")?;
             let blob_path = objects_dir.join(hash);
             if !blob_path.exists() {
                 return Err(VeriGuardError::Vault(format!(
@@ -777,10 +1042,9 @@ pub fn run_restore(config: &Config, project_root: &Path, snapshot_id: &str) -> R
                 )));
             }
             let bytes = fs::read(&blob_path)?;
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dest, bytes)?;
+            // Publish each restored file atomically so an interrupted restore
+            // cannot leave a half-written project file.
+            write_file_atomic(&dest, &bytes)?;
             restored_count += 1;
         } else if dest.exists() && dest.is_file() {
             fs::remove_file(&dest)?;
@@ -961,17 +1225,41 @@ fn store_cas_object(objects_dir: &Path, bytes: &[u8]) -> Result<String> {
     let hash = sha256_hex(bytes);
     let obj_path = objects_dir.join(&hash);
     if !obj_path.exists() {
-        fs::write(&obj_path, bytes)?;
+        // Content-addressed: publish atomically so a concurrent reader can
+        // never see a partial object. The project vault lock serializes our
+        // own writers; if another process won the race, same hash means same
+        // bytes, so treat it as success.
+        let tmp = objects_dir.join(format!(".{hash}.tmp"));
+        fs::write(&tmp, bytes)?;
+        if let Err(err) = fs::rename(&tmp, &obj_path) {
+            let _ = fs::remove_file(&tmp);
+            if !obj_path.exists() {
+                return Err(VeriGuardError::Vault(format!(
+                    "failed to publish CAS object {hash}: {err}"
+                )));
+            }
+        }
     }
     Ok(hash)
 }
 
-/// Public wrapper around the CAS object store used by the baseline module:
-/// stores `bytes` under `<vault>/<project>/objects/<sha256>` and returns the hash.
-pub fn store_cas_object_pub(config: &Config, project_root: &Path, bytes: &[u8]) -> Result<String> {
+/// CAS store for callers that already hold the project vault lock.
+pub(crate) fn store_cas_object_locked(
+    config: &Config,
+    project_root: &Path,
+    bytes: &[u8],
+) -> Result<String> {
     let objects_dir = project_vault_dir(config, project_root).join("objects");
     fs::create_dir_all(&objects_dir)?;
+    ensure_vault_layout_safe(&project_vault_dir(config, project_root))?;
     store_cas_object(&objects_dir, bytes)
+}
+
+/// Public wrapper around the CAS object store: stores `bytes` under
+/// `<vault>/<project>/objects/<sha256>` and returns the hash.
+pub fn store_cas_object_pub(config: &Config, project_root: &Path, bytes: &[u8]) -> Result<String> {
+    let _lock = lock_project_vault(config, project_root)?;
+    store_cas_object_locked(config, project_root, bytes)
 }
 
 fn write_snapshot(
@@ -1002,7 +1290,7 @@ fn write_snapshot(
     };
 
     let json = serde_json::to_string_pretty(&meta)?;
-    fs::write(snapshots_dir.join(format!("{id}.json")), json)?;
+    write_file_atomic(&snapshots_dir.join(format!("{id}.json")), json.as_bytes())?;
     Ok(meta)
 }
 
@@ -1362,6 +1650,29 @@ mod tests {
         let fresh_hash = sha256_hex(fresh_bytes);
         fs::write(objects_dir.join(&fresh_hash), fresh_bytes).unwrap();
 
+        // Grant-referenced content must survive GC (old content hash binding).
+        let grant_bytes = b"grant-bound blocked content";
+        let grant_hash = sha256_hex(grant_bytes);
+        fs::write(objects_dir.join(&grant_hash), grant_bytes).unwrap();
+        crate::grants::record_pending(
+            &cfg,
+            &project,
+            &crate::grants::PendingRequest {
+                rel_path: "tests/grant.txt",
+                resolved_path: "tests/grant.txt",
+                rule: "tests/**",
+                tier: "locked",
+                tool: "Edit",
+                old_sha256: Some(&grant_hash),
+                session_id: Some("prune-session"),
+            },
+        )
+        .expect("record pending grant");
+        age_file(
+            &objects_dir.join(&grant_hash),
+            std::time::Duration::from_secs(7200),
+        );
+
         // h1 is only referenced by the oldest snapshot, which retention drops.
         age_file(&objects_dir.join(&h1), std::time::Duration::from_secs(7200));
 
@@ -1372,6 +1683,7 @@ mod tests {
                 keep_days: 0,
                 keep_snapshots: 2,
                 dry_run: false,
+                max_duration: None,
             },
         )
         .unwrap();
@@ -1389,6 +1701,10 @@ mod tests {
         assert!(
             objects_dir.join(&baseline_hash).exists(),
             "baseline-referenced object must never be collected"
+        );
+        assert!(
+            objects_dir.join(&grant_hash).exists(),
+            "grant-referenced object must never be collected"
         );
         assert!(!objects_dir.join(&aged_hash).exists());
         assert!(
@@ -1418,6 +1734,16 @@ mod tests {
             snapshot_before_edit(&cfg, &project, &payload).unwrap();
         }
 
+        // Aged orphan object: dry-run must report it but leave it untouched.
+        let objects_dir = project_vault_dir(&cfg, &project).join("objects");
+        let orphan_bytes = b"dry-run orphan object";
+        let orphan_hash = sha256_hex(orphan_bytes);
+        fs::write(objects_dir.join(&orphan_hash), orphan_bytes).unwrap();
+        age_file(
+            &objects_dir.join(&orphan_hash),
+            std::time::Duration::from_secs(7200),
+        );
+
         let before = list_snapshots(&cfg, &project).unwrap().len();
         let report = prune_vault(
             &cfg,
@@ -1426,12 +1752,18 @@ mod tests {
                 keep_days: 0,
                 keep_snapshots: 1,
                 dry_run: true,
+                max_duration: None,
             },
         )
         .unwrap();
         assert!(report.dry_run);
         assert_eq!(report.removed_snapshots, before - 1);
+        assert_eq!(report.removed_objects, 1);
         assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), before);
+        assert!(
+            objects_dir.join(&orphan_hash).exists(),
+            "dry-run must not delete the orphan"
+        );
 
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
@@ -1457,11 +1789,274 @@ mod tests {
         }
 
         let snaps = list_snapshots(&cfg, &project).unwrap();
+        // The newest session-init baseline is protected and does not consume
+        // the retention quota; the configured keep_snapshots applies to the
+        // remaining candidates.
         assert_eq!(
             snaps.len(),
-            1,
-            "session-init must apply vault_max_snapshots retention"
+            2,
+            "protected baseline + vault_max_snapshots candidates"
         );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_protects_newest_session_init_and_active_session_snapshots() {
+        let project = make_temp_dir("prune_protected_proj");
+        let vault_base = make_temp_dir("prune_protected_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let init_payload = HookPayload {
+            session_id: Some("current".to_string()),
+            hook_event_name: Some("SessionStart".to_string()),
+            ..Default::default()
+        };
+        init_session(&cfg, &project, &init_payload).unwrap();
+        let session_init_id = list_snapshots(&cfg, &project).unwrap()[0].id.clone();
+
+        // Mark "active" as an in-progress session.
+        let audit_dir = project_vault_dir(&cfg, &project).join("audit");
+        fs::create_dir_all(&audit_dir).unwrap();
+        fs::write(
+            audit_dir.join("active.activity"),
+            "2026-01-01T00:00:00Z Edit\n",
+        )
+        .unwrap();
+
+        let mut snap_ids = Vec::new();
+        for (session, content) in [("active", "v2\n"), ("idle", "v3\n"), ("idle", "v4\n")] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some(session.to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+            let latest = list_snapshots(&cfg, &project).unwrap();
+            snap_ids.push(latest[0].id.clone());
+        }
+        let active_id = &snap_ids[0];
+        let idle_old_id = &snap_ids[1];
+        let idle_new_id = &snap_ids[2];
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 2, "report={report:?}");
+        let remaining: HashSet<String> = list_snapshots(&cfg, &project)
+            .unwrap()
+            .into_iter()
+            .map(|snap| snap.id)
+            .collect();
+        assert!(
+            remaining.contains(&session_init_id),
+            "baseline snapshot lost"
+        );
+        assert!(
+            remaining.contains(active_id),
+            "active-session snapshot lost"
+        );
+        assert!(remaining.contains(idle_new_id), "newest candidate lost");
+        assert!(
+            !remaining.contains(idle_old_id),
+            "oldest candidate should be pruned"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_aborts_before_deletion_when_a_reference_is_corrupt() {
+        let project = make_temp_dir("prune_corrupt_proj");
+        let vault_base = make_temp_dir("prune_corrupt_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("corrupt".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        let before = list_snapshots(&cfg, &project).unwrap().len();
+
+        let vault = project_vault_dir(&cfg, &project);
+        fs::write(
+            vault.join("baseline.json"),
+            serde_json::json!({
+                "entries": {
+                    "rel:train.py": {
+                        "sha256": "not-a-sha256",
+                        "path": "train.py",
+                        "updated_at": "2026-01-01T00:00:00Z"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let err = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .expect_err("corrupt baseline reference must abort the prune");
+        assert!(format!("{err}").contains("baseline"), "{err}");
+        assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), before);
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_rejects_symlinked_snapshot_directory() {
+        use std::os::unix::fs::symlink;
+
+        let project = make_temp_dir("prune_symlink_proj");
+        let vault_base = make_temp_dir("prune_symlink_vault");
+        let outside = make_temp_dir("prune_symlink_outside");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault = project_vault_dir(&cfg, &project);
+        fs::create_dir_all(&vault).unwrap();
+        symlink(&outside, vault.join("snapshots")).unwrap();
+
+        assert!(
+            prune_vault(
+                &cfg,
+                &project,
+                PruneOptions::from_config(&cfg).with_max_duration(None)
+            )
+            .is_err(),
+            "symlinked snapshots directory must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn project_vault_lock_is_exclusive() {
+        let project = make_temp_dir("lock_proj");
+        let vault_base = make_temp_dir("lock_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+
+        let _guard = lock_project_vault(&cfg, &project).unwrap();
+        let lock_path = project_vault_dir(&cfg, &project).join(".lock");
+        let second = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(
+            second.try_lock().is_err(),
+            "a second exclusive vault lock must be rejected while held"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn list_snapshots_orders_by_snapshot_timestamp_not_mtime() {
+        let project = make_temp_dir("log_limit_proj");
+        let vault_base = make_temp_dir("log_limit_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("limit".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        let snapshots = list_snapshots(&cfg, &project).unwrap();
+        let old_id = snapshots[1].id.clone();
+        let new_id = snapshots[0].id.clone();
+        let snapshots_dir = project_vault_dir(&cfg, &project).join("snapshots");
+
+        // Make the older snapshot's timestamp newer and flip the filesystem
+        // mtimes: `vault log --limit` must follow the metadata timestamp.
+        let old_path = snapshots_dir.join(format!("{old_id}.json"));
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&old_path).unwrap()).unwrap();
+        meta["timestamp"] =
+            serde_json::Value::String((Utc::now() + chrono::Duration::days(1)).to_rfc3339());
+        fs::write(&old_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+        let new_path = snapshots_dir.join(format!("{new_id}.json"));
+        age_file(&old_path, Duration::ZERO);
+        age_file(&new_path, Duration::from_secs(7200));
+
+        let ordered = list_snapshots(&cfg, &project).unwrap();
+        assert_eq!(ordered[0].id, old_id, "timestamp order must win over mtime");
+        assert_eq!(ordered[1].id, new_id);
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_time_budget_aborts_before_deletion() {
+        let project = make_temp_dir("prune_budget_proj");
+        let vault_base = make_temp_dir("prune_budget_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("budget".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        let before = list_snapshots(&cfg, &project).unwrap().len();
+        let options = PruneOptions {
+            keep_days: 0,
+            keep_snapshots: 1,
+            dry_run: false,
+            max_duration: Some(Duration::ZERO),
+        };
+        assert!(prune_vault(&cfg, &project, options).is_err());
+        assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), before);
 
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);

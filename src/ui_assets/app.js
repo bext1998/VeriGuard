@@ -53,6 +53,27 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function readIntegerField(id, { min, max, fallback, label }) {
+    const field = $(id);
+    const raw = field.value.trim();
+    if (raw === '') {
+      field.classList.remove('user-invalid-fallback');
+      field.removeAttribute('aria-invalid');
+      return fallback;
+    }
+    const value = field.valueAsNumber;
+    if (!Number.isInteger(value) || value < min || value > max) {
+      field.classList.add('user-invalid-fallback');
+      field.setAttribute('aria-invalid', 'true');
+      throw new Error(
+        `${label} 必須是 ${min}–${max} 的整數（留空使用預設 ${fallback}）`
+      );
+    }
+    field.classList.remove('user-invalid-fallback');
+    field.removeAttribute('aria-invalid');
+    return value;
+  }
+
   async function api(path, options = {}) {
     const headers = {
       'X-VeriGuard-Token': token,
@@ -226,12 +247,32 @@
     const keyFileRaw = $('auditor-key-file').value.trim();
     const protectionRules = parseProtectionJson('protection-rules-json', 'rules');
     const protectionDelegated = parseProtectionJson('protection-delegated-json', 'delegated');
-    const grantTtl = Number.parseInt($('protection-grant-ttl').value, 10);
     const endpointRaw = $('auditor-endpoint').value.trim();
     const sessionLogRaw = $('general-session-log-dir').value.trim();
-    const retentionDays = Number.parseInt($('general-vault-retention-days').value, 10);
-    const maxSnapshots = Number.parseInt($('general-vault-max-snapshots').value, 10);
-    const timeoutParsed = Number.parseInt($('auditor-timeout').value, 10);
+    const grantTtl = readIntegerField('protection-grant-ttl', {
+      min: 30,
+      max: 86400,
+      fallback: 900,
+      label: '放行有效時間',
+    });
+    const retentionDays = readIntegerField('general-vault-retention-days', {
+      min: 0,
+      max: 36500,
+      fallback: 30,
+      label: '快照保留天數',
+    });
+    const maxSnapshots = readIntegerField('general-vault-max-snapshots', {
+      min: 0,
+      max: 1000000,
+      fallback: 500,
+      label: '最多保留快照數',
+    });
+    const timeoutParsed = readIntegerField('auditor-timeout', {
+      min: 1,
+      max: 600,
+      fallback: 30,
+      label: '審查逾時秒數',
+    });
 
     return {
       general: {
@@ -239,8 +280,8 @@
         desktop_alert: $('general-desktop-alert').checked,
         vault_dir: $('general-vault-dir').value.trim(),
         session_log_dir: sessionLogRaw === '' ? null : sessionLogRaw,
-        vault_retention_days: Number.isFinite(retentionDays) ? retentionDays : 30,
-        vault_max_snapshots: Number.isFinite(maxSnapshots) ? maxSnapshots : 500,
+        vault_retention_days: retentionDays,
+        vault_max_snapshots: maxSnapshots,
         audit_log: state.currentConfig?.general?.audit_log ?? true,
       },
       immutable: {
@@ -249,7 +290,7 @@
       },
       protection: {
         locked_grant_mode: $('protection-locked-grant-mode').value || 'allowed',
-        grant_ttl_secs: Number.isFinite(grantTtl) ? grantTtl : 900,
+        grant_ttl_secs: grantTtl,
         default_tier: $('protection-default-tier').value || 'none',
         rules: protectionRules,
         delegated: protectionDelegated,
@@ -277,7 +318,7 @@
         api_key_env: $('auditor-key-env').value.trim() || 'VERIGUARD_JUDGE_KEY',
         api_key_file: keyFileRaw === '' ? null : keyFileRaw,
         endpoint_override: endpointRaw === '' ? null : endpointRaw,
-        timeout_secs: Number.isFinite(timeoutParsed) ? timeoutParsed : 30,
+        timeout_secs: timeoutParsed,
       },
     };
   }
@@ -385,9 +426,31 @@
     ].join('\n');
   }
 
-  function renderVault(snapshots) {
+  function renderVault(snapshots, usage, usageError, snapshotsError) {
+    const usageEl = $('vault-usage');
+    if (usageEl) {
+      usageEl.classList.toggle('is-err', Boolean(usageError));
+      if (usageError) {
+        usageEl.textContent = `Vault 用量不完整：${usageError}（下列快照清單可能也不完整）`;
+      } else if (usage) {
+        usageEl.textContent =
+          `Vault 用量（邏輯位元組）：快照 ${usage.snapshot_count} 份 / ${usage.snapshot_bytes} bytes、` +
+          `CAS ${usage.object_count} 個 / ${usage.object_bytes} bytes、總計 ${usage.total_bytes} bytes。`;
+      } else {
+        usageEl.textContent = 'Vault 用量目前無法取得。';
+      }
+    }
+
     const container = $('vault-list');
     container.textContent = '';
+    if (snapshotsError) {
+      const failed = document.createElement('p');
+      failed.className = 'inline-feedback is-err';
+      failed.setAttribute('role', 'alert');
+      failed.textContent = `快照清單讀取失敗：${snapshotsError}`;
+      container.append(failed);
+      return;
+    }
     if (!snapshots || snapshots.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'muted-text';
@@ -689,7 +752,12 @@
       applyConfigToForm(data.config);
       renderKeyStatus(data.key_status);
       renderSnippets(data);
-      renderVault(data.snapshots);
+      renderVault(
+        data.snapshots,
+        data.vault_usage,
+        data.vault_usage_error,
+        data.snapshots_error
+      );
 
       $('contract-path-label').textContent = data.contract?.exists
         ? `目前契約檔：${data.contract.path}`
