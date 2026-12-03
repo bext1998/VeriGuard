@@ -432,11 +432,11 @@
             <div class="card-content">
               <div class="field">
                 <label for="immutable-paths">受保護 Glob 規則清單（[immutable].paths，每行一條）</label>
-                <textarea id="immutable-paths" name="immutable_paths" rows="8" spellcheck="false"></textarea>
+                <textarea id="immutable-paths" name="immutable_paths" rows="8" spellcheck="false" title="可垂直拖曳調整高度（上限 60vh）"></textarea>
               </div>
               <div class="field field-last">
                 <label for="immutable-allow-paths">允許寫入的例外路徑（[immutable].allow_paths，每行一條）</label>
-                <textarea id="immutable-allow-paths" name="immutable_allow_paths" rows="5" spellcheck="false" placeholder="~/.claude/projects/*/memory/**&#10;~/.claude/agent-memory/**&#10;~/.codex/memories/**"></textarea>
+                <textarea id="immutable-allow-paths" name="immutable_allow_paths" rows="5" spellcheck="false" title="可垂直拖曳調整高度（上限 60vh）" placeholder="~/.claude/projects/*/memory/**&#10;~/.claude/agent-memory/**&#10;~/.codex/memories/**"></textarea>
               </div>
             </div>
           </div>
@@ -468,7 +468,7 @@
               <div class="separator"></div>
               <div class="field field-last">
                 <label for="bash-blocked-commands">無條件封鎖命令（blocked_commands，每行一條）</label>
-                <textarea id="bash-blocked-commands" name="blocked_commands" rows="4" spellcheck="false"></textarea>
+                <textarea id="bash-blocked-commands" name="blocked_commands" rows="4" spellcheck="false" title="可垂直拖曳調整高度（上限 60vh）"></textarea>
               </div>
             </div>
           </div>
@@ -623,11 +623,11 @@
               </div>
               <div class="field">
                 <label for="protection-rules-json">分級規則（[[protection.rules]]，JSON 陣列）</label>
-                <textarea id="protection-rules-json" name="protection_rules" rows="7" spellcheck="false" placeholder='[{"paths":["golden/**"],"tier":"locked","allow_single_grant":true,"note":"評估基準"}]'></textarea>
+                <textarea id="protection-rules-json" name="protection_rules" rows="7" spellcheck="false" title="可垂直拖曳調整高度（上限 60vh）" placeholder='[{"paths":["golden/**"],"tier":"locked","allow_single_grant":true,"note":"評估基準"}]'></textarea>
               </div>
               <div class="field field-last">
                 <label for="protection-delegated-json">外部分工清單（[[protection.delegated]]，JSON 陣列）</label>
-                <textarea id="protection-delegated-json" name="protection_delegated" rows="5" spellcheck="false" placeholder='[{"paths":["data/tier1_snapshot.json"],"guard":"scripts/check_tier1.py","note":"已由專案自身雜湊鎖定負責"}]'></textarea>
+                <textarea id="protection-delegated-json" name="protection_delegated" rows="5" spellcheck="false" title="可垂直拖曳調整高度（上限 60vh）" placeholder='[{"paths":["data/tier1_snapshot.json"],"guard":"scripts/check_tier1.py","note":"已由專案自身雜湊鎖定負責"}]'></textarea>
               </div>
             </div>
           </div>
@@ -667,7 +667,7 @@
             <div class="card-content">
               <div class="field field-last">
                 <label for="contract-editor">契約內容（Markdown）</label>
-                <textarea id="contract-editor" name="contract_content" rows="22" spellcheck="false"></textarea>
+                <textarea id="contract-editor" name="contract_content" rows="22" spellcheck="false" title="可垂直拖曳調整高度（上限 60vh）"></textarea>
               </div>
             </div>
           </div>

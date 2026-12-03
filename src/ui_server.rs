@@ -1173,4 +1173,49 @@ mod tests {
         let _ = fs::remove_dir_all(&project_dir);
         let _ = fs::remove_dir_all(&external_dir);
     }
+
+    #[test]
+    fn ui_textarea_resize_grip_is_themed_and_height_bounded() {
+        // Blink/WebKit get a zinc-themed grip instead of the UA white triangle.
+        assert!(
+            STYLE_CSS.contains("textarea::-webkit-resizer"),
+            "WebKit/Blink resize grip must be styled"
+        );
+        assert!(
+            STYLE_CSS.contains("--border-hover"),
+            "resize grip must use the dark-theme border token"
+        );
+        // Firefox cannot style its native grip: resize is disabled there so the
+        // white UA triangle cannot appear.
+        assert!(
+            STYLE_CSS.contains("@supports (-moz-appearance: none)"),
+            "Firefox fallback must hide the native resizer"
+        );
+        // No field may grow past the viewport (the sticky save bar must stay visible).
+        assert!(
+            STYLE_CSS.contains("max-height: 60vh"),
+            "textareas must be capped at 60vh"
+        );
+        assert!(
+            STYLE_CSS.contains("#contract-editor"),
+            "contract editor needs its own height bounds"
+        );
+        for id in [
+            "immutable-paths",
+            "immutable-allow-paths",
+            "bash-blocked-commands",
+            "protection-rules-json",
+            "protection-delegated-json",
+            "contract-editor",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "textarea #{id} must remain present in the UI"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("title=\"可垂直拖曳調整高度"),
+            "textareas must explain that they resize vertically"
+        );
+    }
 }
