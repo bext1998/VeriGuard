@@ -1,6 +1,6 @@
 {
   "name": "veriguard",
-  "version": "0.1.0",
+  "version": "0.0.2",
   "description": "Deterministic anti-tampering guardrails, local pre-edit vault, Python ML AST linter, and cross-model intent auditor for Antigravity CLI and IDE.",
   "author": {
     "name": "VeriGuard"
