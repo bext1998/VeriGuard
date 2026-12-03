@@ -612,79 +612,66 @@ fn rt05_untracked_new_file_is_sent_to_the_auditor() {
 
     let server = thread::spawn(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        let mut captured: Option<(std::net::TcpStream, String)> = None;
-        while std::time::Instant::now() < deadline && captured.is_none() {
-            let mut stream = match listener.accept() {
-                Ok((stream, _)) => stream,
+        let mut stream = loop {
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(20));
-                    continue;
                 }
                 Err(_) => return,
-            };
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("set read timeout");
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
 
-            let mut req_buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut content_length: Option<usize> = None;
-            let mut header_end: Option<usize> = None;
-            let mut sent_continue = false;
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        req_buf.extend_from_slice(&chunk[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                header_end = Some(pos + 4);
-                                let headers = String::from_utf8_lossy(&req_buf[..pos]);
-                                let mut expects_continue = false;
-                                for line in headers.lines() {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.trim().eq_ignore_ascii_case("content-length") {
-                                            content_length = v.trim().parse::<usize>().ok();
-                                        }
-                                        if k.trim().eq_ignore_ascii_case("expect")
-                                            && v.trim().eq_ignore_ascii_case("100-continue")
-                                        {
-                                            expects_continue = true;
-                                        }
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut content_length: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        let mut sent_continue = false;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                            let mut expects_continue = false;
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse::<usize>().ok();
+                                    }
+                                    if k.trim().eq_ignore_ascii_case("expect")
+                                        && v.trim().eq_ignore_ascii_case("100-continue")
+                                    {
+                                        expects_continue = true;
                                     }
                                 }
-                                if expects_continue && !sent_continue {
-                                    let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-                                    let _ = stream.flush();
-                                    sent_continue = true;
-                                }
                             }
-                        }
-                        if let (Some(h_end), Some(c_len)) = (header_end, content_length) {
-                            if req_buf.len() >= h_end + c_len {
-                                break;
+                            if expects_continue && !sent_continue {
+                                let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                                let _ = stream.flush();
+                                sent_continue = true;
                             }
                         }
                     }
-                    Err(_) => break,
+                    if let (Some(h_end), Some(c_len)) = (header_end, content_length) {
+                        if req_buf.len() >= h_end + c_len {
+                            break;
+                        }
+                    }
                 }
-            }
-            let raw = String::from_utf8_lossy(&req_buf).into_owned();
-            if raw.contains("\"messages\"") {
-                captured = Some((stream, raw));
-            } else {
-                // Ignore empty/health/preflight connections that cannot be the
-                // judge request and keep accepting until the real one arrives.
-                let _ = stream.write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                let _ = stream.flush();
+                Err(_) => break,
             }
         }
-        let Some((mut stream, captured_req)) = captured else {
-            return;
-        };
-        let _ = tx.send(captured_req);
+        let _ = tx.send(String::from_utf8_lossy(&req_buf).into_owned());
 
         let verdict_json = json!({
             "verdict": "BLOCK",
