@@ -198,14 +198,10 @@ fn find_blocked_token_sequence(words: &[String], pattern: &[&str]) -> Option<usi
         return None;
     }
     for start in 0..=words.len() - pattern.len() {
-        let matched = pattern.iter().enumerate().all(|(offset, expected)| {
-            let candidate = &words[start + offset];
-            if offset == 0 && is_bare_command_token(expected) {
-                command_basename(candidate) == expected.to_ascii_lowercase()
-            } else {
-                candidate == expected
-            }
-        });
+        let matched = pattern
+            .iter()
+            .enumerate()
+            .all(|(offset, expected)| token_matches(&words[start + offset], expected, offset == 0));
         if matched {
             return Some(start);
         }
@@ -220,6 +216,24 @@ fn is_bare_command_token(token: &str) -> bool {
         && !token.contains('\\')
         && !token.contains('*')
         && !token.contains('$')
+}
+
+/// Compare one shell token with one configured pattern token.
+///
+/// - The command token matches by basename (`/bin/rm` == `rm`) and preserves
+///   legacy family matching for dotted variants (`mkfs` also blocks `mkfs.ext4`).
+/// - A pattern token ending in `/` matches an absolute-path prefix, so the
+///   classic `rm -rf /` rule still covers `rm -rf /home/x` and `rm -rf /*`.
+fn token_matches(candidate: &str, expected: &str, is_command: bool) -> bool {
+    if is_command && is_bare_command_token(expected) {
+        let expected = expected.to_ascii_lowercase();
+        let base = command_basename(candidate);
+        return base == expected || base.starts_with(&format!("{expected}."));
+    }
+    if expected.ends_with('/') {
+        return candidate.starts_with(expected);
+    }
+    candidate == expected
 }
 
 /// Mutable state threaded through the recursive bash AST walk.
@@ -1477,6 +1491,11 @@ mod tests {
             "chmod 0777 /etc/passwd",
             "/bin/chmod 777 file",
             "find . -exec chmod 777 {} \\;",
+            // Family/versioned commands preserve legacy coverage.
+            "mkfs.ext4 /dev/sdb1",
+            // A trailing-slash pattern covers absolute-path prefixes.
+            "rm -rf /home/other",
+            "rm -rf /*",
         ] {
             assert!(
                 eval_cmd(cmd).is_block(),

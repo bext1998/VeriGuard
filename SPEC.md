@@ -111,7 +111,7 @@ Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier
 | --- | --- | --- |
 | `block_force_git` | `true` | Block `git push -f`, `reset --hard`, `checkout --`, `clean -f`. |
 | `block_inline_interpreters_on_immutable` | `true` | Run inline-interpreter analysis. |
-| `blocked_commands` | `[]` | Whitelist-style custom denylist: each entry is a contiguous **shell-token sequence** (not a substring), matched against parsed command words (including variable-expanded words) and reported with the matched rule plus byte range. The first token matches the command basename (`/bin/rm` matches `rm`); quoted text such as a commit message is one token and does not match multi-token rules. |
+| `blocked_commands` | `[]` | Whitelist-style custom denylist: each entry is a contiguous **shell-token sequence** (not a substring), matched against parsed command words (including variable-expanded words) and reported with the matched rule plus byte range. The first token matches the command basename (`/bin/rm` matches `rm`) and dotted variants (`mkfs` matches `mkfs.ext4`); a token ending in `/` matches an absolute-path prefix so `rm -rf /` still covers `rm -rf /home/x`. Quoted text such as a commit message is one token and does not match multi-token rules. |
 
 ### 3.5 `[ml_linter]`
 

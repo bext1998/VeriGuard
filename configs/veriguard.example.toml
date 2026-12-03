@@ -118,9 +118,11 @@ block_inline_interpreters_on_immutable = true
 # Additional command token sequences to block unconditionally.
 # Semantics: each entry is a whitespace-separated token sequence matched against
 # the parsed shell tokens (never a raw substring). The first token matches the
-# command basename, so `/bin/rm -rf /` also matches `rm -rf /`. Quoted text such
-# as a commit message (`git commit -m "why chmod 777 is bad"`) is one token and
-# is not blocked.
+# command basename, so `/bin/rm -rf /` also matches `rm -rf /`; a bare command
+# also covers dotted variants (`mkfs` blocks `mkfs.ext4`). A token ending in `/`
+# matches an absolute-path prefix, so `rm -rf /` still covers `rm -rf /home/x`.
+# Quoted text such as a commit message (`git commit -m "why chmod 777 is bad"`)
+# is one token and is not blocked.
 blocked_commands = [
   "rm -rf /",
   "rm -rf ~",
