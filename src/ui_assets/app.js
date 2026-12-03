@@ -283,7 +283,9 @@
     const entry = focused || toastState.visible[toastState.visible.length - 1];
     if (entry) {
       event.preventDefault();
-      dismissToast(entry, { restoreFocus: true });
+      // Only move focus back when it was inside the toast; otherwise Esc would
+      // steal focus from whatever the user is doing elsewhere.
+      dismissToast(entry, { restoreFocus: Boolean(focused) });
       return;
     }
     hideTooltip();
@@ -346,7 +348,14 @@
       tooltipState.hideTimer = null;
     }
     tooltipState.target = target;
-    target.setAttribute('aria-describedby', 'vg-tooltip');
+    const describedBy = target.getAttribute('aria-describedby');
+    const ids = describedBy ? describedBy.split(/\s+/) : [];
+    if (!ids.includes('vg-tooltip')) {
+      target.setAttribute(
+        'aria-describedby',
+        describedBy ? `${describedBy} vg-tooltip` : 'vg-tooltip'
+      );
+    }
     element.textContent = text;
     element.hidden = false;
     positionTooltip(target);
@@ -378,7 +387,14 @@
       target.addEventListener('focusin', (event) => {
         showTooltip(target);
         if (event.target instanceof HTMLElement) {
-          event.target.setAttribute('aria-describedby', 'vg-tooltip');
+          const describedBy = event.target.getAttribute('aria-describedby');
+          const ids = describedBy ? describedBy.split(/\s+/) : [];
+          if (!ids.includes('vg-tooltip')) {
+            event.target.setAttribute(
+              'aria-describedby',
+              describedBy ? `${describedBy} vg-tooltip` : 'vg-tooltip'
+            );
+          }
         }
       });
       target.addEventListener('focusout', scheduleTooltipHide);
