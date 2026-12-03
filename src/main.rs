@@ -133,11 +133,30 @@ enum GrantsAction {
 
 #[derive(Debug, Subcommand)]
 enum VaultAction {
-    /// Show recent vault snapshots
+    /// Show recent vault snapshots plus snapshot/CAS disk usage
     Log {
         /// Maximum number of entries to display
         #[arg(long)]
         limit: Option<usize>,
+        /// Output machine-readable JSON (usage + snapshots)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Apply snapshot retention and garbage-collect unreferenced CAS objects
+    Prune {
+        /// Delete snapshots older than this many days (0 disables age pruning)
+        #[arg(long)]
+        keep_days: Option<u64>,
+        /// Keep at most this many newest snapshots (0 disables count pruning)
+        #[arg(long)]
+        keep_snapshots: Option<u64>,
+        /// Report what would be removed without deleting anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
 
     /// Restore a snapshot by ID
@@ -700,8 +719,24 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         }
         Commands::Vault { action } => {
             match action {
-                VaultAction::Log { limit } => {
-                    vault::run_log(&config, &project_root, limit)?;
+                VaultAction::Log {
+                    limit,
+                    json: json_flag,
+                } => {
+                    vault::run_log(&config, &project_root, limit, json_flag)?;
+                }
+                VaultAction::Prune {
+                    keep_days,
+                    keep_snapshots,
+                    dry_run,
+                    json: json_flag,
+                } => {
+                    let options = vault::PruneOptions::from_config(&config).with_overrides(
+                        keep_days,
+                        keep_snapshots,
+                        dry_run,
+                    );
+                    vault::run_prune(&config, &project_root, options, json_flag)?;
                 }
                 VaultAction::Restore { snapshot_id } => {
                     vault::run_restore(&config, &project_root, &snapshot_id)?;

@@ -878,6 +878,97 @@ fn vault_e2e_snapshot_log_and_byte_for_byte_restore() {
 }
 
 // ============================================================================
+// Vault retention: `vault log --json` + `vault prune` (dry-run and real)
+// ============================================================================
+#[test]
+fn vault_log_json_and_prune_retention() {
+    let ws = TestWorkspace::new("vault_prune");
+    ws.write_file("src/train.py", "v1\n");
+
+    let payload = json!({
+        "session_id": "vault-prune-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+
+    // Three allowed pre-tool edits -> three pre-edit snapshots.
+    for version in ["v1\n", "v2\n", "v3\n"] {
+        ws.write_file("src/train.py", version);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "pre-tool snapshot must succeed. stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    let log = ws.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(
+        exit_code(&log),
+        0,
+        "vault log --json must succeed. stderr={}",
+        stderr_str(&log)
+    );
+    let parsed: Value = serde_json::from_str(&stdout_str(&log))
+        .unwrap_or_else(|e| panic!("vault log --json must be valid JSON: {e}"));
+    assert_eq!(parsed["snapshots"].as_array().map(Vec::len), Some(3));
+    assert!(
+        parsed["usage"]["total_bytes"].as_u64().unwrap_or(0) > 0,
+        "usage.total_bytes must be reported: {parsed}"
+    );
+    assert_eq!(
+        parsed["retention"]["keep_snapshots"].as_u64(),
+        Some(500),
+        "default retention settings must be reported: {parsed}"
+    );
+
+    // Dry-run reports the two snapshots that would be removed but deletes nothing.
+    let dry = ws.run_veriguard(
+        &[
+            "vault",
+            "prune",
+            "--keep-snapshots",
+            "1",
+            "--dry-run",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        exit_code(&dry),
+        0,
+        "vault prune --dry-run must succeed. stderr={}",
+        stderr_str(&dry)
+    );
+    let dry_report: Value = serde_json::from_str(&stdout_str(&dry)).expect("dry-run JSON");
+    assert_eq!(dry_report["dry_run"], Value::Bool(true));
+    assert_eq!(dry_report["removed_snapshots"].as_u64(), Some(2));
+
+    let still_three = ws.run_veriguard(&["vault", "log", "--json"], None);
+    let after_dry: Value = serde_json::from_str(&stdout_str(&still_three)).expect("log JSON");
+    assert_eq!(after_dry["snapshots"].as_array().map(Vec::len), Some(3));
+
+    // Real prune keeps only the newest snapshot.
+    let prune = ws.run_veriguard(&["vault", "prune", "--keep-snapshots", "1", "--json"], None);
+    assert_eq!(
+        exit_code(&prune),
+        0,
+        "vault prune must succeed. stderr={}",
+        stderr_str(&prune)
+    );
+    let report: Value = serde_json::from_str(&stdout_str(&prune)).expect("prune JSON");
+    assert_eq!(report["removed_snapshots"].as_u64(), Some(2));
+    assert_eq!(report["kept_snapshots"].as_u64(), Some(1));
+
+    let final_log = ws.run_veriguard(&["vault", "log", "--json"], None);
+    let final_json: Value = serde_json::from_str(&stdout_str(&final_log)).expect("log JSON");
+    assert_eq!(final_json["snapshots"].as_array().map(Vec::len), Some(1));
+}
+
+// ============================================================================
 // Packaging & Config template smoke validation
 // ============================================================================
 #[test]

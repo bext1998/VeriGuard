@@ -94,7 +94,7 @@ The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
 ### Option 2: Manual File & CLI Configuration
 
 1. Copy [`configs/veriguard.example.toml`](configs/veriguard.example.toml) to `veriguard.toml` in your project root:
-   - `[general]`: `fail_closed`, `desktop_alert`, `vault_dir`, `session_log_dir` (optional directory for per-session ML-linter JSONL logs; relative paths resolve against the project root, and the vault's `audit/` directory is used when unset)
+   - `[general]`: `fail_closed`, `desktop_alert`, `vault_dir`, `session_log_dir` (optional directory for per-session ML-linter JSONL logs; relative paths resolve against the project root, and the vault's `audit/` directory is used when unset), `vault_retention_days` / `vault_max_snapshots` (snapshot retention, default 30 days / 500 snapshots; `0` disables a dimension)
    - `[immutable]`: `paths` (glob patterns for protected evaluation, test, contract, and agent-config files)
    - `[protection]`: tiered rules (`locked` / `confirm` / `audit` / `delegated`), `locked_grant_mode`, `grant_ttl_secs`, `default_tier` — see the section above
    - `[bash_guard]`: `block_force_git`, `block_inline_interpreters_on_immutable`, `blocked_commands` (contiguous shell-token sequences, not substrings)
@@ -110,12 +110,21 @@ The UI binds strictly to `127.0.0.1` with a per-session CSRF token and lets you:
 Before any permitted file write, VeriGuard saves a SHA-256-indexed shadow copy to `vault_dir` (default: `~/.local/share/veriguard/vault`).
 
 ```bash
-# Inspect recent pre-edit snapshots
+# Inspect recent pre-edit snapshots + snapshot/CAS disk usage (--json for scripts)
 veriguard vault log --limit 20
+
+# Apply retention now (defaults: 30 days / 500 snapshots) and GC unreferenced CAS objects
+veriguard vault prune --dry-run
+veriguard vault prune --keep-snapshots 100
 
 # Restore a file byte-for-byte from a snapshot ID
 veriguard vault restore <snapshot-id>
 ```
+
+Retention is also applied automatically by `session-init`; configure it with
+`[general].vault_retention_days` and `vault_max_snapshots` (`0` disables either dimension).
+Snapshots referenced by nothing are dropped, but CAS objects are kept while any
+remaining snapshot, `baseline.json` entry, or grant still references them.
 
 You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent`, while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output (and warn if the flag is present).
 

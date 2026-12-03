@@ -116,6 +116,10 @@ pub struct GeneralConfig {
     pub desktop_alert: bool,
     pub vault_dir: String,
     pub session_log_dir: Option<String>,
+    /// Automatic vault pruning: drop snapshots older than this many days (0 = disabled).
+    pub vault_retention_days: u64,
+    /// Automatic vault pruning: keep at most this many newest snapshots (0 = disabled).
+    pub vault_max_snapshots: u64,
     /// Write structured audit events (blocks, grants, tiered writes) to the vault audit log.
     pub audit_log: bool,
 }
@@ -127,6 +131,8 @@ impl Default for GeneralConfig {
             desktop_alert: true,
             vault_dir: "~/.local/share/veriguard/vault".to_string(),
             session_log_dir: None,
+            vault_retention_days: 30,
+            vault_max_snapshots: 500,
             audit_log: true,
         }
     }
@@ -379,6 +385,12 @@ impl Config {
                 "general.session_log_dir 不得為空字串；若要用預設值（vault）請移除該欄位"
                     .to_string(),
             );
+        }
+        if self.general.vault_retention_days > 36_500 {
+            errors.push("general.vault_retention_days 不得超過 36500 天".to_string());
+        }
+        if self.general.vault_max_snapshots > 1_000_000 {
+            errors.push("general.vault_max_snapshots 不得超過 1000000".to_string());
         }
         if self.protection.grant_ttl_secs < 30 || self.protection.grant_ttl_secs > 86_400 {
             errors.push("protection.grant_ttl_secs 必須介於 30 至 86400 秒之間".to_string());

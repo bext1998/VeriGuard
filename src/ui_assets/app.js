@@ -128,6 +128,8 @@
     const grantTtl = Number.parseInt($('protection-grant-ttl').value, 10);
     const endpointRaw = $('auditor-endpoint').value.trim();
     const sessionLogRaw = $('general-session-log-dir').value.trim();
+    const retentionDays = Number.parseInt($('general-vault-retention-days').value, 10);
+    const maxSnapshots = Number.parseInt($('general-vault-max-snapshots').value, 10);
     const timeoutParsed = Number.parseInt($('auditor-timeout').value, 10);
 
     return {
@@ -136,6 +138,8 @@
         desktop_alert: $('general-desktop-alert').checked,
         vault_dir: $('general-vault-dir').value.trim(),
         session_log_dir: sessionLogRaw === '' ? null : sessionLogRaw,
+        vault_retention_days: Number.isFinite(retentionDays) ? retentionDays : 30,
+        vault_max_snapshots: Number.isFinite(maxSnapshots) ? maxSnapshots : 500,
         audit_log: state.currentConfig?.general?.audit_log ?? true,
       },
       immutable: {
@@ -182,6 +186,12 @@
     $('general-desktop-alert').checked = Boolean(cfg.general.desktop_alert);
     $('general-vault-dir').value = cfg.general.vault_dir || '';
     $('general-session-log-dir').value = cfg.general.session_log_dir || '';
+    $('general-vault-retention-days').value = String(
+      cfg.general.vault_retention_days ?? 30
+    );
+    $('general-vault-max-snapshots').value = String(
+      cfg.general.vault_max_snapshots ?? 500
+    );
 
     $('immutable-paths').value = (cfg.immutable.paths || []).join('\n');
     $('immutable-allow-paths').value = (cfg.immutable.allow_paths || []).join('\n');

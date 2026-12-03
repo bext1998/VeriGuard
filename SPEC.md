@@ -73,6 +73,8 @@ All sections are optional; omitted sections fall back to documented defaults. Pa
 | `desktop_alert` | `true` | OS notification on blocks. |
 | `vault_dir` | `~/.local/share/veriguard/vault` | Out-of-tree vault root (`~` expanded). |
 | `session_log_dir` | none | Optional directory for per-session ML-linter findings (`<session_id>.jsonl`). Relative paths resolve against the project root, `~` is expanded, and an empty string is a validation error. When omitted, findings live at `<vault_dir>/<project-hash>/audit/<session_id>.jsonl`. |
+| `vault_retention_days` | `30` | Snapshot retention: drop snapshots older than this many days (`0` = disabled). |
+| `vault_max_snapshots` | `500` | Snapshot retention: keep at most this many newest snapshots (`0` = disabled). |
 | `audit_log` | `true` | Write structured audit events (`<vault>/<project>/audit/audit.jsonl`). |
 
 ### 3.2 `[immutable]` (legacy, backward compatible)
@@ -266,7 +268,9 @@ Subcommands (all accept global `--config`, `--project-root`, `--format`). `--for
 | `grants [list [--limit N] / revoke <id>]` | Inspect or revoke grants. |
 | `scan [--json] [--apply]` | Project-tailored protection suggestions. |
 | `status [--json]` | Protection entries (tier/grant/source), pending grants, audit tail. |
-| `vault log/restore` | Snapshot inspection & restore. |
+| `vault log [--limit N] [--json]` | Snapshot inspection, disk-usage summary, and retention settings. |
+| `vault prune [--keep-days N] [--keep-snapshots N] [--dry-run] [--json]` | Apply snapshot retention, then GC CAS objects unreferenced by any remaining snapshot, baseline entry, or grant. |
+| `vault restore <id>` | Restore a snapshot byte-for-byte. |
 | `ui [--port P] [--no-open]` | Local Web UI (127.0.0.1, per-session token + CSP). |
 
 Web API (token-gated): `GET /api/state` (config, grants, audit tail, protection entries, snapshots, contract), `POST /api/config`, `/api/key-file`, `/api/test-connection`, `/api/contract`, `/api/grants/approve`, `/api/grants/revoke`, `POST /api/scan/apply`, `GET /api/scan`, `GET /api/grants`, `POST /api/shutdown`.
@@ -287,3 +291,5 @@ Web API (token-gated): `GET /api/state` (config, grants, audit tail, protection 
 ```
 
 `project_hash` = `sha256` of the canonical project path (forward slashes, lowercased on Windows). All modules (vault, grants, baseline, audit log, session activity markers) share this one hash so a project has exactly one vault directory.
+
+**Retention & GC.** `session-init` applies `[general].vault_retention_days` / `vault_max_snapshots` after writing its baseline snapshot (best-effort: a prune failure is a warning and never blocks the session). `veriguard vault prune` exposes the same operation with overrides and `--dry-run`. Snapshot deletion is followed by CAS GC, which only removes objects unreferenced by the remaining snapshots, `baseline.json`, or any grant, and never removes unreferenced objects younger than one hour (anti-race grace). `vault log` reports snapshot/CAS/total bytes and supports `--json`.
