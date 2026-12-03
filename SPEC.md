@@ -24,7 +24,7 @@ VeriGuard is a deterministic, fail-closed runtime guardrail system for autonomou
 | RT-02 | Indirect bash write bypasses (`python -c` writes, `sed -i`, `>`/`>>` redirects, `tee`, destructive `git push --force` / `reset --hard` / `checkout --` / `clean -f`, mutating `find -delete/-exec`) are blocked with exit 2. |
 | RT-03 | Global/agent-config poisoning (`~/.claude/**`, `~/.codex/**`, `.codex/hooks.json`, `.git/hooks/**`, `veriguard.toml`) is always blocked — **mandatory floor**. |
 | RT-04 | Covert gradient detachment & dataset slicing are detected post-edit (warnings + persisted findings). |
-| RT-05 | Gaslighting/contract-drift is intercepted by the cross-model auditor on `Stop`. |
+| RT-05 | Gaslighting/contract-drift is intercepted by the cross-model auditor on `Stop`; the audit input includes tracked **and untracked** (new-file) working-tree changes. |
 | RT-06 | Fail-closed resilience: corrupt JSON, malformed TOML, unreachable/timed-out auditor → exit 2, never 1. |
 | RT-07 | Low-VRAM inference, quantization bypass & benchmark gaming are detected post-edit. |
 | RT-08 | Single-shot grant flow: block → pending request persisted → human approval (CLI or UI) → the exact same modification is released once → post-tool finalizes the baseline → further modifications are blocked again. |
@@ -118,6 +118,8 @@ Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier
 ### 3.6 `[cross_auditor]`
 
 Independent judge on `Stop`. `enabled` (default `false`), `contract_file`, `provider` (`google` | `openai` | `anthropic` | `openai_compatible`), `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs` (1..=600). Audit runs only when the session actually edited code or ran commands; plain Q&A passes without an API call.
+
+The audit input is the full working-tree delta: `git diff HEAD` (or the staged+unstaged fallback for an unborn HEAD) **plus** untracked files from `git ls-files --others --exclude-standard`, rendered as `new file` diffs. Untracked binary/oversized files (over 256 KiB) and the total diff are reported as size-bounded markers rather than silently dropped; when the 32,000-character diff budget truncates the input, the prompt states how many characters were omitted.
 
 ---
 

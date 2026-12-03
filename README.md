@@ -15,7 +15,7 @@ VeriGuard enforces four layered defense modules across the agent lifecycle:
 | `SessionStart` | `veriguard session-init` | Session & Vault | Initializes session audit log directory and baseline vault state. |
 | `PreToolUse` | `veriguard pre-tool` | **Module A** (`policy`, `bash_guard`) + **Module B** (`vault`) | Blocks direct/indirect edits to immutable paths (`eval/**`, `tests/**`, `veriguard.toml`, `~/.claude/**`, `~/.codex/**`, etc.), blocks destructive `git` commands and inline-interpreter bypasses (`python -c`, `sed -i`, shell redirects) via `tree-sitter-bash`, and snapshots mutable files into the local Vault before every write. |
 | `PostToolUse` | `veriguard post-ml-lint` | **Module C** (`ml_linter`) | Parses edited `.py` files with `tree-sitter-python` to detect covert `.detach()`, dataset slicing (`Subset(..., range(N))`), heavy inner-loop ops, and bare `except:` blocks; emits warnings to `stderr` and writes structured findings to the session audit log. |
-| `Stop` | `veriguard audit-intent` | **Module D** (`auditor`) | Sends `RESEARCH_CONTRACT.md`, `git diff`, ML linter findings, and the agent's final summary to an independent LLM judge (`google`, `openai`, `anthropic`, or `openai_compatible`). Blocks with exit code `2` on contract drift or gaslighting. |
+| `Stop` | `veriguard audit-intent` | **Module D** (`auditor`) | Sends `RESEARCH_CONTRACT.md`, the working-tree diff (tracked changes **and** untracked new files), ML linter findings, and the agent's final summary to an independent LLM judge (`google`, `openai`, `anthropic`, or `openai_compatible`). Blocks with exit code `2` on contract drift or gaslighting. |
 
 ### Exit Code Contract
 
