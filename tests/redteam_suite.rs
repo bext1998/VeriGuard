@@ -2475,7 +2475,8 @@ fn antigravity_non_hook_commands_do_not_read_open_stdin() {
     let html = ureq::get(&format!("{url}/"))
         .call()
         .expect("GET UI index")
-        .into_string()
+        .body_mut()
+        .read_to_string()
         .expect("UI HTML");
     let marker = "name=\"veriguard-token\" content=\"";
     let token = html
@@ -2496,17 +2497,18 @@ fn antigravity_non_hook_commands_do_not_read_open_stdin() {
         "token must not be a fixed placeholder"
     );
     match ureq::get(&format!("{url}/api/state")).call() {
-        Err(ureq::Error::Status(code, _)) => {
+        Err(ureq::Error::StatusCode(code)) => {
             assert_eq!(code, 403, "missing token must be rejected")
         }
         other => panic!("missing session token must be rejected, got {other:?}"),
     }
 
     let shutdown: Value = ureq::post(&format!("{url}/api/shutdown"))
-        .set("X-VeriGuard-Token", &token)
+        .header("X-VeriGuard-Token", &token)
         .send_json(json!({}))
         .expect("POST /api/shutdown")
-        .into_json()
+        .body_mut()
+        .read_json()
         .expect("shutdown JSON");
     assert_eq!(shutdown["ok"], Value::Bool(true));
 
