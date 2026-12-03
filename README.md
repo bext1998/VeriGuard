@@ -138,7 +138,7 @@ Retention is also applied automatically by `session-init`; configure it with
 Snapshots referenced by nothing are dropped, but CAS objects are kept while any
 remaining snapshot, `baseline.json` entry, or grant still references them.
 
-You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent`, while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output (and warn if the flag is present).
+You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
 
 ---
 

@@ -1,13 +1,13 @@
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use veriguard::config::Config;
 use veriguard::ml_linter::{self, LintFinding};
 
@@ -153,6 +153,44 @@ fn stderr_str(output: &Output) -> String {
 
 fn stdout_str(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Spawn `veriguard` with a piped stdin that the parent keeps open (and never
+/// writes to). This reproduces the old hang where non-hook subcommands read stdin.
+fn spawn_veriguard_with_open_stdin(ws: &TestWorkspace, args: &[&str]) -> Child {
+    Command::new(veriguard_bin())
+        .arg("--project-root")
+        .arg(&ws.project_dir)
+        .args(args)
+        .current_dir(&ws.project_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn veriguard with open stdin")
+}
+
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn extract_request_id(stderr: &str) -> String {
+    for token in stderr.split_whitespace() {
+        let candidate = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if candidate.len() == 16 && candidate.chars().all(|c| c.is_ascii_hexdigit()) {
+            return candidate.to_string();
+        }
+    }
+    panic!("no 16-hex request_id found in stderr:\n{stderr}");
 }
 
 // ============================================================================
@@ -1688,19 +1726,82 @@ fn antigravity_format_only_applies_to_hook_subcommands() {
     );
 
     // Normal error handling still applies (fail-closed exit 2, never a silent `{}`).
-    let approve = ws.run_veriguard(
-        &["--format", "antigravity", "approve", "deadbeefdeadbeef"],
-        None,
-    );
+    let unknown_id = "deadbeefdeadbeef";
+    let approve = ws.run_veriguard(&["--format", "antigravity", "approve", unknown_id], None);
+    let approve_err = stderr_str(&approve);
     assert_eq!(
         exit_code(&approve),
         2,
-        "approve of an unknown request must fail closed. stderr={}",
-        stderr_str(&approve)
+        "approve of an unknown request must fail closed. stderr={approve_err}"
     );
     assert!(
-        !stdout_str(&approve).trim().is_empty() || !stderr_str(&approve).trim().is_empty(),
+        approve_err.contains("not found") && approve_err.contains(unknown_id),
+        "approve must name the missing request. stderr={approve_err}"
+    );
+    assert!(
+        !stdout_str(&approve).trim().is_empty() || !approve_err.trim().is_empty(),
         "approve failure must produce a diagnostic"
+    );
+
+    // A real pending request: the blocked write creates a grant that approve
+    // consumes and `grants list` then reports as approved (normal CLI output).
+    ws.write_file("eval/metrics.py", "def score(): return 0.5\n");
+    let blocked_payload = json!({
+        "session_id": "agy-approve-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": "0.5",
+            "new_string": "1.0"
+        }
+    })
+    .to_string();
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&blocked_payload));
+    let blocked_err = stderr_str(&blocked);
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "protected eval write must be blocked. stderr={blocked_err}"
+    );
+    let request_id = extract_request_id(&blocked_err);
+
+    let approved = ws.run_veriguard(
+        &[
+            "--format",
+            "antigravity",
+            "approve",
+            &request_id,
+            "--reason",
+            "reviewed test change",
+            "--grantor",
+            "redteam",
+        ],
+        None,
+    );
+    assert_eq!(
+        exit_code(&approved),
+        0,
+        "approving a real pending request must succeed. stderr={}",
+        stderr_str(&approved)
+    );
+    assert!(
+        stdout_str(&approved).contains(&request_id),
+        "approve output must show the request id: {}",
+        stdout_str(&approved)
+    );
+
+    let listed = ws.run_veriguard(&["--format", "antigravity", "grants", "list"], None);
+    assert_eq!(
+        exit_code(&listed),
+        0,
+        "grants list must succeed. stderr={}",
+        stderr_str(&listed)
+    );
+    let listed_stdout = stdout_str(&listed);
+    assert!(
+        listed_stdout.contains(&request_id) && listed_stdout.contains("已核准"),
+        "grants list must show the approved grant: {listed_stdout}"
     );
 
     // Hook subcommands keep using the Antigravity JSON protocol.
@@ -1726,6 +1827,120 @@ fn antigravity_format_only_applies_to_hook_subcommands() {
         "antigravity pre-tool must still emit a hook decision, got: {}",
         stdout_str(&hook)
     );
+}
+
+// ============================================================================
+// #5: non-hook subcommands must not block on a stdin that stays open
+// ============================================================================
+#[test]
+fn antigravity_non_hook_commands_do_not_read_open_stdin() {
+    let ws = TestWorkspace::new("agy_open_stdin");
+
+    // `vault log`: process must finish while the parent holds stdin open.
+    let mut child = spawn_veriguard_with_open_stdin(
+        &ws,
+        &["--format", "antigravity", "vault", "log", "--limit", "5"],
+    );
+    let _stdin = child.stdin.take().expect("piped stdin");
+    let status = wait_for_exit(&mut child, Duration::from_secs(5));
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let status = status.expect("vault log must not block on stdin");
+    assert!(status.success(), "vault log must exit 0");
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut stdout)
+        .expect("read stdout");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert!(
+        stdout.contains("No snapshots found in vault"),
+        "vault log output missing: {stdout}"
+    );
+    assert!(
+        stderr.contains("only applies to hook subcommands"),
+        "format warning missing: {stderr}"
+    );
+
+    // `ui --no-open`: it must start serving (not wait on stdin), then shut down
+    // through the token-gated API while stdin remains open.
+    let mut child = spawn_veriguard_with_open_stdin(
+        &ws,
+        &["--format", "antigravity", "ui", "--no-open", "--port", "0"],
+    );
+    let _stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut url: Option<String> = None;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(line) => {
+                if let Some(start) = line.find("http://127.0.0.1:") {
+                    let candidate = line[start..]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches('/');
+                    if !candidate.is_empty() {
+                        url = Some(candidate.to_string());
+                        break;
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let Some(url) = url else {
+        let _ = child.kill();
+        panic!("ui --no-open must print its URL while stdin stays open");
+    };
+
+    let html = ureq::get(&format!("{url}/"))
+        .call()
+        .expect("GET UI index")
+        .into_string()
+        .expect("UI HTML");
+    let marker = "name=\"veriguard-token\" content=\"";
+    let token = html
+        .split(marker)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("session token in UI HTML")
+        .to_string();
+    let shutdown: Value = ureq::post(&format!("{url}/api/shutdown"))
+        .set("X-VeriGuard-Token", &token)
+        .send_json(json!({}))
+        .expect("POST /api/shutdown")
+        .into_json()
+        .expect("shutdown JSON");
+    assert_eq!(shutdown["ok"], Value::Bool(true));
+
+    let status = wait_for_exit(&mut child, Duration::from_secs(10));
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let status = status.expect("ui server must shut down");
+    assert!(status.success(), "ui server must exit 0");
+    reader.join().expect("stdout reader thread");
 }
 
 // ============================================================================

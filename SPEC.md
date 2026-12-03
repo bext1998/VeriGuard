@@ -15,6 +15,7 @@ VeriGuard is a deterministic, fail-closed runtime guardrail system for autonomou
 - `Allow` → exit `0`; `Warn` → message on stderr, exit `0`; `Block` → message on stderr, **exit `2`**.
 - Any internal error, panic, malformed config (`veriguard.toml`), corrupt hook JSON, corrupt grants/baseline file, or auditor timeout exits with **`2`** whenever `[general].fail_closed = true` (default).
 - Exit code `1` is never used for policy or infrastructure failures.
+- **Antigravity hook exception:** hook subcommands run with `--format antigravity` always exit `0` and carry the verdict in stdout JSON (`decision: "deny"` for `pre-tool`, `decision: "continue"` for `audit-intent`, etc.). The 0/2 exit-code contract still applies to the default hook format and to every human/CLI subcommand (including non-hook commands invoked with `--format antigravity`, which ignore the flag and run normally).
 
 ### 1.2 Red-team contract (RT-01 … RT-10)
 
@@ -255,7 +256,7 @@ Fail-closed principle: when a construct cannot be proven safe, it is blocked (lo
 
 ## 11. CLI & Web API Reference
 
-Subcommands (all accept global `--config`, `--project-root`, `--format`). `--format antigravity` only changes hook I/O and applies to `session-init`, `pre-tool`, `post-ml-lint`, `post-tool`, and `audit-intent`; any other subcommand runs with its normal human/CLI output and prints a warning to stderr.
+Subcommands (all accept global `--config`, `--project-root`, `--format`). `--format antigravity` only changes hook I/O and applies to `session-init`, `pre-tool`, `post-ml-lint`, `post-tool`, and `audit-intent`; those hook invocations always exit `0` and signal blocks through stdout JSON. Any other subcommand runs with its normal human/CLI output and exit codes (`0`/`2`), and prints a warning to stderr when the flag is present.
 
 Agent-facing contract: `veriguard --help` documents the exit-code contract and agent notes; `veriguard help --json` is the machine-readable schema. The canonical playbook is `docs/agent-playbook.md`, mirrored to `plugins/veriguard/skills/veriguard/SKILL.md`; `tests/agent_docs.rs` keeps the skill, playbook, schema, and `--help` text in sync. The CLI name is `veriguard` (there is no `vg` alias).
 
