@@ -153,20 +153,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Merge checksums
-        run: |
-          cd dist
-          cat ./*.sha256 | sort -k2 > SHA256SUMS.txt
-          rm -f ./*.sha256
-          ls -la
-          cat SHA256SUMS.txt
-
       - name: Resolve tag
         id: tag
         env:
@@ -183,6 +169,70 @@ jobs:
             exit 1
           fi
           echo "name=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Merge per-target checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f ./*.sha256
+          # One `<64 hex><two spaces><file>` per line: a missing trailing newline in a
+          # per-target sidecar used to glue two entries onto one unparseable line.
+          awk 'NF != 2 || $1 !~ /^[0-9a-f]{64}$/ || $2 !~ /\.(tar\.gz|zip)$/ {
+            printf "malformed SHA256SUMS line: %s\n", $0; bad = 1
+          } END { if (bad || NR == 0) exit 1 }' SHA256SUMS.txt
+          wc -l SHA256SUMS.txt
+
+      # The plugin bundles are byte-identical across targets, so they are published
+      # once, extracted from the Linux archive that already carries them.
+      - name: Stage installer scripts and plugin bundles as release assets
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="veriguard-${VERSION}-x86_64-unknown-linux-gnu"
+          tmp="$(mktemp -d)"
+          tar -xzf "dist/${stage}.tar.gz" -C "$tmp"
+          for asset in "veriguard-dsh-${VERSION}.tgz" "veriguard-agent-plugins-${VERSION}.tgz"; do
+            if [ ! -f "$tmp/$stage/$asset" ]; then
+              echo "::error::${stage}.tar.gz does not carry ${asset}" >&2
+              exit 1
+            fi
+            cp "$tmp/$stage/$asset" "dist/$asset"
+          done
+          rm -rf "$tmp"
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+          ls -la dist
+
+      # A broken one-line installer is the worst way to fail a release: parse-check
+      # both scripts before anything is published.
+      - name: Lint installer scripts
+        run: |
+          set -euo pipefail
+          bash -n scripts/install.sh
+          pwsh -NoProfile -Command \
+            '$errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("scripts/install.ps1", [ref]$null, [ref]$errs); if ($errs) { $errs | ForEach-Object { $_.ToString() }; exit 1 }'
+
+      - name: Add asset checksums
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum install.sh install.ps1 \
+            "veriguard-dsh-${VERSION}.tgz" \
+            "veriguard-agent-plugins-${VERSION}.tgz" >> SHA256SUMS.txt
+          sort -k2 -o SHA256SUMS.txt SHA256SUMS.txt
+          sha256sum SHA256SUMS.txt > SHA256SUMS.txt.sha256
+          cat SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -194,4 +244,33 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/veriguard-dsh-*.tgz
+            dist/veriguard-agent-plugins-*.tgz
+            dist/install.sh
+            dist/install.ps1
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sha256
+          body: |
+            VeriGuard release built by `.github/workflows/release.yml`.
+
+            One-line install (downloads from this release and verifies `SHA256SUMS.txt`
+            before installing anything; aborts on a missing entry or a mismatch):
+
+            ```powershell
+            irm https://github.com/${{ github.repository }}/releases/latest/download/install.ps1 | iex
+            ```
+
+            ```bash
+            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh
+            ```
+
+            Published assets:
+            - Per-target archives: `veriguard`, `veriguard-setup`, example configs, the
+              matching installer script, and both plugin bundles.
+            - `veriguard-dsh-<version>.tgz` — DeepSeek Harness bundle, installed with
+              `dsh plugin --profile <profile> add <tgz>`.
+            - `veriguard-agent-plugins-<version>.tgz` — Claude Code / Codex CLI /
+              Antigravity plugin bundle (contains `.claude-plugin/marketplace.json`).
+            - `install.sh` / `install.ps1` — installer entry points.
+            - `SHA256SUMS.txt` — one line per published asset; `SHA256SUMS.txt.sha256`
+              lets you verify that manifest before trusting its entries.

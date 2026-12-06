@@ -1224,6 +1224,117 @@ mod tests {
     }
 
     #[test]
+    fn ui_config_save_preserves_explicit_empty_immutable_paths() {
+        // Compatibility contract: `[immutable] paths = []` is an explicit
+        // opt-out of the generic confirm defaults; the Web UI save endpoint
+        // must not silently rewrite it into an omitted key (which would
+        // re-enable the defaults).
+        let project_dir = unique_temp_dir("veriguard_ui_paths");
+        let config_path = project_dir.join("veriguard.toml");
+        fs::write(
+            &config_path,
+            "[general]\nfail_closed = true\n\n[immutable]\npaths = []\n",
+        )
+        .expect("seed config with explicit empty paths");
+
+        let server = UiServer::bind(&UiServerOptions {
+            project_root: project_dir.clone(),
+            config_path: config_path.clone(),
+            port: 0,
+            open_browser: false,
+        })
+        .expect("bind ui server");
+        let base_url = server.url();
+        let token = server.token().to_string();
+        let server_thread = thread::spawn(move || server.run_until_shutdown());
+        let http = test_http_agent();
+
+        let get = |path: &str| -> Value {
+            http.get(&format!("{base_url}{}", path.trim_start_matches('/')))
+                .header("X-VeriGuard-Token", &token)
+                .call()
+                .expect("GET")
+                .body_mut()
+                .read_json()
+                .expect("json")
+        };
+        let post = |path: &str, body: Value| -> Value {
+            http.post(&format!("{base_url}{}", path.trim_start_matches('/')))
+                .header("X-VeriGuard-Token", &token)
+                .send_json(body)
+                .expect("POST")
+                .body_mut()
+                .read_json()
+                .expect("json")
+        };
+
+        let state = get("/api/state");
+        let loaded_paths = state["config"]["immutable"]["paths"]
+            .as_array()
+            .expect("explicit paths = [] must be rendered as a JSON array, not omitted");
+        assert!(
+            loaded_paths.is_empty(),
+            "explicit empty list must survive a load: {loaded_paths:?}"
+        );
+
+        // Save another setting while keeping `paths: []` explicit.
+        let mut body = serde_json::to_value(
+            Config::load(Some(&config_path), &project_dir).expect("load config"),
+        )
+        .expect("cfg value");
+        body["general"]["desktop_alert"] = Value::Bool(false);
+        let save = post("/api/config", body);
+        assert_eq!(save["ok"], Value::Bool(true));
+
+        let saved = fs::read_to_string(&config_path).expect("read saved toml");
+        assert!(
+            saved.contains("paths = []"),
+            "explicit empty paths must survive the save round-trip: {saved}"
+        );
+        let reloaded = Config::load(Some(&config_path), &project_dir).expect("reload");
+        assert!(
+            reloaded.immutable.paths_explicit(),
+            "paths must stay explicit after save"
+        );
+
+        // The omitted case stays omitted through the same endpoint.
+        fs::write(
+            &config_path,
+            "[general]\nfail_closed = true\ndesktop_alert = false\n",
+        )
+        .expect("seed config with omitted paths");
+        let body_omitted = serde_json::to_value(
+            Config::load(Some(&config_path), &project_dir).expect("load config"),
+        )
+        .expect("cfg value");
+        assert!(
+            body_omitted["immutable"]["paths"].is_null(),
+            "omitted paths must serialize as absent, got {}",
+            body_omitted["immutable"]["paths"]
+        );
+        let save2 = post("/api/config", body_omitted);
+        assert_eq!(save2["ok"], Value::Bool(true));
+        let saved2 = fs::read_to_string(&config_path).expect("read saved toml 2");
+        assert!(
+            !saved2
+                .lines()
+                .any(|line| line.trim_start().starts_with("paths")),
+            "omitted paths must stay omitted after save: {saved2}"
+        );
+        let reloaded2 = Config::load(Some(&config_path), &project_dir).expect("reload 2");
+        assert!(!reloaded2.immutable.paths_explicit());
+
+        let shut = post("/api/shutdown", json!({}));
+        assert_eq!(shut["ok"], Value::Bool(true));
+        server_thread
+            .join()
+            .expect("join")
+            .expect("server exited cleanly");
+
+        let _ = fs::remove_dir_all(&project_dir);
+    }
+
+    #[test]
     fn ui_vault_usage_and_integer_validation() {
         assert!(INDEX_HTML.contains("id=\"vault-usage\""));
         assert!(INDEX_HTML.contains("id=\"agent-self-counts\""));

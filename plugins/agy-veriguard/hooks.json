@@ -21,11 +21,11 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete_file",
         "hooks": [
           {
             "type": "command",
-            "command": "veriguard --format antigravity post-ml-lint",
+            "command": "veriguard --format antigravity post-tool",
             "timeout": 15
           }
         ]
@@ -35,7 +35,7 @@
       {
         "type": "command",
         "command": "veriguard --format antigravity audit-intent",
-        "timeout": 120
+        "timeout": 630
       }
     ]
   }

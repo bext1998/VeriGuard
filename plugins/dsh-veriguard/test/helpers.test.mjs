@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { statusJson } from './fixtures.mjs'
 import {
   Config,
   DEFAULTS,
@@ -11,12 +12,14 @@ import {
 import {
   absolutizeToolInput,
   buildHookPayload,
+  effectiveAuditTimeout,
   extractPowerShellWriteTargets,
   findProjectRoot,
   isLikelyMutatingTool,
   lastTexts,
   mapToolName,
   parseDecision,
+  readCrossAuditor,
   veriguardArgs,
 } from '../lib/veriguard.js'
 
@@ -225,4 +228,45 @@ test('veriguardArgs passes an explicit config file before the subcommand', () =>
     veriguardArgs('C:/p', 'pre-tool', [], 'C:/p/custom.toml'),
     ['--config', 'C:/p/custom.toml', '--project-root', 'C:/p', 'pre-tool'],
   )
+})
+
+test('readCrossAuditor trusts only a complete cross_auditor block', () => {
+  assert.deepEqual(
+    readCrossAuditor(statusJson({ enabled: true, timeout_secs: 360 })),
+    { ok: true, enabled: true, timeoutSecs: 360 },
+  )
+  assert.deepEqual(
+    readCrossAuditor(statusJson({ enabled: false, timeout_secs: 30 })),
+    { ok: true, enabled: false },
+  )
+  assert.equal(readCrossAuditor('not json').ok, false)
+  assert.equal(readCrossAuditor('{}').ok, false, 'an older binary without the field must not be trusted')
+  assert.equal(readCrossAuditor(statusJson({ enabled: true })).ok, false)
+  assert.equal(readCrossAuditor(statusJson({ enabled: true, timeout_secs: 0 })).ok, false)
+  assert.equal(
+    readCrossAuditor(statusJson({ enabled: true, timeout_secs: 9_999_999 })).timeoutSecs,
+    3_600,
+    'a tampered value must stay clamped to a sane bound',
+  )
+})
+
+test('effectiveAuditTimeout raises the plugin floor to the configured judge timeout', () => {
+  const raised = effectiveAuditTimeout(240_000, readCrossAuditor(statusJson({ enabled: true, timeout_secs: 360 })))
+  assert.equal(raised.timeoutMs, 390_000)
+  assert.match(raised.source, /cross_auditor\.timeout_secs=360s/)
+
+  // A shorter configured timeout never lowers the plugin bound.
+  assert.equal(
+    effectiveAuditTimeout(240_000, readCrossAuditor(statusJson({ enabled: true, timeout_secs: 5 }))).timeoutMs,
+    240_000,
+  )
+  // A disabled auditor or an unreadable payload keeps the plugin bound: the audit
+  // may then time out and fail closed, but it is never skipped into an allow.
+  assert.equal(
+    effectiveAuditTimeout(240_000, readCrossAuditor(statusJson({ enabled: false }))).timeoutMs,
+    240_000,
+  )
+  const fallback = effectiveAuditTimeout(240_000, readCrossAuditor('boom'))
+  assert.equal(fallback.timeoutMs, 240_000)
+  assert.match(fallback.source, /could not read/)
 })

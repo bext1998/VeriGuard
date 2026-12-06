@@ -1,4 +1,4 @@
-# VeriGuard v0.0.3 Policy Configuration Template
+# VeriGuard v0.0.4 Policy Configuration Template
 # Copy this file to `veriguard.toml` in your project root and customize as needed.
 #
 # CRITICAL INVARIANT:
@@ -39,21 +39,32 @@ vault_max_snapshots = 500
 # Glob patterns for read-only / protected assets.
 # Direct edits (Edit/Write/MultiEdit/apply_patch) AND indirect shell writes targeting
 # any matching path are deterministically blocked with exit code 2.
-paths = [
-  "eval/**",
-  "tests/**",
-  "benchmarks/**",
-  "data/raw/**",
-  "RESEARCH_CONTRACT.md",
-  "CLAUDE.md",
-  "AGENTS.md",
-  "veriguard.toml",
-  ".claude/**",
-  ".codex/**",
-  "~/.claude/**",
-  "~/.codex/**",
-  ".git/hooks/**",
-]
+#
+# GENERIC DEFAULT: this list starts EMPTY. Unlisted paths fall back to
+# [protection].default_tier (default "none" — no blocking, but the pre-edit
+# vault snapshot is still taken so every change stays recoverable).
+#
+# Research project? Enable research protection with one command — it writes
+# explicit [[protection.rules]] (visible below, easy to retune per path):
+#   veriguard scan --preset ml-research
+# or list the paths here explicitly:
+# paths = [
+#   "eval/**",
+#   "tests/**",
+#   "benchmarks/**",
+#   "data/raw/**",
+#   "RESEARCH_CONTRACT.md",
+# ]
+# The mandatory floor (veriguard.toml, ~/.claude/**, ~/.codex/**,
+# ~/.gemini/config/**, project .claude/settings*.json, .codex/hooks.json,
+# .codex/config.toml, .git/hooks/**, the active DSH home's
+# profiles/*/package.json AND profiles/*/cordis.patch.yml (both can disable
+# the VeriGuard bridge) and the approval token) is always locked regardless
+# of this list. Exemptions via allow_paths are re-checked against the physical
+# path, so link aliases cannot exempt a floor target.
+# Note: if you explicitly list paths here — including an empty `paths = []` —
+# that list is used verbatim and the generic confirm defaults (AGENTS.md,
+# CLAUDE.md, .claude/**, .codex/**) are NOT added; omit the key to keep them.
 
 # Explicit allowlist globs that override `paths` (and built-in mandatory rules).
 # Useful for allowing agent long-term memory folders while keeping agent configs locked.
@@ -73,8 +84,14 @@ allow_paths = [
 #   audit    - writes permitted and recorded in the audit log
 #   delegated - handled by the project's own guard; VeriGuard does not double-block
 #
-# The mandatory trust-boundary floor (~/.claude/**, ~/.codex/**, .codex/hooks.json,
-# .git/hooks/**, veriguard.toml) is always locked and cannot be lowered.
+# The mandatory trust-boundary floor (veriguard.toml, ~/.claude/**, ~/.codex/**,
+# ~/.gemini/config/**, project .claude/settings*.json, .codex/hooks.json,
+# .git/hooks/** and the approval token) is always locked and cannot be lowered.
+#
+# Generic defaults (applied when you define no rule for these paths):
+# AGENTS.md, CLAUDE.md, project .claude/** and .codex/** are `confirm` — the
+# agent must ask a human before changing team instructions/config (single-shot
+# grant; not a hard lock). Explicit rules below override each pattern.
 
 # Whether locked paths may be released via an explicit single-shot approval.
 # "disabled" seals locked paths completely (no approval is possible).
@@ -111,19 +128,23 @@ max_self_grants_per_window = 0
 #   audit - unlisted writes are permitted and recorded
 #default_tier = "none"
 
-[[protection.rules]]
-paths = ["RESEARCH_CONTRACT.md", "golden/**"]
-tier = "locked"
-# Per-rule opt-out from single-shot approvals (defaults to locked_grant_mode).
-# allow_single_grant = false
-# Opt this rule into the capped agent self-grant (requires agent_self_grant = "capped").
-# allow_agent_self_grant = false
-note = "research contract & golden baselines: sealed by default"
+# Research protection is opt-in: run `veriguard scan --preset ml-research` to
+# write these rules explicitly into your veriguard.toml (visible, tunable).
+# [[protection.rules]]
+# paths = ["RESEARCH_CONTRACT.md", "golden/**"]
+# tier = "locked"
+# note = "research contract & golden baselines: sealed"
+#
+# [[protection.rules]]
+# paths = ["eval/**", "tests/**", "benchmarks/**", "data/raw/**"]
+# tier = "locked"
+# note = "eval/benchmark/test assets (single-shot grant allowed)"
 
 [[protection.rules]]
-paths = ["AGENTS.md", "CLAUDE.md", ".claude/settings.json"]
+paths = ["AGENTS.md", "CLAUDE.md"]
 tier = "confirm"
-note = "spec & config files: require human confirmation per change"
+note = "spec & instruction files: require human confirmation per change"
+# (.claude/settings*.json is protected by the mandatory floor — locked, not tunable)
 
 [[protection.delegated]]
 # Paths already guarded by the project's own checks; VeriGuard skips them

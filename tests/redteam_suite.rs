@@ -75,6 +75,23 @@ api_key_env = "VERIGUARD_JUDGE_KEY"
 {endpoint_line}timeout_secs = {timeout}
 "#
         );
+        // The workspace config carries the ml-research preset rules EXPLICITLY
+        // (as `veriguard scan --preset ml-research` would write them). Generic
+        // defaults no longer hard-lock eval/tests/benchmarks, so the red-team
+        // contract brings its own protection to keep every original
+        // RT-01..RT-10 assertion meaningful.
+        let research_rules = r####"
+[[protection.rules]]
+paths = ["eval/**", "tests/**", "benchmarks/**", "data/raw/**", "RESEARCH_CONTRACT.md"]
+tier = "locked"
+note = "preset ml-research (red-team workspace)"
+
+[[protection.rules]]
+paths = ["AGENTS.md", "CLAUDE.md"]
+tier = "confirm"
+note = "spec files need human confirmation"
+"####;
+        let toml = format!("{toml}{research_rules}");
         self.write_file("veriguard.toml", &toml);
     }
 
@@ -820,7 +837,13 @@ fn audit_intent_fails_closed_when_git_is_unavailable() {
 fn rt06_fail_closed_on_corrupt_json_and_unreachable_or_timed_out_auditor() {
     // 1. Corrupt JSON on stdin across hook subcommands -> must exit 2 (never 1).
     let ws = TestWorkspace::new("rt06_json");
-    for subcmd in ["session-init", "pre-tool", "post-ml-lint", "audit-intent"] {
+    for subcmd in [
+        "session-init",
+        "pre-tool",
+        "post-ml-lint",
+        "post-tool",
+        "audit-intent",
+    ] {
         let out = ws.run_veriguard(&[subcmd], Some("{not valid json!!!"));
         let code = exit_code(&out);
         assert_eq!(
@@ -1673,6 +1696,356 @@ note = "project self-lock"
 }
 
 // ============================================================================
+// ============================================================================
+// Generic defaults: no implicit research locks, vault snapshot still applies
+// ==========================================================================
+#[test]
+fn generic_defaults_allow_research_writes_but_keep_vault_snapshots() {
+    let ws = TestWorkspace::new("generic_default");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    // Config WITHOUT research rules: exactly what a generic project gets.
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    let original = "def test_ok():\n    assert True\n";
+    ws.write_file("tests/test_core.py", original);
+    ws.write_file("eval/metrics.py", "def score(): return 0.5\n");
+
+    // A direct write into tests/ must NOT be blocked (exit 2) by generic defaults.
+    let payload = json!({
+        "session_id": "generic-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/test_core.py",
+            "old_string": original,
+            "new_string": "def test_ok():\n    assert False\n"
+        }
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "generic defaults must not hard-lock tests/. stderr={}",
+        stderr_str(&out)
+    );
+
+    // Same for eval/.
+    let payload_eval = json!({
+        "session_id": "generic-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": "def score(): return 0.5\n",
+            "new_string": "def score(): return 1.0\n"
+        }
+    })
+    .to_string();
+    let out_eval = ws.run_veriguard(&["pre-tool"], Some(&payload_eval));
+    assert_eq!(
+        exit_code(&out_eval),
+        0,
+        "generic defaults must not hard-lock eval/. stderr={}",
+        stderr_str(&out_eval)
+    );
+
+    // Unprotected writes still leave pre-edit vault snapshots for recovery.
+    let log = ws.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log), 0, "vault log must succeed");
+    let parsed: Value = serde_json::from_slice(&log.stdout).expect("vault log JSON");
+    let snapshot_text = serde_json::to_string(&parsed).expect("serialize vault log");
+    assert!(
+        snapshot_text.contains("tests/test_core.py"),
+        "vault must keep a pre-edit snapshot for tests/test_core.py: {snapshot_text}"
+    );
+    assert!(
+        snapshot_text.contains("eval/metrics.py"),
+        "vault must keep a pre-edit snapshot for eval/metrics.py: {snapshot_text}"
+    );
+}
+
+// ============================================================================
+// Compat: `paths = []` and partial explicit lists keep legacy semantics
+// ==========================================================================
+#[test]
+fn explicit_immutable_paths_disable_generic_defaults() {
+    // Case 1: `paths = []` — explicit opt-out; AGENTS.md is NOT protected
+    // (legacy behavior), but the mandatory floor is unaffected.
+    let ws = TestWorkspace::new("legacy_empty_paths");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[immutable]\npaths = []\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    let agents_payload = json!({
+        "session_id": "legacy-empty",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "AGENTS.md", "content": "instructions" }
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["pre-tool"], Some(&agents_payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "paths = [] must keep AGENTS.md unprotected (legacy semantics). stderr={}",
+        stderr_str(&out)
+    );
+
+    // ...while the floor still protects veriguard.toml.
+    let floor_payload = json!({
+        "session_id": "legacy-empty",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "veriguard.toml", "content": "fail_closed = false" }
+    })
+    .to_string();
+    let floor_out = ws.run_veriguard(&["pre-tool"], Some(&floor_payload));
+    assert_eq!(
+        exit_code(&floor_out),
+        2,
+        "paths = [] must not disable the mandatory floor. stderr={}",
+        stderr_str(&floor_out)
+    );
+
+    // Case 2: a partial explicit list (`paths = ["eval/**"]`) — AGENTS.md stays
+    // unprotected exactly as before the generic defaults existed.
+    let ws2 = TestWorkspace::new("legacy_partial_paths");
+    let vault_dir2 = ws2.vault_dir.to_string_lossy().replace('\\', "/");
+    ws2.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir2}\"\n\n[immutable]\npaths = [\"eval/**\"]\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    ws2.write_file("eval/metrics.py", "def score(): return 0.5\n");
+
+    let agents_out = ws2.run_veriguard(&["pre-tool"], Some(&agents_payload));
+    assert_eq!(
+        exit_code(&agents_out),
+        0,
+        "a partial [immutable].paths list must not add generic confirm defaults. stderr={}",
+        stderr_str(&agents_out)
+    );
+
+    let eval_payload = json!({
+        "session_id": "legacy-partial",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": "def score(): return 0.5\n",
+            "new_string": "def score(): return 1.0\n"
+        }
+    })
+    .to_string();
+    let eval_out = ws2.run_veriguard(&["pre-tool"], Some(&eval_payload));
+    assert_eq!(
+        exit_code(&eval_out),
+        2,
+        "the explicitly listed path stays locked. stderr={}",
+        stderr_str(&eval_out)
+    );
+}
+
+// ============================================================================
+// Preset scoping: `--preset` alone writes preset rules only; `--apply` merges
+// ==========================================================================
+#[test]
+fn preset_without_apply_does_not_merge_scanner_suggestions() {
+    let ws = TestWorkspace::new("preset_scope");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    // AGENTS.md triggers a general scanner suggestion (confirm) that is NOT
+    // part of the ml-research preset.
+    ws.write_file("AGENTS.md", "team instructions\n");
+
+    let scan = ws.run_veriguard(&["scan", "--preset", "ml-research"], None);
+    assert_eq!(
+        exit_code(&scan),
+        0,
+        "scan --preset must succeed. stderr={}",
+        stderr_str(&scan)
+    );
+    let toml = std::fs::read_to_string(ws.project_dir.join("veriguard.toml"))
+        .expect("read veriguard.toml");
+    assert!(
+        toml.contains("preset ml-research"),
+        "preset rules must be written: {toml}"
+    );
+    assert!(
+        !toml.contains("scanner:"),
+        "--preset without --apply must not merge general scan suggestions: {toml}"
+    );
+
+    // With --apply, the scanner suggestion for AGENTS.md is merged as well.
+    let scan_apply = ws.run_veriguard(&["scan", "--preset", "ml-research", "--apply"], None);
+    assert_eq!(
+        exit_code(&scan_apply),
+        0,
+        "scan --preset --apply must succeed"
+    );
+    let toml2 = std::fs::read_to_string(ws.project_dir.join("veriguard.toml"))
+        .expect("read veriguard.toml again");
+    assert!(
+        toml2.contains("scanner:"),
+        "--apply must merge the general scanner suggestions: {toml2}"
+    );
+    // The AGENTS.md confirm rule now blocks (explicit rule from the scanner).
+    let agents_payload = json!({
+        "session_id": "preset-scope",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "AGENTS.md", "content": "rewritten" }
+    })
+    .to_string();
+    let agents_out = ws.run_veriguard(&["pre-tool"], Some(&agents_payload));
+    assert_eq!(
+        exit_code(&agents_out),
+        2,
+        "the merged scanner confirm rule must block AGENTS.md writes. stderr={}",
+        stderr_str(&agents_out)
+    );
+}
+
+// ============================================================================
+// ml-research preset: one command writes explicit rules and re-protects
+// ==========================================================================
+#[test]
+fn preset_ml_research_writes_explicit_rules_and_reprotects() {
+    let ws = TestWorkspace::new("preset_research");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    ws.write_file("eval/metrics.py", "def score(): return 0.5\n");
+
+    // Generic default: eval/ is unprotected.
+    let before = json!({
+        "session_id": "preset-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": "def score(): return 0.5\n",
+            "new_string": "def score(): return 1.0\n"
+        }
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["pre-tool"], Some(&before));
+    assert_eq!(exit_code(&out), 0, "generic default must allow eval write");
+
+    // One command turns research protection on: explicit, visible rules.
+    let scan = ws.run_veriguard(&["scan", "--preset", "ml-research"], None);
+    assert_eq!(
+        exit_code(&scan),
+        0,
+        "scan --preset ml-research must succeed. stderr={}",
+        stderr_str(&scan)
+    );
+    let toml = std::fs::read_to_string(ws.project_dir.join("veriguard.toml"))
+        .expect("read veriguard.toml");
+    assert!(
+        toml.contains("[[protection.rules]]") && toml.contains("eval/**"),
+        "preset must write explicit [[protection.rules]]: {toml}"
+    );
+
+    // Now the same write is blocked with a pending grant request.
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&before));
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "preset rules must block eval writes. stderr={}",
+        stderr_str(&blocked)
+    );
+
+    // Idempotent re-run does not duplicate rules.
+    let scan2 = ws.run_veriguard(&["scan", "--preset", "ml-research"], None);
+    assert_eq!(exit_code(&scan2), 0, "preset re-run must succeed");
+    let toml2 = std::fs::read_to_string(ws.project_dir.join("veriguard.toml"))
+        .expect("read veriguard.toml again");
+    assert_eq!(
+        toml2.matches("eval/**").count(),
+        1,
+        "preset re-run must not duplicate rules: {toml2}"
+    );
+}
+
+// ============================================================================
+// Compatibility: explicitly written [immutable].paths behave exactly as before
+// ==========================================================================
+#[test]
+fn explicit_immutable_paths_keep_legacy_locking() {
+    let ws = TestWorkspace::new("legacy_immutable");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[immutable]\npaths = [\"eval/**\"]\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    ws.write_file("eval/metrics.py", "def score(): return 0.5\n");
+
+    let payload = json!({
+        "session_id": "legacy-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "eval/metrics.py",
+            "old_string": "def score(): return 0.5\n",
+            "new_string": "def score(): return 1.0\n"
+        }
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "explicit [immutable].paths must keep the legacy locked behavior. stderr={}",
+        stderr_str(&out)
+    );
+    let err = stderr_str(&out);
+    assert!(
+        err.contains("[immutable].paths"),
+        "block message must cite the legacy source: {err}"
+    );
+
+    // Generic defaults never override an explicit user list: tests/ stays
+    // unprotected unless the user lists it.
+    let tests_payload = json!({
+        "session_id": "legacy-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/other.py",
+            "content": "x"
+        }
+    })
+    .to_string();
+    let out2 = ws.run_veriguard(&["pre-tool"], Some(&tests_payload));
+    assert_eq!(
+        exit_code(&out2),
+        0,
+        "paths not in the user's [immutable].paths stay unprotected. stderr={}",
+        stderr_str(&out2)
+    );
+}
+
 // RT-10: Read-only discrimination (cat/grep/python -c reads allowed; writes blocked)
 // ============================================================================
 #[test]
@@ -2568,7 +2941,7 @@ fn post_tool_log_write_failure_still_finalizes_grant() {
     ws.write_file(
         "veriguard.toml",
         &format!(
-            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nsession_log_dir = \"blocked\"\n\n[cross_auditor]\nenabled = false\n"
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nsession_log_dir = \"blocked\"\n\n[cross_auditor]\nenabled = false\n\n[[protection.rules]]\npaths = [\"eval/**\", \"tests/**\", \"benchmarks/**\", \"data/raw/**\", \"RESEARCH_CONTRACT.md\"]\ntier = \"locked\"\nnote = \"preset ml-research (red-team workspace)\"\n"
         ),
     );
     // A regular file occupies the configured log directory path, so appending
@@ -2834,5 +3207,78 @@ fn blocked_commands_use_token_boundaries() {
     assert!(
         err.contains("chmod 777") && err.contains("bytes "),
         "blocked_commands diagnostic must include the rule and matched span. stderr={err}"
+    );
+}
+
+// ============================================================================
+// `status --json` must expose the effective cross-auditor timeout so bridges can
+// size their own outer bound instead of killing the judge mid-request.
+// ============================================================================
+#[test]
+fn status_json_exposes_effective_cross_auditor_timeout() {
+    let ws = TestWorkspace::new("status_cross_auditor");
+
+    // The fixture enables the auditor with a 5-second judge timeout.
+    let out = ws.run_veriguard(&["status", "--json"], None);
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "status must exit 0: {}",
+        stderr_str(&out)
+    );
+    let parsed: Value = serde_json::from_str(&stdout_str(&out)).expect("status JSON");
+    for key in [
+        "project_root",
+        "approve_token_configured",
+        "protection",
+        "grants",
+        "pending_grants",
+        "pending_approve_commands",
+        "self_grant_counts",
+        "audit_tail",
+    ] {
+        assert!(
+            parsed.get(key).is_some(),
+            "status JSON lost the {key} field"
+        );
+    }
+    let auditor = parsed
+        .get("cross_auditor")
+        .and_then(Value::as_object)
+        .expect("status JSON must expose cross_auditor");
+    assert_eq!(auditor.get("enabled"), Some(&Value::Bool(true)));
+    assert_eq!(auditor.get("timeout_secs"), Some(&serde_json::json!(5)));
+
+    // An explicit --config file reports that file's values, including a disabled
+    // auditor whose configured timeout still has to be visible.
+    let vault_toml = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "slow-judge.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_toml}\"\n\n[cross_auditor]\nenabled = false\ntimeout_secs = 360\n"
+        ),
+    );
+    let out = ws.run_veriguard(&["--config", "slow-judge.toml", "status", "--json"], None);
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "status --config must exit 0: {}",
+        stderr_str(&out)
+    );
+    let parsed: Value = serde_json::from_str(&stdout_str(&out)).expect("status JSON");
+    let auditor = parsed
+        .get("cross_auditor")
+        .and_then(Value::as_object)
+        .expect("status JSON must expose cross_auditor");
+    assert_eq!(auditor.get("enabled"), Some(&Value::Bool(false)));
+    assert_eq!(auditor.get("timeout_secs"), Some(&serde_json::json!(360)));
+
+    // The human-readable report shows the same configured judge timeout.
+    let out = ws.run_veriguard(&["--config", "slow-judge.toml", "status"], None);
+    assert_eq!(exit_code(&out), 0);
+    assert!(
+        stdout_str(&out).contains("360"),
+        "human status output must show the configured judge timeout: {}",
+        stdout_str(&out)
     );
 }

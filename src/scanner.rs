@@ -206,16 +206,8 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
             reason: "規範檔：修改需人工確認（confirm），同意後單次放行".to_string(),
         });
     }
-    if has_dir(".claude") {
-        result.suggestions.push(Suggestion {
-            paths: vec![".claude/settings.json".to_string()],
-            kind: "agent settings file".to_string(),
-            recommended_tier: Tier::Confirm,
-            allow_single_grant: None,
-            reason: "設定檔：修改需人工確認（confirm）；既有 [immutable] 規則會自動升級為本設定"
-                .to_string(),
-        });
-    }
+    // `.claude/settings*.json` is part of the mandatory floor (it can disable
+    // the VeriGuard plugin), so it never needs a scanner suggestion.
 
     // 4. Known project self-guards to delegate (e.g., a hash-locked tier1 snapshot).
     for rel in &all_rel_paths {
@@ -235,11 +227,15 @@ pub fn scan_project(project_root: &Path) -> Result<ScanResult> {
 
     // 5. Awareness notes for the mandatory floor (not user-editable).
     result.floor_notes = vec![
+        "veriguard.toml（政策檔本身）",
         "~/.claude/**（全域 agent 設定）",
         "~/.codex/**（全域 agent 設定）",
-        ".codex/hooks.json（本機 hook 設定）",
+        "~/.gemini/config/**（Antigravity 全域設定/外掛）",
+        ".claude/settings.json / .claude/settings.local.json（可停用外掛）",
+        ".codex/hooks.json / .codex/config.toml（本機 hook 與外掛開關）",
         ".git/hooks/**（git hooks）",
-        "veriguard.toml（政策檔本身）",
+        "DSH profile 的 package.json 與 cordis.patch.yml（橋接控制檔，依 DSH_HOME）",
+        "<approval-token>（核准權杖，連讀取都封鎖）",
     ]
     .into_iter()
     .map(str::to_string)
@@ -359,6 +355,97 @@ pub fn apply_suggestions(config: &mut crate::config::Config, suggestions: &[Sugg
     applied
 }
 
+/// Supported protection presets (`veriguard scan --preset <name>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresetKind {
+    /// Research assets: eval/tests/benchmarks/data/raw + contract/golden, locked.
+    MlResearch,
+}
+
+/// The `ml-research` preset: explicit `[[protection.rules]]` for research
+/// assets, as `veriguard scan --preset ml-research` writes them into the
+/// project's `veriguard.toml`. Nothing is implicit — the user opens the file
+/// and sees every rule, and can retune any single path afterwards.
+pub fn research_preset_rules() -> Vec<ProtectionRule> {
+    vec![
+        ProtectionRule {
+            paths: vec!["RESEARCH_CONTRACT.md".to_string(), "golden/**".to_string()],
+            tier: Tier::Locked,
+            allow_single_grant: None,
+            allow_agent_self_grant: false,
+            note: Some("preset ml-research: contract & golden baselines sealed".to_string()),
+        },
+        ProtectionRule {
+            paths: vec![
+                "eval/**".to_string(),
+                "benchmarks/**".to_string(),
+                "data/raw/**".to_string(),
+                "tests/**".to_string(),
+            ],
+            tier: Tier::Locked,
+            allow_single_grant: None,
+            allow_agent_self_grant: false,
+            note: Some(
+                "preset ml-research: eval/benchmark/test assets (single-shot grant allowed)"
+                    .to_string(),
+            ),
+        },
+    ]
+}
+
+/// Merge the research preset into the config. Existing user rules are kept;
+/// for each preset rule only the paths NOT already covered (same tier, or
+/// legacy-locked via `[immutable].paths`) are added — a partial overlap must
+/// never cause the remaining research assets to be skipped. Returns how many
+/// rules were added.
+pub fn apply_preset(config: &mut crate::config::Config, rules: &[ProtectionRule]) -> usize {
+    let mut added = 0usize;
+    for r in rules {
+        let missing: Vec<String> = r
+            .paths
+            .iter()
+            .filter(|p| !preset_path_covered(config, r.tier, p))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        config.protection.rules.push(ProtectionRule {
+            paths: missing,
+            tier: r.tier,
+            allow_single_grant: r.allow_single_grant,
+            allow_agent_self_grant: r.allow_agent_self_grant,
+            note: r.note.clone(),
+        });
+        added += 1;
+    }
+    added
+}
+
+fn preset_path_covered(config: &crate::config::Config, tier: Tier, path: &str) -> bool {
+    // Same tier rule covering the exact pattern...
+    let rule_covered = config
+        .protection
+        .rules
+        .iter()
+        .any(|r| r.tier == tier && r.paths.iter().any(|p| p == path));
+    // ...or already legacy-locked via [immutable].paths (same effective tier).
+    let legacy_covered = tier == Tier::Locked && config.immutable.paths().iter().any(|p| p == path);
+    rule_covered || legacy_covered
+}
+
+/// Tiny glob match used by tests (`*` and `**` suffixes only).
+#[cfg(test)]
+fn glob_like(pattern: &str, path: &str) -> bool {
+    if pattern == path {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        return path == prefix || path.starts_with(&format!("{prefix}/"));
+    }
+    false
+}
+
 /// Delegated-rule helper for the UI/CLI: build a `DelegatedRule` from raw fields.
 pub fn make_delegated_rule(
     paths: Vec<String>,
@@ -381,7 +468,7 @@ pub fn tailor_config_to_project(
     let applied = apply_suggestions(config, suggestions);
 
     let mut kept = Vec::new();
-    for pattern in &config.immutable.paths {
+    for pattern in config.immutable.paths() {
         let pat = pattern.trim();
         if pat.is_empty() || pat.starts_with('~') || pat == "veriguard.toml" {
             kept.push(pat.to_string());
@@ -394,7 +481,12 @@ pub fn tailor_config_to_project(
             kept.push(pat.to_string());
         }
     }
-    config.immutable.paths = kept;
+    // Only trim when the user explicitly wrote paths: an omitted key must keep
+    // generic defaults in effect (an explicitly trimmed empty list would turn
+    // them off).
+    if config.immutable.paths_explicit() {
+        config.immutable.paths = Some(kept);
+    }
     applied
 }
 
@@ -496,7 +588,7 @@ mod tests {
             .suggestions
             .iter()
             .any(|s| s.paths.iter().any(|p| p.contains("tier1_snapshot"))));
-        assert_eq!(scan.floor_notes.len(), 5);
+        assert_eq!(scan.floor_notes.len(), 9);
 
         let _ = fs::remove_dir_all(&project);
     }
@@ -534,7 +626,7 @@ mod tests {
         let mut cfg = crate::config::Config::default();
         let applied = tailor_config_to_project(&mut cfg, &project, &scan.suggestions);
 
-        let immutable: Vec<&str> = cfg.immutable.paths.iter().map(String::as_str).collect();
+        let immutable: Vec<&str> = cfg.immutable.paths().iter().map(String::as_str).collect();
         // Existing tree is carried by the explicit tier rule; the [immutable]
         // entry is deduped. Missing templates are dropped entirely.
         assert!(cfg
@@ -544,8 +636,9 @@ mod tests {
             .any(|r| r.tier == Tier::Locked && r.paths.iter().any(|p| p == "eval/**")));
         assert!(!immutable.contains(&"tests/**"));
         assert!(!immutable.contains(&"benchmarks/**"));
-        assert!(immutable.contains(&"~/.claude/**"));
-        assert!(immutable.contains(&"veriguard.toml"));
+        // Generic defaults carry no implicit [immutable].paths anymore; global
+        // agent config trees are protected by the mandatory floor instead.
+        assert!(immutable.is_empty());
         // Explicit tier rules carry the spec file; deduped from [immutable].
         assert!(cfg
             .protection
@@ -556,6 +649,90 @@ mod tests {
         assert!(applied > 0);
 
         let _ = fs::remove_dir_all(&project);
+    }
+
+    /// Whether one of the six research assets is covered by the preset tier
+    /// after `apply_preset` (locked rule, glob-aware, or legacy immutable).
+    fn research_asset_covered(cfg: &crate::config::Config, asset: &str) -> bool {
+        let by_rule = cfg
+            .protection
+            .rules
+            .iter()
+            .any(|r| r.tier == Tier::Locked && r.paths.iter().any(|p| glob_like(p, asset)));
+        let by_legacy = cfg.immutable.paths().iter().any(|p| glob_like(p, asset));
+        by_rule || by_legacy
+    }
+
+    const RESEARCH_ASSETS: [&str; 6] = [
+        "RESEARCH_CONTRACT.md",
+        "golden/baseline.json",
+        "eval/metrics.py",
+        "benchmarks/bench.py",
+        "data/raw/dataset.csv",
+        "tests/test_core.py",
+    ];
+
+    #[test]
+    fn ml_research_preset_protects_all_research_assets_from_any_starting_point() {
+        let rules = research_preset_rules();
+
+        // Starting points: empty config; only eval/** locked; only the contract
+        // locked; tests/** legacy-locked via [immutable].paths.
+        let starts: Vec<(&str, crate::config::Config)> = {
+            let mut v = Vec::new();
+            v.push(("empty", crate::config::Config::default()));
+
+            let mut eval_only = crate::config::Config::default();
+            eval_only.protection.rules.push(ProtectionRule {
+                paths: vec!["eval/**".to_string()],
+                tier: Tier::Locked,
+                allow_single_grant: None,
+                allow_agent_self_grant: false,
+                note: None,
+            });
+            v.push(("eval rule only", eval_only));
+
+            let mut contract_only = crate::config::Config::default();
+            contract_only.protection.rules.push(ProtectionRule {
+                paths: vec!["RESEARCH_CONTRACT.md".to_string()],
+                tier: Tier::Locked,
+                allow_single_grant: None,
+                allow_agent_self_grant: false,
+                note: None,
+            });
+            v.push(("contract rule only", contract_only));
+
+            let mut legacy_tests = crate::config::Config::default();
+            legacy_tests.immutable.paths = Some(vec!["tests/**".to_string()]);
+            v.push(("legacy tests/**", legacy_tests));
+
+            v
+        };
+
+        for (label, mut cfg) in starts {
+            let before_rules = cfg.protection.rules.len();
+            let added = apply_preset(&mut cfg, &rules);
+            assert!(added > 0, "{label}: preset must add something");
+            for asset in RESEARCH_ASSETS {
+                assert!(
+                    research_asset_covered(&cfg, asset),
+                    "{label}: research asset {asset} must be protected after the preset"
+                );
+            }
+            // Pre-existing user rules are kept, not replaced.
+            assert!(
+                cfg.protection.rules.len() >= before_rules,
+                "{label}: user rules must be preserved"
+            );
+            // Idempotent: a second run adds nothing and changes nothing.
+            let snapshot = cfg.clone();
+            assert_eq!(
+                apply_preset(&mut cfg, &rules),
+                0,
+                "{label}: re-run adds nothing"
+            );
+            assert_eq!(cfg, snapshot, "{label}: re-run must not change the config");
+        }
     }
 
     #[test]

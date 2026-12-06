@@ -54,6 +54,9 @@ if [[ -n "${SETUP_BIN}" && ! -f "${SETUP_BIN}" ]]; then
   exit 1
 fi
 
+# npm is invoked from plugins/dsh-veriguard, so the staging path must be absolute.
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 STAGE="${OUT_DIR}/veriguard-${VERSION}-${TARGET}"
 rm -rf "${STAGE}"
 mkdir -p "${STAGE}/configs"
@@ -69,6 +72,31 @@ cp "${REPO_ROOT}/configs/veriguard.example.toml" "${STAGE}/configs/veriguard.exa
 cp "${REPO_ROOT}/configs/CONTRACT.example.md" "${STAGE}/configs/CONTRACT.example.md"
 cp "${REPO_ROOT}/scripts/install.sh" "${STAGE}/install.sh"
 chmod 0755 "${STAGE}/install.sh"
+
+# Plugin bundles carried by the archive (also published as standalone release
+# assets) so `scripts/install.sh` can install every platform offline.
+if ! command -v npm >/dev/null 2>&1; then
+  echo "error: npm is required to pack the DeepSeek Harness plugin" >&2
+  exit 1
+fi
+packed="$( (cd "${REPO_ROOT}/plugins/dsh-veriguard" && npm pack --pack-destination "${STAGE}") 2>/dev/null | tail -n1 || true)"
+if [[ -z "${packed}" || ! -f "${STAGE}/${packed}" ]]; then
+  echo "error: npm pack failed for plugins/dsh-veriguard" >&2
+  exit 1
+fi
+if [[ "${packed}" != "veriguard-dsh-${VERSION}.tgz" ]]; then
+  mv "${STAGE}/${packed}" "${STAGE}/veriguard-dsh-${VERSION}.tgz"
+fi
+
+BUNDLE_NAME="veriguard-agent-plugins-${VERSION}"
+BUNDLE_PARENT="${OUT_DIR}/agent-plugins-stage"
+rm -rf "${BUNDLE_PARENT}"
+mkdir -p "${BUNDLE_PARENT}/${BUNDLE_NAME}/.claude-plugin" "${BUNDLE_PARENT}/${BUNDLE_NAME}/plugins"
+cp "${REPO_ROOT}/.claude-plugin/marketplace.json" "${BUNDLE_PARENT}/${BUNDLE_NAME}/.claude-plugin/marketplace.json"
+cp -R "${REPO_ROOT}/plugins/veriguard" "${BUNDLE_PARENT}/${BUNDLE_NAME}/plugins/veriguard"
+cp -R "${REPO_ROOT}/plugins/agy-veriguard" "${BUNDLE_PARENT}/${BUNDLE_NAME}/plugins/agy-veriguard"
+tar -czf "${STAGE}/${BUNDLE_NAME}.tgz" -C "${BUNDLE_PARENT}" "${BUNDLE_NAME}"
+rm -rf "${BUNDLE_PARENT}"
 
 ARCHIVE="veriguard-${VERSION}-${TARGET}.tar.gz"
 mkdir -p "${OUT_DIR}"

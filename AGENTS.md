@@ -24,6 +24,7 @@ Notes:
 
 - Tests are self-contained: they create temp projects/vaults and invoke the real binary via `CARGO_BIN_EXE_veriguard` (Rust) or `VERIGUARD_TEST_BIN` (JS). Never run them against an installed binary.
 - **Windows quirk (local dev machines):** `~/.cargo/bin/cargo.exe` is a rustup symlink that Git Bash may fail to execute (os error 448). If so, use the toolchain binary directly: `export PATH=~/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin:$PATH`. CI is unaffected.
+- **Keep Rust build output off the system drive (local dev machines).** Build artifacts belong in the repo's own `target/` (or another directory on the repo's drive). Do not point `CARGO_TARGET_DIR` at `C:\`, `%TEMP%`, `%LOCALAPPDATA%`, or an agent scratch/temp directory, and create git worktrees used for builds next to the repo (e.g. `D:\AgentCoding\VeriGuard-wt\<name>`), not under a temp directory. `CARGO_HOME` already lives on `D:` (`D:\DevCache\cargo`); do not override it. CI is unaffected.
 - Bash heredocs in this environment mangle backslashes; prefer writing files with the editor tool or Python scripts when appending Rust code containing `\` sequences.
 
 ## Repo layout

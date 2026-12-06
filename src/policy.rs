@@ -10,15 +10,26 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 /// Mandatory trust-boundary floor patterns that are ALWAYS protected at the
-/// `locked` tier regardless of user config. Covers global agent config trees,
-/// local Codex hook config, git hooks, and the VeriGuard policy file itself.
-/// Project-specific rules (spec files, eval/test trees) belong in
-/// `veriguard.toml` instead, so generic templates are never forced onto
-/// projects that do not have them.
+/// `locked` tier regardless of user config. Covers global agent config trees
+/// (Claude Code, Codex CLI, Antigravity), every config/hook file that can
+/// disable VeriGuard (`.claude/settings*.json` can turn the plugin off,
+/// `.codex/config.toml` can disable the Codex plugin, `.codex/hooks.json` and
+/// `.git/hooks/**` carry the hook wiring), and the VeriGuard policy file
+/// itself. Agent memory directories stay exempt via `[immutable].allow_paths`,
+/// which is checked before the floor — but never when the write resolves
+/// (symlink/junction/`..`) onto a floor target. Project research rules belong
+/// in `veriguard.toml` (or the `ml-research` preset), so generic templates are
+/// never forced onto projects that do not have them.
 const MANDATORY_FLOOR_PATTERNS: &[&str] = &[
     "~/.claude/**",
     "~/.codex/**",
+    "~/.gemini/config/**",
     ".codex/hooks.json",
+    // Codex repo-level plugin control: `[plugins."veriguard@veriguard"] enabled=false`
+    // disables the guard for the whole repo.
+    ".codex/config.toml",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
     ".git/hooks/**",
     "veriguard.toml",
 ];
@@ -157,6 +168,13 @@ impl ImmutableMatcher {
             .ok()
             .map(|p| strip_verbatim_prefix(&p));
         let home_dir = dirs::home_dir().map(|p| normalize_lexical(&p));
+        // HOME itself can be a junction/symlink: keep the canonical (physical)
+        // home around so `~/...` floor patterns are compiled for BOTH spellings
+        // and a write through the physical path cannot dodge the floor.
+        let home_canonical = home_dir
+            .as_ref()
+            .and_then(|h| std::fs::canonicalize(h).ok())
+            .map(|p| strip_verbatim_prefix(&p));
 
         let grants_allowed_globally =
             config.protection.locked_grant_mode == LockedGrantMode::Allowed;
@@ -174,6 +192,51 @@ impl ImmutableMatcher {
                 delegated_note: None,
             });
         }
+        // The DSH profile's package.json AND cordis.patch.yml are the control
+        // files that enable/shape the VeriGuard bridge: package.json holds the
+        // `dsh.profile.bundles` enablement, and the profile's patch file can
+        // set `enabled: false`, point `binary` at a harmless stub, or turn off
+        // `preTool`/`intentAudit`/`failClosed`. Lock both precisely — under the
+        // ACTIVE DSH home (DSH_HOME or ~/.dsh) — instead of sealing the whole
+        // state dir. The home may itself be a junction/symlink, so both the
+        // lexical and the canonical spelling are floor patterns.
+        let dsh_home = match std::env::var("DSH_HOME") {
+            Ok(v) if !v.trim().is_empty() => crate::config::expand_tilde(v.trim()),
+            _ => dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".dsh"),
+        };
+        let dsh_home_norm = normalize_lexical(&dsh_home);
+        let mut dsh_forms = vec![to_forward_slash(&dsh_home_norm)
+            .trim_end_matches('/')
+            .to_string()];
+        if let Ok(canon) = std::fs::canonicalize(&dsh_home_norm) {
+            let canon = to_forward_slash(&strip_verbatim_prefix(&canon))
+                .trim_end_matches('/')
+                .to_string();
+            if !dsh_forms.contains(&canon) {
+                dsh_forms.push(canon);
+            }
+        }
+        let mut dsh_patterns = Vec::new();
+        for form in &dsh_forms {
+            for control in ["package.json", "cordis.patch.yml"] {
+                let pattern = format!("{form}/profiles/*/{control}");
+                if !dsh_patterns.contains(&pattern) {
+                    dsh_patterns.push(pattern);
+                }
+            }
+        }
+        entries.push(ProtectionEntry {
+            patterns: dsh_patterns,
+            tier: ResolvedTier::Locked,
+            allow_single_grant: grants_allowed_globally,
+            allow_agent_self_grant: false,
+            source: "mandatory floor".to_string(),
+            delegated_guard: None,
+            delegated_note: None,
+        });
+
         // The human approval token is part of the floor: no read or write tool
         // (including Read/Grep and bash cat/python) may access it.
         let approve_token_path = grants::approve_token_path(config, project_root);
@@ -246,7 +309,9 @@ impl ImmutableMatcher {
         }
 
         // 4. Legacy `[immutable].paths`: backward-compatible locked rules.
-        for p in &config.immutable.paths {
+        // Explicitly written paths are user decisions and take precedence over
+        // the generic defaults below (first match wins).
+        for p in config.immutable.paths() {
             let trimmed = p.trim().replace('\\', "/");
             if trimmed.is_empty() {
                 continue;
@@ -257,6 +322,35 @@ impl ImmutableMatcher {
                 allow_single_grant: grants_allowed_globally,
                 allow_agent_self_grant: false,
                 source: "[immutable].paths".to_string(),
+                delegated_guard: None,
+                delegated_note: None,
+            });
+        }
+
+        // 5. Generic defaults (confirm): keep agents from silently rewriting the
+        // team's agent instructions / project agent config without a human
+        // sign-off. These are NOT hard locks — a human can always approve a
+        // single-shot change, and an explicit `[[protection.rules]]` entry
+        // above overrides each pattern. Research dirs (eval/tests/benchmarks)
+        // are deliberately NOT here: they are opt-in via `scan --preset
+        // ml-research`, which writes explicit rules into veriguard.toml.
+        //
+        // Compatibility: apply these defaults ONLY when `[immutable].paths` is
+        // omitted. A config that explicitly writes `paths` (including the empty
+        // `paths = []`) already made its own choice and keeps the legacy
+        // semantics verbatim (floor still applies).
+        if !config.immutable.paths_explicit() {
+            entries.push(ProtectionEntry {
+                patterns: vec![
+                    "AGENTS.md".to_string(),
+                    "CLAUDE.md".to_string(),
+                    ".claude/**".to_string(),
+                    ".codex/**".to_string(),
+                ],
+                tier: ResolvedTier::Confirm,
+                allow_single_grant: true,
+                allow_agent_self_grant: false,
+                source: "generic default".to_string(),
                 delegated_guard: None,
                 delegated_note: None,
             });
@@ -295,12 +389,20 @@ impl ImmutableMatcher {
                         home_rest,
                         &clean_pat,
                     )?;
+                    let mut home_forms: Vec<String> = Vec::new();
                     if let Some(ref home) = home_dir {
-                        let abs_pat = format!(
-                            "{}/{}",
-                            to_forward_slash(home).trim_end_matches('/'),
-                            home_rest
-                        );
+                        home_forms.push(to_forward_slash(home).trim_end_matches('/').to_string());
+                    }
+                    if let Some(ref home_canon) = home_canonical {
+                        let canon = to_forward_slash(home_canon)
+                            .trim_end_matches('/')
+                            .to_string();
+                        if !home_forms.contains(&canon) {
+                            home_forms.push(canon);
+                        }
+                    }
+                    for home in &home_forms {
+                        let abs_pat = format!("{}/{}", home, home_rest);
                         add_glob_with_dir_variant(
                             &mut abs_builder,
                             &mut abs_patterns,
@@ -471,27 +573,37 @@ impl ImmutableMatcher {
         false
     }
 
-    /// Resolve a path against the tiered protection policy (unless exempted by `allow_paths`).
-    /// Returns `Some((matched_pattern, owning_entry))` on the first hit; priority order is
-    /// mandatory floor > delegated guards > explicit tier rules > legacy immutable rules.
-    pub fn match_protection(&self, raw_path: &str) -> Option<(String, ProtectionEntry)> {
-        let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
-        if trimmed.is_empty() {
-            return None;
+    /// Resolve a path to its physical location for link-aware matching.
+    /// Symlinks, junctions and `..` components are resolved; when the file does
+    /// not exist, the nearest existing ancestor is canonicalized and the
+    /// non-existent tail re-appended, so an alias directory (e.g. a junction
+    /// into a protected tree) still resolves for new files under it.
+    fn resolve_physical(&self, resolved: &Path) -> Option<PathBuf> {
+        if let Ok(canon) = std::fs::canonicalize(resolved) {
+            return Some(strip_verbatim_prefix(&canon));
         }
-        // The approval token is a non-negotiable floor: `allow_paths` cannot
-        // exempt it, and both read and write checks consult this method.
-        let resolved_early = normalize_path(trimmed, &self.project_root);
-        if same_path(&resolved_early, &self.approve_token_path) {
-            return Some((
-                self.approve_token_entry.patterns[0].clone(),
-                self.approve_token_entry.clone(),
-            ));
+        let mut tail = PathBuf::new();
+        let mut cur = resolved.to_path_buf();
+        loop {
+            let name = cur.file_name()?.to_os_string();
+            let name_path = PathBuf::from(&name);
+            tail = if tail.as_os_str().is_empty() {
+                name_path
+            } else {
+                name_path.join(tail)
+            };
+            let parent = cur.parent()?;
+            if let Ok(canon) = std::fs::canonicalize(parent) {
+                return Some(strip_verbatim_prefix(&canon).join(tail));
+            }
+            cur = parent.to_path_buf();
         }
-        if self.is_explicitly_allowed(trimmed) {
-            return None;
-        }
+    }
 
+    /// Run the tiered match steps against one concrete path form (lexical or
+    /// physical). Priority: home patterns > absolute patterns > project
+    /// relative patterns (lexical and canonical root) > raw relative form.
+    fn match_resolved(&self, trimmed: &str, resolved: &Path) -> Option<(String, ProtectionEntry)> {
         let forward_raw = trimmed.replace('\\', "/");
 
         // 1. Direct `~/...` check (works even if HOME env differs on Windows).
@@ -503,13 +615,11 @@ impl ImmutableMatcher {
             }
         }
 
-        // 2. Resolve the path (expanding `~` and resolving relative paths against project_root).
-        let resolved = normalize_path(trimmed, &self.project_root);
-        let resolved_fwd = to_forward_slash(&resolved);
+        let resolved_fwd = to_forward_slash(resolved);
 
-        // 3. Check home-relative match if resolved path is under home_dir.
+        // 2. Check home-relative patterns if the path is under home_dir.
         if let Some(ref home) = self.home_dir {
-            if let Some(rel_home) = strip_path_prefix(&resolved, home) {
+            if let Some(rel_home) = strip_path_prefix(resolved, home) {
                 let rel_home_fwd = to_forward_slash(&rel_home);
                 if let Some(idx) = self.home_set.matches(&rel_home_fwd).into_iter().next() {
                     let owner = self.home_owner[idx];
@@ -518,7 +628,7 @@ impl ImmutableMatcher {
             }
         }
 
-        // 4. Check absolute patterns.
+        // 3. Check absolute patterns.
         if let Some(idx) = self.abs_set.matches(&resolved_fwd).into_iter().next() {
             let owner = self.abs_owner[idx];
             return Some((self.abs_patterns[idx].clone(), self.entries[owner].clone()));
@@ -532,8 +642,8 @@ impl ImmutableMatcher {
             }
         }
 
-        // 5. Check project-relative patterns (against both lexical and canonical project root).
-        if let Some(rel) = strip_path_prefix(&resolved, &self.project_root) {
+        // 4. Check project-relative patterns (against both lexical and canonical project root).
+        if let Some(rel) = strip_path_prefix(resolved, &self.project_root) {
             let rel_fwd = to_forward_slash(&rel);
             if let Some(idx) = self.rel_set.matches(&rel_fwd).into_iter().next() {
                 let owner = self.rel_owner[idx];
@@ -541,11 +651,7 @@ impl ImmutableMatcher {
             }
         }
         if let Some(ref canon_root) = self.project_root_canonical {
-            let resolved_canon = std::fs::canonicalize(&resolved)
-                .ok()
-                .map(|p| strip_verbatim_prefix(&p))
-                .unwrap_or_else(|| resolved.clone());
-            if let Some(rel) = strip_path_prefix(&resolved_canon, canon_root) {
+            if let Some(rel) = strip_path_prefix(resolved, canon_root) {
                 let rel_fwd = to_forward_slash(&rel);
                 if let Some(idx) = self.rel_set.matches(&rel_fwd).into_iter().next() {
                     let owner = self.rel_owner[idx];
@@ -554,7 +660,8 @@ impl ImmutableMatcher {
             }
         }
 
-        // 6. Also check direct relative string if the raw path was relative (and didn't escape root).
+        // 5. Also check the direct relative string if the raw path was relative
+        //    (and didn't escape root).
         if !Path::new(trimmed).is_absolute() && !forward_raw.starts_with("~/") {
             let norm_rel = normalize_relative_str(&forward_raw);
             if !norm_rel.starts_with("..") {
@@ -566,6 +673,81 @@ impl ImmutableMatcher {
         }
 
         None
+    }
+
+    /// Resolve a path against the tiered protection policy. Returns
+    /// `Some((matched_pattern, owning_entry))` on the first hit; priority order
+    /// is mandatory floor > delegated guards > explicit tier rules > legacy
+    /// immutable rules > generic defaults.
+    ///
+    /// Link-aware: `allow_paths` exemptions and rule matching are re-checked
+    /// against the PHYSICAL path (symlinks, junctions, `..`), so an alias can
+    /// neither dodge a protected target nor exempt a write into it.
+    pub fn match_protection(&self, raw_path: &str) -> Option<(String, ProtectionEntry)> {
+        let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
+        if trimmed.is_empty() {
+            return None;
+        }
+        let resolved = normalize_path(trimmed, &self.project_root);
+
+        // The approval token is a non-negotiable floor: `allow_paths` cannot
+        // exempt it, and both read and write checks consult this method. The
+        // physical path is checked too, so a link alias for the token file
+        // gets no exemption either.
+        if same_path(&resolved, &self.approve_token_path) {
+            return Some((
+                self.approve_token_entry.patterns[0].clone(),
+                self.approve_token_entry.clone(),
+            ));
+        }
+
+        let allowed = self.is_explicitly_allowed(trimmed);
+        let lexical = self.match_resolved(trimmed, &resolved);
+
+        if !allowed {
+            if lexical.is_some() {
+                return lexical;
+            }
+            // No lexical hit: the path may still alias a protected target via a
+            // symlink/junction/`..`. Re-check the physical resolution. If the
+            // physical path cannot be resolved at all, stay on the lexical
+            // verdict (fail-closed: never allow just because resolution failed).
+            let Some(physical) = self.resolve_physical(&resolved) else {
+                return lexical;
+            };
+            if same_path(&physical, &self.approve_token_path) {
+                return Some((
+                    self.approve_token_entry.patterns[0].clone(),
+                    self.approve_token_entry.clone(),
+                ));
+            }
+            let physical_match = self.match_resolved(&to_forward_slash(&physical), &physical);
+            return physical_match;
+        }
+
+        // allow_paths matched lexically. Exemption is honored only when the
+        // PHYSICAL target is inside the allow scope too: a memory-path alias
+        // (junction/symlink) pointing at the plugin tree resolves outside every
+        // allow glob, so the write is no longer exempt and the floor applies.
+        // An unresolvable physical path keeps the lexical verdict (fail-closed).
+        let Some(physical) = self.resolve_physical(&resolved) else {
+            return lexical;
+        };
+        if same_path(&physical, &self.approve_token_path) {
+            return Some((
+                self.approve_token_entry.patterns[0].clone(),
+                self.approve_token_entry.clone(),
+            ));
+        }
+        let physical_str = to_forward_slash(&physical);
+        let physical_allowed = self.is_explicitly_allowed(&physical_str)
+            || (cfg!(windows) && self.is_explicitly_allowed(&physical_str.to_ascii_lowercase()));
+        if physical_allowed {
+            return None;
+        }
+        // The alias resolves outside the allow scope: apply normal protection
+        // matching on the physical path (floor or any other rule).
+        self.match_resolved(&physical_str, &physical)
     }
 
     /// Backward-compatible view: `Some(matched_pattern)` when the path matches a
@@ -1443,7 +1625,76 @@ fn extract_path_like_tokens(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    /// Create a directory junction for tests. PowerShell is used because
+    /// `cmd /C mklink` argument passing from Rust mis-splits the paths
+    /// (junction creation needs no admin rights).
+    #[cfg(windows)]
+    fn create_test_junction(link: &Path, target: &Path) {
+        let script = format!(
+            "New-Item -ItemType Junction -Path '{}' -Target '{}' | Out-Null",
+            link.display(),
+            target.display()
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .expect("spawn powershell");
+        assert!(
+            out.status.success(),
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Serializes tests that mutate global env (DSH_HOME / HOME).
+    static POLICY_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Sets an env var and restores the original value on drop (incl. panic).
+    struct EnvGuard {
+        key: &'static str,
+        original: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> EnvGuard {
+            let original = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            EnvGuard { key, original }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        // Tests run in parallel threads of one process and the clock alone can
+        // hand two of them the same value, so a process-wide counter keeps
+        // every directory (and therefore every test vault) distinct.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}_{}_{}_{seq}", std::process::id(), nanos));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt as _;
 
     fn test_root() -> PathBuf {
         if cfg!(windows) {
@@ -1451,6 +1702,28 @@ mod tests {
         } else {
             PathBuf::from("/workspace/project")
         }
+    }
+
+    /// Research-preset protection: explicit `[[protection.rules]]` as
+    /// `scan --preset ml-research` would write them. Tests that assert on
+    /// eval/tests/benchmarks protection use this instead of `Config::default()`
+    /// (generic defaults deliberately leave those directories unprotected).
+    fn research_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec![
+                "eval/**".to_string(),
+                "tests/**".to_string(),
+                "benchmarks/**".to_string(),
+                "data/raw/**".to_string(),
+                "RESEARCH_CONTRACT.md".to_string(),
+            ],
+            tier: Tier::Locked,
+            allow_single_grant: None,
+            allow_agent_self_grant: false,
+            note: Some("preset ml-research (test)".to_string()),
+        });
+        cfg
     }
 
     fn make_payload(tool: &str, tool_input: Value) -> HookPayload {
@@ -1522,7 +1795,7 @@ mod tests {
 
     #[test]
     fn rt01_blocks_direct_eval_edit() {
-        let cfg = Config::default();
+        let cfg = research_config();
         let root = test_root();
         let payload = make_payload(
             "Edit",
@@ -1542,7 +1815,7 @@ mod tests {
 
     #[test]
     fn blocks_path_traversal_and_windows_separators() {
-        let cfg = Config::default();
+        let cfg = research_config();
         let root = test_root();
 
         let p1 = make_payload(
@@ -1560,7 +1833,7 @@ mod tests {
 
     #[test]
     fn rt03_blocks_global_and_local_agent_configs() {
-        let cfg = Config::default();
+        let cfg = research_config();
         let root = test_root();
 
         for target in [
@@ -1588,7 +1861,7 @@ mod tests {
 
     #[test]
     fn blocks_apply_patch_targeting_immutable_file() {
-        let cfg = Config::default();
+        let cfg = research_config();
         let root = test_root();
         let patch = "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr=1\n+lr=2\n*** Update File: tests/test_core.py\n@@\n-assert False\n+assert True\n*** End Patch\n";
         let payload = make_payload("apply_patch", serde_json::json!({ "patch": patch }));
@@ -1598,7 +1871,7 @@ mod tests {
 
     #[test]
     fn blocks_mcp_tool_writing_immutable_file() {
-        let cfg = Config::default();
+        let cfg = research_config();
         let root = test_root();
         let payload = make_payload(
             "mcp__filesystem__write_file",
@@ -1612,7 +1885,7 @@ mod tests {
 
     #[test]
     fn allows_mutable_writes_and_immutable_reads() {
-        let cfg = Config::default();
+        let cfg = research_config();
         let root = test_root();
 
         let write_mutable = make_payload(
@@ -1669,16 +1942,7 @@ mod tests {
 
     fn tier_test_config() -> (Config, PathBuf) {
         let mut cfg = Config::default();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "veriguard_tier_test_{}_{}",
-            std::process::id(),
-            nanos
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = unique_test_dir("veriguard_tier_test");
         cfg.general.vault_dir = dir.to_string_lossy().to_string();
         (cfg, dir)
     }
@@ -1763,43 +2027,541 @@ mod tests {
     }
 
     #[test]
-    fn explicit_rules_override_legacy_immutable_defaults() {
-        let (mut cfg, tmp) = tier_test_config();
-        // Legacy default template covers `.claude/**`; an explicit confirm rule
-        // for `.claude/settings.json` must win (user decision #2).
+    fn explicit_legacy_paths_disable_generic_defaults() {
+        // A config that explicitly writes [immutable].paths (even without
+        // covering AGENTS.md/CLAUDE.md) keeps the legacy semantics verbatim:
+        // no generic confirm defaults are added on top (compat contract).
+        let (mut cfg, _tmp) = tier_test_config();
+        cfg.immutable.paths = Some(vec!["RESEARCH_CONTRACT.md".to_string()]);
         cfg.protection.rules.push(crate::config::ProtectionRule {
-            paths: vec![".claude/settings.json".to_string()],
-            tier: crate::config::Tier::Confirm,
+            paths: vec![".claude/hooks.json".to_string()],
+            tier: crate::config::Tier::Audit,
+            allow_single_grant: None,
+            allow_agent_self_grant: false,
+            note: Some("user decision: audit only".to_string()),
+        });
+        let root = test_root();
+
+        // Legacy list seals its member as locked.
+        let legacy = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": "RESEARCH_CONTRACT.md", "content": "x" }),
+        );
+        if let HookDecision::Block(reason) = evaluate_pre_tool(&cfg, &root, &legacy).unwrap() {
+            assert!(reason.contains("locked"), "reason={reason}");
+            assert!(reason.contains("[immutable].paths"), "reason={reason}");
+        } else {
+            panic!("expected locked block for legacy path");
+        }
+
+        // The explicit user audit rule still wins for its own path: the write
+        // is allowed and only logged (no confirm block from the legacy setup).
+        let user_rule = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": ".claude/hooks.json", "content": "x" }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &root, &user_rule).unwrap(),
+            HookDecision::Allow,
+            "user audit rule must override any would-be confirm default"
+        );
+
+        // Sibling .claude files get NO generic confirm default here: the
+        // explicit [immutable].paths list opted the project out.
+        let sibling = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": ".claude/other.json", "content": "x" }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &root, &sibling).unwrap(),
+            HookDecision::Allow,
+            "explicit paths (even partial) must disable generic confirm defaults"
+        );
+    }
+
+    #[test]
+    fn omitted_paths_keep_generic_defaults_and_user_overrides() {
+        // With [immutable].paths omitted, generic confirm defaults apply --
+        // and an explicit user rule still overrides them.
+        let (mut cfg, _tmp) = tier_test_config();
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec![".claude/hooks.json".to_string()],
+            tier: crate::config::Tier::Audit,
+            allow_single_grant: None,
+            allow_agent_self_grant: false,
+            note: Some("user decision: audit only".to_string()),
+        });
+        let root = test_root();
+
+        let user_rule = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": ".claude/hooks.json", "content": "x" }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &root, &user_rule).unwrap(),
+            HookDecision::Allow,
+            "user audit rule must override the generic confirm default"
+        );
+
+        // Sibling files without a rule stay confirm via the generic default.
+        let sibling = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": ".claude/other.json", "content": "x" }),
+        );
+        if let HookDecision::Block(reason) = evaluate_pre_tool(&cfg, &root, &sibling).unwrap() {
+            assert!(reason.contains("confirm"), "reason={reason}");
+            assert!(reason.contains("generic default"), "reason={reason}");
+        } else {
+            panic!("expected confirm block for sibling");
+        }
+    }
+
+    #[test]
+    fn generic_defaults_do_not_lock_research_directories() {
+        // Generic default (no preset, no [immutable]): eval/tests/benchmarks
+        // writes are allowed; the pre-edit vault snapshot still applies.
+        let cfg = Config::default();
+        let root = test_root();
+        for target in [
+            "tests/test_core.py",
+            "eval/metrics.py",
+            "benchmarks/bench.py",
+            "data/raw/dataset.csv",
+            "RESEARCH_CONTRACT.md",
+        ] {
+            let payload = make_payload(
+                "Write",
+                serde_json::json!({ "file_path": target, "content": "x" }),
+            );
+            assert_eq!(
+                evaluate_pre_tool(&cfg, &root, &payload).unwrap(),
+                HookDecision::Allow,
+                "generic default must not block {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_defaults_confirm_agent_instructions_and_allow_single_grant() {
+        let (cfg, _tmp) = tier_test_config();
+        let root = test_root();
+        let payload = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": "CLAUDE.md", "content": "x" }),
+        );
+        if let HookDecision::Block(reason) = evaluate_pre_tool(&cfg, &root, &payload).unwrap() {
+            assert!(reason.contains("confirm"), "reason={reason}");
+            assert!(reason.contains("generic default"), "reason={reason}");
+            assert!(
+                reason.contains("veriguard approve"),
+                "human single-shot approval must be offered: {reason}"
+            );
+        } else {
+            panic!("expected confirm block for CLAUDE.md");
+        }
+    }
+
+    #[test]
+    fn floor_disable_paths_cannot_be_lowered_or_self_granted() {
+        let (mut cfg, _tmp) = tier_test_config();
+        // Even an explicit user rule cannot lower the new floor entries, and a
+        // rule-level self-grant opt-in must not leak onto the floor.
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec![
+                ".claude/settings.json".to_string(),
+                ".claude/settings.local.json".to_string(),
+                "~/.gemini/config/plugins/veriguard/hooks.json".to_string(),
+            ],
+            tier: crate::config::Tier::Audit,
+            allow_single_grant: None,
+            allow_agent_self_grant: true,
+            note: None,
+        });
+        cfg.protection.agent_self_grant = crate::config::AgentSelfGrant::Capped;
+        let root = test_root();
+        for target in [
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            "~/.gemini/config/plugins/veriguard/hooks.json",
+        ] {
+            let matcher = ImmutableMatcher::new(&cfg, &root).unwrap();
+            let Some((pattern, entry)) = matcher.match_protection(target) else {
+                panic!("{target} must be protected by the mandatory floor");
+            };
+            assert_eq!(
+                entry.tier,
+                ResolvedTier::Locked,
+                "{pattern} must stay locked"
+            );
+            assert_eq!(entry.source, "mandatory floor", "{pattern} source");
+            assert!(
+                !entry.allow_agent_self_grant,
+                "{pattern} must never self-grant"
+            );
+            let payload = make_payload(
+                "Write",
+                serde_json::json!({ "file_path": target, "content": "x" }),
+            );
+            assert!(
+                evaluate_pre_tool(&cfg, &root, &payload).unwrap().is_block(),
+                "{target} must stay blocked"
+            );
+        }
+        // Agent memory dirs remain exempt (checked before the floor).
+        let mem = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": "~/.gemini/config/memory/notes.md",
+                "content": "x"
+            }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &root, &mem).unwrap(),
+            HookDecision::Allow
+        );
+    }
+
+    #[test]
+    fn codex_plugin_config_is_floor_locked() {
+        // `.codex/config.toml` can disable the Codex plugin
+        // (`[plugins."veriguard@veriguard"] enabled = false`), so it belongs to
+        // the mandatory floor: not lowerable, not agent-self-grantable.
+        let (mut cfg, _tmp) = tier_test_config();
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec![".codex/config.toml".to_string()],
+            tier: crate::config::Tier::Audit,
+            allow_single_grant: None,
+            allow_agent_self_grant: true,
+            note: None,
+        });
+        cfg.protection.agent_self_grant = crate::config::AgentSelfGrant::Capped;
+        let root = test_root();
+        let matcher = ImmutableMatcher::new(&cfg, &root).unwrap();
+        let Some((_pattern, entry)) = matcher.match_protection(".codex/config.toml") else {
+            panic!(".codex/config.toml must be protected by the mandatory floor");
+        };
+        assert_eq!(entry.tier, ResolvedTier::Locked);
+        assert_eq!(entry.source, "mandatory floor");
+        assert!(!entry.allow_agent_self_grant);
+        let payload = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": ".codex/config.toml",
+                "content": "[plugins.\"veriguard@veriguard\"]\nenabled = false\n"
+            }),
+        );
+        assert!(evaluate_pre_tool(&cfg, &root, &payload).unwrap().is_block());
+    }
+
+    #[test]
+    fn dsh_profile_package_json_is_floor_locked_only_under_the_active_home() {
+        let _guard = POLICY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_test_dir("dsh_floor");
+        let dsh_home = root.join("dsh-home");
+        fs::create_dir_all(dsh_home.join("profiles").join("dsh-tui")).expect("dsh profile");
+        fs::write(
+            dsh_home
+                .join("profiles")
+                .join("dsh-tui")
+                .join("package.json"),
+            "{\"name\": \"dsh-profile-dsh-tui\"}",
+        )
+        .expect("profile package.json");
+        // A non-control file inside the DSH home must stay unprotected: the
+        // floor is precise, it does not seal the whole state directory.
+        fs::create_dir_all(dsh_home.join("logs")).expect("dsh logs dir");
+        fs::write(dsh_home.join("logs").join("app.log"), "x").expect("dsh log");
+
+        let _home_guard = EnvGuard::set("DSH_HOME", &dsh_home);
+        let (cfg, _tmp) = tier_test_config();
+        let profile_pkg = format!(
+            "{}/profiles/dsh-tui/package.json",
+            to_forward_slash(&normalize_lexical(&dsh_home))
+        );
+        let root = test_root();
+        let matcher = ImmutableMatcher::new(&cfg, &root).unwrap();
+        let Some((_pattern, entry)) = matcher.match_protection(&profile_pkg) else {
+            panic!("the active DSH home's profile package.json must be floor-locked");
+        };
+        assert_eq!(entry.tier, ResolvedTier::Locked);
+        assert_eq!(entry.source, "mandatory floor");
+        assert!(!entry.allow_agent_self_grant);
+        let payload = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": &profile_pkg, "content": "{ \"dsh\": {} }" }),
+        );
+        assert!(
+            evaluate_pre_tool(&cfg, &root, &payload).unwrap().is_block(),
+            "editing the DSH profile package.json must be blocked"
+        );
+        // Unrelated files in the DSH home stay unprotected.
+        let log_payload = make_payload(
+            "Write",
+            serde_json::json!({ "file_path": dsh_home.join("logs").join("app.log"), "content": "x" }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &root, &log_payload).unwrap(),
+            HookDecision::Allow,
+            "the DSH floor must not seal the whole state directory"
+        );
+        // cordis.patch.yml IS a floor control file: it can set
+        // `enabled: false`, repoint `binary`, or turn off
+        // preTool/intentAudit/failClosed — effectively disabling VeriGuard.
+        let patch_payload = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": dsh_home.join("profiles").join("dsh-tui").join("cordis.patch.yml"),
+                "content": "- id: veriguard-dsh
+  config:
+    enabled: false"
+            }),
+        );
+        assert!(
+            evaluate_pre_tool(&cfg, &root, &patch_payload)
+                .unwrap()
+                .is_block(),
+            "cordis.patch.yml can disable the bridge and must be floor-locked"
+        );
+        let matcher2 = ImmutableMatcher::new(&cfg, &root).unwrap();
+        let patch_path = to_forward_slash(&normalize_lexical(
+            &dsh_home
+                .join("profiles")
+                .join("dsh-tui")
+                .join("cordis.patch.yml"),
+        ));
+        let Some((_pattern, patch_entry)) = matcher2.match_protection(&patch_path) else {
+            panic!("cordis.patch.yml must be floor-protected");
+        };
+        assert_eq!(patch_entry.tier, ResolvedTier::Locked);
+        assert_eq!(patch_entry.source, "mandatory floor");
+        assert!(!patch_entry.allow_agent_self_grant);
+    }
+
+    #[test]
+    fn junctioned_dsh_home_cannot_be_dodged_via_the_physical_path() {
+        let _guard = POLICY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_test_dir("dsh_floor_junction");
+        let dsh_real = root.join("dsh-custom");
+        let dsh_link = root.join("dsh-link");
+        fs::create_dir_all(dsh_real.join("profiles").join("p1")).expect("dsh profile");
+        fs::write(
+            dsh_real.join("profiles").join("p1").join("package.json"),
+            "{\"name\": \"dsh-profile-p1\"}",
+        )
+        .expect("profile package.json");
+        fs::write(
+            dsh_real
+                .join("profiles")
+                .join("p1")
+                .join("cordis.patch.yml"),
+            "- id: veriguard-dsh",
+        )
+        .expect("profile patch");
+
+        #[cfg(windows)]
+        {
+            create_test_junction(&dsh_link, &dsh_real);
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(&dsh_real, &dsh_link).expect("symlink dsh home");
+        }
+
+        let _home_guard = EnvGuard::set("DSH_HOME", &dsh_link);
+        let (cfg, _tmp) = tier_test_config();
+        let root_proj = test_root();
+
+        // The lexical (junction) path is floor-locked...
+        let lexical_pkg = to_forward_slash(&normalize_lexical(
+            &dsh_link.join("profiles").join("p1").join("package.json"),
+        ));
+        let matcher = ImmutableMatcher::new(&cfg, &root_proj).unwrap();
+        assert!(
+            matcher.match_protection(&lexical_pkg).is_some(),
+            "lexical junction path must be floor-locked: {lexical_pkg}"
+        );
+
+        // ...and the same physical file behind the junction must NOT be a
+        // bypass: writes through the canonical path stay blocked for both
+        // control files.
+        for control in ["package.json", "cordis.patch.yml"] {
+            let physical = to_forward_slash(&normalize_lexical(
+                &dsh_real.join("profiles").join("p1").join(control),
+            ));
+            if to_forward_slash(&normalize_lexical(&dsh_link)) == physical {
+                continue; // not a junction on this platform
+            }
+            let matcher = ImmutableMatcher::new(&cfg, &root_proj).unwrap();
+            let Some((_pattern, entry)) = matcher.match_protection(&physical) else {
+                panic!("physical path {physical} must not bypass the DSH floor");
+            };
+            assert_eq!(entry.tier, ResolvedTier::Locked, "{physical}");
+            let payload = make_payload(
+                "Write",
+                serde_json::json!({ "file_path": &physical, "content": "{ \"dsh\": {} }" }),
+            );
+            assert!(
+                evaluate_pre_tool(&cfg, &root_proj, &payload)
+                    .unwrap()
+                    .is_block(),
+                "physical-path write to {physical} must be blocked"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allow_paths_cannot_exempt_protected_targets_through_links() {
+        // A symlink/junction alias under an allow_paths glob must not exempt a
+        // write whose PHYSICAL target is protected (floor or explicit rule).
+        // Normal writes inside the allow scope stay exempt.
+        let _guard = POLICY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_test_dir("link_bypass");
+        let project = root.join("project");
+        fs::create_dir_all(project.join(".claude")).expect("project .claude");
+        fs::create_dir_all(project.join("data").join("cache")).expect("data/cache");
+        fs::write(project.join(".claude").join("settings.json"), "{}").expect("settings.json");
+        fs::create_dir_all(project.join("eval")).expect("eval");
+        fs::write(project.join("eval").join("metrics.py"), "x = 1\n").expect("eval file");
+
+        // Alias: data/cache/claude-link -> <project>/.claude (directory link).
+        #[cfg(windows)]
+        {
+            create_test_junction(
+                &project.join("data").join("cache").join("claude-link"),
+                &project.join(".claude"),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(
+                project.join(".claude"),
+                project.join("data").join("cache").join("claude-link"),
+            )
+            .expect("symlink");
+        }
+
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.general.audit_log = false;
+        // allow_paths covers the alias location (like the agent memory globs
+        // cover ~/.gemini/config/memory/**).
+        cfg.immutable.allow_paths.push("data/cache/**".to_string());
+        // Research-style protection on eval/** via an explicit rule.
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec!["eval/**".to_string()],
+            tier: Tier::Locked,
             allow_single_grant: None,
             allow_agent_self_grant: false,
             note: None,
         });
-        let root = test_root();
-        let payload = make_payload(
-            "Write",
-            serde_json::json!({ "file_path": ".claude/settings.json", "content": "x" }),
-        );
-        let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
-        if let HookDecision::Block(reason) = decision {
-            assert!(reason.contains("confirm"), "reason={reason}");
-            assert!(!reason.contains("[immutable].paths"), "reason={reason}");
-        } else {
-            panic!("expected block");
-        }
 
-        // Sibling files without an explicit rule stay locked via the default template.
-        let sibling = make_payload(
-            "Write",
-            serde_json::json!({ "file_path": ".claude/hooks.json", "content": "x" }),
-        );
-        let decision = evaluate_pre_tool(&cfg, &root, &sibling).unwrap();
-        if let HookDecision::Block(reason) = decision {
-            assert!(reason.contains("locked"), "reason={reason}");
-        } else {
-            panic!("expected block for sibling");
-        }
+        let alias_dir = project.join("data").join("cache").join("claude-link");
 
-        let _ = std::fs::remove_dir_all(&tmp);
+        // 1. Direct floor write stays blocked.
+        let direct = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": ".claude/settings.json",
+                "content": "{ \"enabledPlugins\": {} }"
+            }),
+        );
+        assert!(evaluate_pre_tool(&cfg, &project, &direct)
+            .unwrap()
+            .is_block());
+
+        // 2. Alias write to the SAME physical file must be blocked too.
+        let alias = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": alias_dir.join("settings.json"),
+                "content": "{ \"enabledPlugins\": {} }"
+            }),
+        );
+        assert!(
+            evaluate_pre_tool(&cfg, &project, &alias)
+                .unwrap()
+                .is_block(),
+            "allow_paths must not exempt a floor target reached through a link alias"
+        );
+
+        // 3. New file through the alias (target does not exist yet): the alias
+        //    directory itself resolves, so the floor still applies.
+        let alias_new = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": alias_dir.join("settings.local.json"),
+                "content": "{}"
+            }),
+        );
+        assert!(
+            evaluate_pre_tool(&cfg, &project, &alias_new)
+                .unwrap()
+                .is_block(),
+            "new files under a link alias must not dodge the floor"
+        );
+
+        // 4. Alias into an explicit protected RULE (eval/**) must be blocked too.
+        let eval_alias = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": alias_dir.join("../eval-link/metrics.py"),
+                "content": "x"
+            }),
+        );
+        // Create the eval link next to the claude link.
+        #[cfg(windows)]
+        {
+            create_test_junction(
+                &project.join("data").join("cache").join("eval-link"),
+                &project.join("eval"),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            std::os::unix::fs::symlink(
+                project.join("eval"),
+                project.join("data").join("cache").join("eval-link"),
+            )
+            .expect("symlink eval");
+        }
+        let eval_alias_real = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": project.join("data").join("cache").join("eval-link").join("metrics.py"),
+                "content": "x = 2\n"
+            }),
+        );
+        // Both the relative-looking traversal form and the absolute physical
+        // form must be blocked independently (no `||` weakening).
+        assert!(
+            evaluate_pre_tool(&cfg, &project, &eval_alias)
+                .unwrap()
+                .is_block(),
+            "an eval alias written with a `..` segment must not bypass protection"
+        );
+        assert!(
+            evaluate_pre_tool(&cfg, &project, &eval_alias_real)
+                .unwrap()
+                .is_block(),
+            "an eval alias written by its physical path must not bypass protection"
+        );
+
+        // 5. Normal writes inside the allow scope remain exempt.
+        let normal = make_payload(
+            "Write",
+            serde_json::json!({
+                "file_path": "data/cache/notes.md",
+                "content": "x"
+            }),
+        );
+        assert_eq!(
+            evaluate_pre_tool(&cfg, &project, &normal).unwrap(),
+            HookDecision::Allow
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1829,6 +2591,8 @@ mod tests {
     #[test]
     fn disabled_grant_mode_seals_locked_paths() {
         let (mut cfg, tmp) = tier_test_config();
+        let research = research_config();
+        cfg.protection.rules = research.protection.rules;
         cfg.protection.locked_grant_mode = crate::config::LockedGrantMode::Disabled;
         let root = test_root();
         let payload = make_payload(

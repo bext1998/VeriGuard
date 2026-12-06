@@ -26,6 +26,18 @@ Two settings broaden that scope to every session in the profile: a non-empty `pr
 
 Exit code `2` is a deterministic block. A `[VeriGuard FAIL-CLOSED]` exit 2 is an internal failure, not a policy block: pre-tool still denies while `failClosed` is true, the post-edit linter reports it as a warning, and the auditor reports that it could not run instead of claiming the work was rejected. Any other non-zero exit, an unreadable binary, or a timeout is handled the same way. The post-edit linter cannot undo an edit that already happened, so its infrastructure failures are tool-result warnings rather than failures.
 
+When you cancel a turn (or the Host disposes of a tool call), the Host terminates the running `veriguard` child — on Windows that is an ordinary exit code `1` — and the subprocess seam resolves normally. The bridge re-checks the caller's signal after the process settles, so a cancelled run is reported as *cancelled*: the tool call is cancelled instead of denied, and `audit-intent` neither steers nor records an audit error. Only a genuine timeout keeps the failure path.
+
+### Audit timeouts (two layers)
+
+`audit-intent` has two bounds. Inside the binary, `cross_auditor.timeout_secs` in `veriguard.toml` bounds the judge HTTP request. Outside it, the plugin kills the whole `audit-intent` process; if that outer bound were shorter, the plugin would kill a judge request VeriGuard still considered in flight. The plugin setting is therefore only a floor: before auditing, the bridge reads the loaded configuration with `veriguard status --json` and runs the audit with
+
+```text
+max(auditTimeoutMs, cross_auditor.timeout_secs * 1000 + 30000)
+```
+
+so `timeout_secs = 360` with the `dsh-TUI` profile's `auditTimeoutMs: 240000` gives an outer bound of `390000 ms`. The probe result is cached per config file plus its modification time, so a turn does not re-read it, and a failed probe falls back to `auditTimeoutMs` with a warning in the Host log — a shorter bound means the audit may time out and fail closed, never that the turn is allowed. Only an enabled auditor extends the bound. `veriguard status --json` exposes the same configured values as `cross_auditor: { enabled, timeout_secs }`, and `veriguard_status` shows the effective value and where it came from.
+
 The bridge passes the discovered project config file with `--config` when it exists, so a custom `projectConfigFile` name changes the policy VeriGuard loads, not just the file the bridge looks for.
 
 ## Configuration
@@ -48,7 +60,7 @@ The Loader row accepts these fields. Every field is optional; the defaults below
 | `sessionInitTimeoutMs` | `15000` | `session-init` bound. |
 | `preToolTimeoutMs` | `15000` | `pre-tool` and status-call bound. |
 | `postToolTimeoutMs` | `15000` | `post-tool` bound. |
-| `auditTimeoutMs` | `60000` | `audit-intent` bound; leave room for the auditor's HTTP timeout. |
+| `auditTimeoutMs` | `60000` | `audit-intent` bound *floor*; raised to `cross_auditor.timeout_secs` from `veriguard.toml` plus 30 s of headroom when that is longer. See **Audit timeouts (two layers)**. |
 | `maxOutputBytes` | `65536` | Per-stream collected output cap. |
 
 Example override in the profile's `cordis.patch.yml`:
@@ -63,7 +75,7 @@ Example override in the profile's `cordis.patch.yml`:
 
 ## Status tool
 
-`veriguard_status` reports whether the current workspace is guarded, whether the binary runs (`healthy`), which config file exists, recent pre-edit vault snapshots, and the last audit outcome for this session. It is read-only and stays callable when the guard is failing. Pass `limit` (1–50) to control the snapshot list.
+`veriguard_status` reports whether the current workspace is guarded, whether the binary runs (`healthy`), which config file exists, the effective `audit-intent` timeout and its source (plugin floor or `veriguard.toml`), recent pre-edit vault snapshots, and the last audit outcome for this session. It is read-only and stays callable when the guard is failing. Pass `limit` (1–50) to control the snapshot list.
 
 When the workspace is inactive, the reason names the next step: add a `veriguard.toml`, disable a pinned `projectRoot`, or check the plugin configuration. When the binary cannot run, `healthy` is false and the reason carries the resolver error; vault data is omitted rather than mislabeled as an error.
 
@@ -128,5 +140,5 @@ or use **Plugins → Add plugin** in the Web GUI and select this directory. The 
 - **No reimplementation of policy.** Immutable globs, shell parsing, vault layout, ML rules, and auditor prompts remain in Rust. The bridge supplies session facts, resolves relative paths the way DSH does, and routes decisions. The one supplement, a PowerShell write-cmdlet target extractor, still asks VeriGuard's `pre-tool` policy before denying.
 - **Weakest sufficient seams.** `tools/pre-execute` is used instead of a global guard because it can await the binary and report a specific reason; `agent/turn-stopping` steering is the documented way to object to a closing turn.
 - **Exit 2 is not one thing.** A `[VeriGuard BLOCK]` abort is a policy denial; a `[VeriGuard FAIL-CLOSED]` abort is an infrastructure failure. Pre-tool denies the latter while `failClosed` is true, post-lint reports it as a warning, and the auditor says it could not run rather than claiming the work was rejected.
-- **Bounded concurrency.** Every invocation listens to the tool/turn signal, has its own timeout, and terminates the process it started. Lossy collected output becomes a warning instead of silently looking like an allow.
+- **Bounded concurrency.** Every invocation listens to the tool/turn signal, has its own timeout, and terminates the process it started. Lossy collected output becomes a warning instead of silently looking like an allow. A child the Host killed because the caller was cancelled is classified as cancelled, so a cancellation never becomes a policy decision in either direction.
 - **No restore tool.** Vault restore is destructive and remains a human CLI action. `veriguard_status` exposes activation, binary health, vault snapshots, and the last audit outcome read-only.

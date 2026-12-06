@@ -11,17 +11,19 @@
  * @module @local/veriguard-dsh
  */
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
 import { Config, DEFAULTS, normalizeConfig } from './lib/config.js'
 import {
   absolutizeToolInput,
   buildHookPayload,
+  effectiveAuditTimeout,
   extractPowerShellWriteTargets,
   findProjectRoot,
   isLikelyMutatingTool,
   lastTexts,
   parseDecision,
+  readCrossAuditor,
   runVeriguard,
   sessionWorkingDirectory,
   veriguardArgs,
@@ -61,6 +63,12 @@ const AUDIT_PREFIX = [
   'Correct the underlying work or report the verified failure honestly; do not repeat the same summary.',
   '',
 ].join('\n')
+
+/** Collected-output cap for the `status --json` probe; its payload lists grants. */
+const STATUS_JSON_MAX_BYTES = 131_072
+
+/** How long a failed `status --json` probe stays cached before it is retried. */
+const AUDIT_TIMEOUT_RETRY_MS = 30_000
 
 /**
  * Build a Harness user message owned by this plugin.
@@ -118,6 +126,7 @@ export function apply(ctx, rawConfig) {
   const initializedSessions = new Set()
   const auditTurns = new Map()
   const lastAudits = new Map()
+  const auditTimeouts = new Map()
 
   /**
    * Log without letting a logging failure change a guard decision.
@@ -183,6 +192,65 @@ export function apply(ctx, rawConfig) {
       return { kind: 'warn', message: 'VeriGuard output exceeded maxOutputBytes; the full stream stayed in the Host log.' }
     }
     return decision
+  }
+
+  /**
+   * Resolve the audit-intent bound that actually applies to one project. The
+   * plugin `auditTimeoutMs` is a floor: when `veriguard.toml` enables the cross
+   * auditor with a longer judge timeout, the outer bound must not kill the judge
+   * request the binary still considers in-flight. Results are cached per config
+   * file and its modification time; a failed probe keeps the floor (never an
+   * allow) and is retried after a short backoff.
+   * @param {{ root: string, configFile: string }} project - active project.
+   * @param {AbortSignal | undefined} signal - caller cancellation.
+   * @returns {Promise<{ timeoutMs: number, source: string }>}
+   */
+  async function auditTimeoutFor(project, signal) {
+    const floor = () => effectiveAuditTimeout(config.auditTimeoutMs, { ok: false, enabled: false })
+    let mtimeMs
+    try {
+      mtimeMs = statSync(project.configFile).mtimeMs
+    } catch {
+      // No config file: VeriGuard's compiled defaults decide, and the plugin
+      // cannot know the judge timeout, so the floor stays in charge.
+      return floor()
+    }
+    const cached = auditTimeouts.get(project.configFile)
+    const fresh = cached !== undefined
+      && cached.mtimeMs === mtimeMs
+      && (cached.retryAt === undefined || cached.retryAt > Date.now())
+    if (fresh) return { timeoutMs: cached.timeoutMs, source: cached.source }
+
+    const run = await runVeriguard({
+      subprocess: ctx.subprocess,
+      binary: config.binary,
+      args: veriguardArgs(
+        project.root,
+        'status',
+        ['--json'],
+        existsSync(project.configFile) ? project.configFile : undefined,
+      ),
+      cwd: project.root,
+      stdin: '',
+      timeoutMs: config.preToolTimeoutMs,
+      maxOutputBytes: Math.max(config.maxOutputBytes, STATUS_JSON_MAX_BYTES),
+      signal,
+    })
+    if (run.aborted) {
+      // The caller is going away; do not cache a probe that never completed.
+      return floor()
+    }
+    const declared = run.error === undefined && run.exitCode === 0 && !run.lossy
+      ? readCrossAuditor(run.stdout)
+      : { ok: false, enabled: false }
+    const resolved = effectiveAuditTimeout(config.auditTimeoutMs, declared)
+    if (!declared.ok) {
+      log('warn', `could not read cross_auditor from ${project.configFile}: ${runErrorText(run)}; keeping the plugin auditTimeoutMs bound of ${resolved.timeoutMs} ms`)
+      auditTimeouts.set(project.configFile, { mtimeMs, ...resolved, retryAt: Date.now() + AUDIT_TIMEOUT_RETRY_MS })
+      return resolved
+    }
+    auditTimeouts.set(project.configFile, { mtimeMs, ...resolved })
+    return resolved
   }
 
   /**
@@ -359,7 +427,10 @@ export function apply(ctx, rawConfig) {
       assistantMessage: texts.assistant,
       prompt: texts.prompt,
     })
-    const run = await runHook('audit-intent', payload, project, config.auditTimeoutMs, signal)
+    const auditTimeout = await auditTimeoutFor(project, signal)
+    if (signal?.aborted === true) return
+    log('info', `audit-intent bound for ${project.root}: ${auditTimeout.timeoutMs} ms (${auditTimeout.source})`)
+    const run = await runHook('audit-intent', payload, project, auditTimeout.timeoutMs, signal)
     if (run.aborted) return
     const decision = decisionOf(run)
     if (decision.kind === 'allow') {
@@ -413,7 +484,7 @@ export function apply(ctx, rawConfig) {
 
   const statusTool = {
     name: 'veriguard_status',
-    description: 'Report whether VeriGuard guards this workspace, whether the binary runs, which config file exists, recent pre-edit vault snapshots, and the last audit outcome. Read-only; callable while the guard is failing.',
+    description: 'Report whether VeriGuard guards this workspace, whether the binary runs, which config file exists, the effective audit-intent timeout and where it comes from, recent pre-edit vault snapshots, and the last audit outcome. Read-only; callable while the guard is failing.',
     parameters: {
       type: 'object',
       properties: {
@@ -435,6 +506,8 @@ export function apply(ctx, rawConfig) {
           configExists: { type: 'boolean' },
           binary: { type: 'string' },
           version: { type: 'string' },
+          auditTimeoutMs: { type: 'integer' },
+          auditTimeoutSource: { type: 'string' },
           reason: { type: 'string' },
           vaultLog: { type: 'string' },
           lastAudit: { type: 'string' },
@@ -453,6 +526,9 @@ export function apply(ctx, rawConfig) {
         }
         if (value.reason) lines.push(`Reason: ${value.reason}`)
         lines.push(`Binary: ${value.binary}${value.version ? ` (${value.version})` : ''}`)
+        if (value.auditTimeoutMs !== undefined) {
+          lines.push(`Audit-intent timeout: ${value.auditTimeoutMs} ms (${value.auditTimeoutSource ?? 'unknown source'})`)
+        }
         if (value.lastAudit) {
           lines.push(`Last audit: ${value.lastAudit}`)
           if (value.lastAuditDetail) lines.push(value.lastAuditDetail)
@@ -534,6 +610,7 @@ export function apply(ctx, rawConfig) {
       })
       const vaultWorked = vaultRun.error === undefined && vaultRun.exitCode === 0
       const vaultLog = vaultWorked ? vaultRun.stdout.trim() : undefined
+      const auditTimeout = await auditTimeoutFor(project, exec.signal)
       let reason
       const healthy = version !== undefined && vaultWorked
       if (!configExists) {
@@ -553,6 +630,8 @@ export function apply(ctx, rawConfig) {
         binary: config.binary,
       }
       if (version !== undefined) value.version = version
+      value.auditTimeoutMs = auditTimeout.timeoutMs
+      value.auditTimeoutSource = auditTimeout.source
       if (reason !== undefined) value.reason = reason
       if (vaultLog !== undefined && vaultLog !== '') value.vaultLog = vaultLog
       if (lastAudit !== undefined) value.lastAudit = lastAudit

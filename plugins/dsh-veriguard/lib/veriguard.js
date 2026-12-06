@@ -52,6 +52,13 @@ const SHELL_TOOLS = new Set(['pwsh', 'bash', 'shell', 'terminal', 'run_command',
 const WRITE_VERBS = /write|edit|patch|delete|remove|create|save|append|overwrite|modify|update_file|replace|move|rename/
 const WRITE_INPUT_KEYS = ['content', 'contents', 'new_string', 'old_string', 'new_str', 'old_str', 'patch', 'diff', 'edits', 'file_text', 'new_content', 'code_content']
 
+/**
+ * Extra milliseconds the bridge keeps above the judge timeout declared in
+ * `veriguard.toml`, so the outer bound never kills a judge request that the
+ * binary still considers in-flight.
+ */
+export const AUDIT_TIMEOUT_HEADROOM_MS = 30_000
+
 /** Tool argument keys whose string value is a filesystem path. */
 const PATH_ARG_KEYS = new Set([
   'file_path',
@@ -315,6 +322,59 @@ export function stripMarkers(text) {
 }
 
 /**
+ * Resolve the cross auditor's declared judge timeout from a
+ * `veriguard status --json` payload. `ok` is false when the payload cannot be
+ * trusted, in which case the caller must keep its own bound.
+ * @param {string} stdout - `status --json` output.
+ * @returns {{ ok: boolean, enabled: boolean, timeoutSecs?: number }} declared judge timeout.
+ */
+export function readCrossAuditor(stdout) {
+  let parsed
+  try {
+    parsed = JSON.parse(stdout)
+  } catch {
+    return { ok: false, enabled: false }
+  }
+  const auditor = parsed?.cross_auditor
+  if (auditor === null || typeof auditor !== 'object' || Array.isArray(auditor)) {
+    return { ok: false, enabled: false }
+  }
+  if (auditor.enabled !== true) return { ok: true, enabled: false }
+  const secs = auditor.timeout_secs
+  if (typeof secs !== 'number' || !Number.isFinite(secs) || secs <= 0) return { ok: false, enabled: true }
+  return { ok: true, enabled: true, timeoutSecs: Math.min(Math.max(Math.floor(secs), 1), 3_600) }
+}
+
+/**
+ * Compute the outer bound for one `audit-intent` run. The plugin setting is a
+ * floor: an enabled auditor's configured judge timeout, plus headroom, wins when
+ * it is larger. A status lookup that cannot be read keeps the floor; it never
+ * turns into an allow.
+ * @param {number} pluginFloorMs - the configured `auditTimeoutMs`.
+ * @param {{ ok: boolean, enabled: boolean, timeoutSecs?: number }} auditor - declared judge timeout.
+ * @returns {{ timeoutMs: number, source: string }} effective bound and why.
+ */
+export function effectiveAuditTimeout(pluginFloorMs, auditor) {
+  if (auditor.ok && auditor.enabled && typeof auditor.timeoutSecs === 'number') {
+    const derived = auditor.timeoutSecs * 1_000 + AUDIT_TIMEOUT_HEADROOM_MS
+    if (derived > pluginFloorMs) {
+      return {
+        timeoutMs: derived,
+        source: `veriguard.toml cross_auditor.timeout_secs=${String(auditor.timeoutSecs)}s + ${String(AUDIT_TIMEOUT_HEADROOM_MS)} ms headroom`,
+      }
+    }
+    return {
+      timeoutMs: pluginFloorMs,
+      source: `plugin auditTimeoutMs (covers veriguard.toml cross_auditor.timeout_secs=${String(auditor.timeoutSecs)}s)`,
+    }
+  }
+  if (!auditor.ok) {
+    return { timeoutMs: pluginFloorMs, source: 'plugin auditTimeoutMs (could not read veriguard.toml)' }
+  }
+  return { timeoutMs: pluginFloorMs, source: 'plugin auditTimeoutMs (cross auditor disabled in veriguard.toml)' }
+}
+
+/**
  * Interpret one VeriGuard exit code.
  * @param {number | null} exitCode - process exit code.
  * @param {string} stderr - collected stderr.
@@ -463,6 +523,15 @@ export async function runVeriguard(request) {
     result.stdout = stdout.text
     result.stderr = stderr.text
     result.lossy = stdout.lossy || stderr.lossy
+    // The Host kills the child when the caller's turn is cancelled and does not
+    // reject `done`; on Windows that surfaces as exit code 1. A cancelled run is
+    // neither a policy verdict nor an ordinary failure, so classify it here.
+    if (result.timedOut) {
+      result.error = `VeriGuard did not finish within ${request.timeoutMs} ms`
+    } else if (request.signal?.aborted === true || controller.signal.aborted) {
+      result.aborted = true
+      result.error = 'the tool call was cancelled'
+    }
   } catch (error) {
     const stdout = readCollected(handle, 'stdout')
     const stderr = readCollected(handle, 'stderr')

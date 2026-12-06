@@ -1,5 +1,5 @@
 {
-  "description": "VeriGuard v0.0.3 lifecycle hooks for Claude Code (fail-closed exit code 2)",
+  "description": "VeriGuard v0.0.4 lifecycle hooks for Claude Code (fail-closed exit code 2)",
   "hooks": {
     "SessionStart": [
       {
@@ -44,7 +44,7 @@
           {
             "type": "command",
             "command": "veriguard audit-intent",
-            "timeout": 60
+            "timeout": 630
           }
         ]
       }

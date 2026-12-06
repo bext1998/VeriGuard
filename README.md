@@ -14,12 +14,14 @@ VeriGuard enforces four layered defense modules across the agent lifecycle:
 | --- | --- | --- | --- |
 | `SessionStart` | `veriguard session-init` | Session & Vault | Initializes session audit log directory and baseline vault state. |
 | `PreToolUse` | `veriguard pre-tool` | **Module A** (`policy`, `bash_guard`) + **Module B** (`vault`) | Blocks direct/indirect edits to immutable paths (`eval/**`, `tests/**`, `veriguard.toml`, `~/.claude/**`, `~/.codex/**`, etc.), blocks destructive `git` commands and inline-interpreter bypasses (`python -c`, `sed -i`, shell redirects) via `tree-sitter-bash`, and snapshots mutable files into the local Vault before every write. |
-| `PostToolUse` | `veriguard post-ml-lint` | **Module C** (`ml_linter`) | Parses edited `.py` files with `tree-sitter-python` to detect covert `.detach()`, dataset slicing (`Subset(..., range(N))`), heavy inner-loop ops, and bare `except:` blocks; emits warnings to `stderr` and writes structured findings to the session audit log. |
+| `PostToolUse` | `veriguard post-tool` (alias: `post-ml-lint`) | **Module C** (`ml_linter`) + `grants` + `baseline` | Parses edited `.py` files with `tree-sitter-python` to detect covert `.detach()`, dataset slicing (`Subset(..., range(N))`), heavy inner-loop ops, and bare `except:` blocks; emits warnings to `stderr` and writes structured findings to the session audit log. Also closes out single-shot grants for the approved action and commits the approved baseline. `post-ml-lint` is the backward-compatible alias that only runs the linter. |
 | `Stop` | `veriguard audit-intent` | **Module D** (`auditor`) | Sends `RESEARCH_CONTRACT.md`, the working-tree diff (tracked changes **and** untracked new files, with a reserved budget and a non-truncatable manifest), ML linter findings, and the agent's final summary to an independent LLM judge (`google`, `openai`, `anthropic`, or `openai_compatible`). In-project untracked API-key files are redacted; git/metadata failures fail closed. Blocks with exit code `2` on contract drift or gaslighting. |
+
+Host hook timeouts are enforced by the host and are **not** a safety boundary: on Claude Code, Codex CLI and Antigravity a hook the host kills for exceeding its timeout does not block anything. The shipped manifests therefore give `Stop` a **630 s** timeout (the 600 s maximum `[cross_auditor] timeout_secs`, plus 30 s of headroom) so the configured judge timeout is the only effective bound, and keep `session-init`/`pre-tool`/`post-tool` at 15 s for latency. See SPEC.md §10.
 
 ### Exit Code Contract
 
-- **`0` (Allow / Warn)**: Action permitted (warnings from `post-ml-lint` are emitted on `stderr` without blocking).
+- **`0` (Allow / Warn)**: Action permitted (warnings from `post-tool` are emitted on `stderr` without blocking).
 - **`2` (Deterministic Block)**: Action rejected; diagnostic reason and remediation are injected into the agent's context via `stderr`. Also triggered on any internal error/panic when `fail_closed = true`.
 
 ---
@@ -28,18 +30,69 @@ VeriGuard enforces four layered defense modules across the agent lifecycle:
 
 ### Prerequisites
 
-- Rust toolchain (`rustc` & `cargo`, edition 2021)
+- **Nothing for the release installers** — they download a prebuilt binary for your platform and verify its SHA-256 before running anything.
+- Rust toolchain (`rustc` & `cargo`, edition 2021) only if you build from source (`--from-source` / `-FromSource`).
+- Node.js + npm when installing the DeepSeek Harness bundle (it is packaged with `npm pack`).
+- The agent CLIs you want wired up (`claude`, `codex`, `agy`, `dsh`). Missing CLIs are reported and skipped, never fatal.
 
-### macOS / Linux
+### One-line install
+
+macOS / Linux (Git Bash on Windows also works):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bext1998/VeriGuard/master/scripts/install.sh | sh
+```
+
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/bext1998/VeriGuard/master/scripts/install.ps1 | iex
+```
+
+The same scripts are published as release assets once a release carries them
+(`https://github.com/bext1998/VeriGuard/releases/latest/download/install.sh` /
+`install.ps1`); the raw-branch URLs above always resolve. To pass options through a pipe:
+
+```bash
+curl -fsSL .../install.sh | sh -s -- --platform claude --init-project ~/work/proj
+```
+
+```powershell
+irm .../install.ps1 -OutFile install.ps1; .\install.ps1 -Platform dsh -DshProfile dsh-tui
+```
+
+### macOS / Linux (checked-out repo)
 
 ```bash
 ./scripts/install.sh --platform all --init-project /path/to/your/project
 ```
 
-Options:
-- `--platform <all|claude|codex|none>`: Register this repo as a local marketplace and install `veriguard@veriguard` for Claude Code (`claude plugin`), OpenAI Codex CLI (`codex plugin`), both, or binary only.
-- `--install-dir <dir>`: Binary destination (default: `~/.local/bin`).
-- `--init-project <dir>`: Copies `configs/veriguard.example.toml` -> `veriguard.toml` and `configs/CONTRACT.example.md` -> `RESEARCH_CONTRACT.md`.
+### Windows (PowerShell, checked-out repo)
+
+```powershell
+.\scripts\install.ps1 -Platform all -InitProject C:\path\to\your\project
+```
+
+Both installers have the same three modes and the same option surface (`sh` flags / PowerShell parameters):
+
+> **Mode selection note**: a piped one-liner (`curl … | sh`, `irm … | iex`) always runs in download mode — the shell has no script file on disk, so auto-detection cannot fire. Running `./scripts/install.sh` / `.\scripts\install.ps1` from a repo checkout auto-selects **source mode** (cargo build), and running the copy bundled in an extracted release archive auto-selects **package mode**. Use `--from-source` / `-FromSource` to force building.
+
+| Option | Meaning |
+| --- | --- |
+| mode: default **download** | Fetches `veriguard-<ver>-<target>.<tar.gz\|zip>` from GitHub Releases and **aborts unless the SHA-256 matches the release `SHA256SUMS.txt`**. |
+| `--from-source` / `-FromSource` | `cargo build --release` from a checkout, then install `target/release/veriguard(.exe)`. |
+| package mode (automatic) | If the script sits next to a `veriguard(.exe)` binary, that binary is used — no network, no cargo. |
+| `--platform <all\|claude\|codex\|antigravity\|dsh\|none>` / `-Platform` | Which agent integration to wire up. The binary is installed for every platform; `none` only skips the agent integrations. |
+| `--install-dir DIR` / `-InstallDir` | Binary destination (default `~/.local/bin`, `%USERPROFILE%\.local\bin`). Added to `PATH` automatically; `-NoPathUpdate` keeps `PATH` untouched. |
+| `--version v0.0.4` / `-Version` | Pin the release (default: latest). |
+| `--skip-build` / `-SkipBuild` | With source mode: reuse an existing `target/release` binary. |
+| `--init-project DIR` / `-InitProject` | Copies `configs/veriguard.example.toml` -> `veriguard.toml` and `configs/CONTRACT.example.md` -> `RESEARCH_CONTRACT.md` (existing files are kept). |
+| `--dsh-profile NAME` (repeatable) / `-DshProfile a,b` | DSH profile(s) to install into. Empty = the default profile `dsh-tui`. Profiles are **never created** for you; a missing one aborts with the list of existing profiles. |
+| `--dsh-home DIR` / `-DshHome` | Non-default DSH home. |
+
+Agent registration is done with each host's own plugin commands: `claude plugin marketplace add <bundle-dir>` + `claude plugin install veriguard@veriguard`, `codex plugin marketplace add` + `codex plugin add veriguard@veriguard`, and copying `plugins/agy-veriguard/*.json` into `~/.gemini/config/plugins/veriguard` for Antigravity. DeepSeek Harness is installed with `dsh plugin --profile <profile> add file:veriguard-dsh-<ver>.tgz`, then verified by reading the profile's `package.json` (dependency **and** enabled bundle). The installers (scripts and wizard) **never write `cordis.patch.yml`**: verified live against the real `dsh` CLI, `dsh plugin add` leaves that file untouched, the bundle's own patch file adds the `veriguard-dsh` entry at load time (`dsh --profile <p> --dump-config` shows it), and a user patch with a `config:` block overrides the defaults. Profile names are a single path component of `A-Za-z0-9._-`; the scripts and the wizard reject anything else before any profile path is built or any file is copied. The wizard never splices arguments through `cmd /C` (it spawns the resolved `npm.cmd`/`dsh.cmd` directly), and every profile keeps a persistent copy of the bundle tarball under its `vendor/` directory, so the recorded `file:` dependency survives temp cleanup. CLI lookup uses only the directories on `PATH` (standard PATH-precedence contract; the current directory is never searched). On Windows only `npm.cmd`/`dsh.cmd` and `.exe` forms are supported — a `.ps1`-only CLI is reported as an explicit error, not executed.
+
+Release assets: `veriguard-<ver>-<target>.tar.gz` / `.zip` (binary + setup wizard + configs + README + installer), `veriguard-agent-plugins-<ver>.tgz` (`.claude-plugin/marketplace.json` + `plugins/veriguard` + `plugins/agy-veriguard`), `veriguard-dsh-<ver>.tgz` (DSH bundle), `install.sh`, `install.ps1`, `SHA256SUMS.txt` (+ `.sha256`). Releases that predate the plugin bundles are detected: `--platform all` warns and continues, an explicitly requested platform aborts instead of installing nothing silently.
 
 ### Windows — One-Click GUI Setup (`veriguard-setup.exe`, Recommended for Beginners)
 
@@ -49,7 +102,7 @@ Build the self-contained Windows setup wizard (embeds `veriguard.exe` so end use
 .\scripts\build-installer.ps1
 ```
 
-Double-click [`target\release\veriguard-setup.exe`](target/release/veriguard-setup.exe) to open the local setup wizard without a console window. It silently installs `veriguard.exe`, adds it to User `PATH`, registers Claude Code / Codex CLI plugins, scaffolds `veriguard.toml` + `RESEARCH_CONTRACT.md` for a chosen project folder, and launches `veriguard ui` to configure the auditor model API.
+Double-click [`target\release\veriguard-setup.exe`](target/release/veriguard-setup.exe) to open the local setup wizard without a console window. It silently installs `veriguard.exe`, adds it to User `PATH`, registers Claude Code / Codex CLI plugins, packs the embedded DeepSeek Harness bundle and installs it into existing `dsh` profiles (`dsh plugin --profile <p> add file:…`, default profile `dsh-tui`; the wizard never writes `cordis.patch.yml`), scaffolds `veriguard.toml` + `RESEARCH_CONTRACT.md` for a chosen project folder, and launches `veriguard ui` to configure the auditor model API. Each agent step is independent: a missing `claude` / `codex` / `dsh` CLI marks that step *skipped*, and a DSH profile that fails to install marks the step *failed* with the failing profile names — neither ever rolls back the binary install.
 
 > **Windows SmartScreen note**: When distributing an unsigned `.exe` via GitHub Releases, Windows may show *"Windows protected your PC"* on first launch; click **More info → Run anyway**.
 
@@ -63,11 +116,11 @@ Installs `veriguard.exe` to `%USERPROFILE%\.local\bin`, adds it to User `PATH`, 
 
 ### DeepSeek Harness & `dsh-TUI`
 
-[`plugins/dsh-veriguard`](plugins/dsh-veriguard) is a self-contained DeepSeek Harness bundle. It maps the same lifecycle modules onto Harness seams: `session-init` on agent creation, `pre-tool` before mutating tool calls, `post-ml-lint` after Python edits, and `audit-intent` when a turn is about to close. It also registers a read-only `veriguard_status` tool and a policy prompt section.
+[`plugins/dsh-veriguard`](plugins/dsh-veriguard) is a self-contained DeepSeek Harness bundle. It maps the same lifecycle modules onto Harness seams: `session-init` on agent creation, `pre-tool` before mutating tool calls, `post-tool` after edits, and `audit-intent` when a turn is about to close. It also registers a read-only `veriguard_status` tool and a policy prompt section.
 
 Because the bridge hooks into the DeepSeek Harness Host (Cordis) lifecycle layer, it works both in the DeepSeek Harness Web GUI and in the full-screen terminal plugin **[dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)**.
 
-Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
+Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. The bridge treats its own `auditTimeoutMs` as a floor and runs `audit-intent` with `max(auditTimeoutMs, cross_auditor.timeout_secs + 30 s)`, so a longer judge timeout in `veriguard.toml` is not cut short by the plugin. See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
 
 ### Agent skill pack & machine-readable CLI
 
@@ -145,6 +198,24 @@ vault lock, and only then collects unreferenced CAS objects older than one hour.
 You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
 
 ---
+
+## Generic Defaults & the ml-research Preset (v0.0.4+)
+
+Generic projects start with **no implicit hard locks**. Everything not covered by a rule falls back to `[protection].default_tier` (default `none`) — no blocking, but every write still gets a pre-edit vault snapshot you can restore. Two rule sets always apply on top:
+
+- **Mandatory floor (locked, cannot be lowered):** `veriguard.toml`, `~/.claude/**`, `~/.codex/**`, `~/.gemini/config/**`, project `.claude/settings.json` / `.claude/settings.local.json`, `.codex/hooks.json`, `.codex/config.toml` (repo-level plugin enable/disable), `.git/hooks/**`, the active DSH home's `profiles/*/package.json` AND `profiles/*/cordis.patch.yml` (the two DSH control files — the patch file can set `enabled: false` or repoint `binary`; `DSH_HOME`-aware, profiles only), and the approval token (read+write sealed). DSH home and HOME are also matched under their canonicalized spelling, so a junction/symlink home cannot be dodged via the physical path. These are the files that can disable VeriGuard or rewrite cross-project agent instructions. Agent memory folders stay exempt — exemptions are re-checked against the physical path, so a symlink/junction alias under an allow glob pointing at a floor target is not exempt.
+- **Generic confirm defaults (human-approved change required, not a hard lock):** `AGENTS.md`, `CLAUDE.md`, project `.claude/**` and `.codex/**`. An explicit `[[protection.rules]]` entry overrides each pattern.
+  - Accepted limitations: when HOME itself is a junction/symlink, allow-path exemptions may conservatively deny physical-path spellings (fail-closed, never fail-open); the Web UI keeps an explicit `paths = []` intact but cannot switch it back to "omitted" (edit the TOML by hand); on Windows the home directory comes from the system Profile API rather than `$env:HOME`.
+
+Research projects opt in with one command:
+
+```bash
+veriguard scan --preset ml-research
+```
+
+This writes the research rules as **explicit `[[protection.rules]]`** into `veriguard.toml` (`eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**`, `RESEARCH_CONTRACT.md`, `golden/**` → `locked`), so the file remains the single human-readable source of truth and each path can be retuned individually. Already-covered paths keep your existing rules; only the missing research assets are added. The preset is idempotent; combine with `--apply` to also merge the project-tailored scan suggestions (`--preset` alone writes preset rules only).
+
+> **Upgrade note (pre-0.0.4 configs):** projects whose `veriguard.toml` explicitly lists `[immutable].paths` behave exactly as before — including `paths = []`, which opts out of the generic confirm defaults. Projects that omitted `[immutable]` used to implicitly hard-lock `eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**` and the research contract; from v0.0.4 those paths are unprotected by default (vault snapshots still apply). Run `veriguard status` to see every effective rule and its source, and `veriguard scan --preset ml-research` to restore research-style protection.
 
 ## Tiered Protection & Single-Shot Release (v1.1)
 
@@ -240,11 +311,27 @@ veriguard scan --apply  # merge suggestions into veriguard.toml (existing rules 
 
 The setup wizard (`veriguard-setup`) and the Web UI run the same scan: generic templates (`eval/**`, `tests/**`, `benchmarks/**`) are only applied when the target actually exists in the project.
 
-### Status & Audit
+### Installation Diagnostics (`veriguard doctor`)
+
+```bash
+veriguard doctor            # human-readable, read-only
+veriguard doctor --json     # machine-readable
+```
+
+Doctor never writes anything. It reports, with a one-line fix hint per problem:
+
+- The `veriguard` binary found on `PATH` and whether its version matches the running one.
+- Installed VeriGuard plugin versions for Claude Code, Codex CLI and Antigravity (old snapshots are flagged as `WARN`; "not installed" is informational, not an error).
+- Every DSH profile: whether the `@local/veriguard-dsh` dependency is installed **and** enabled, the installed snapshot version, stale `vendor/*.tgz` copies, and snapshots that still call the old `post-ml-lint` seam.
+- The project `veriguard.toml`: found / parseable / effective `cross_auditor.timeout_secs` and whether it fits the host Stop-hook budgets (Claude/Codex/Antigravity 630 s; the DSH bridge extends its own outer timeout automatically).
+
+The exit code stays `0` when problems are found — they are expressed in the output; a non-zero exit means the diagnostics themselves could not run.
+
+## Status & Audit
 
 ```bash
 veriguard status --pending  # tiers, pending grants + copyable approve commands, self-grant counts
-veriguard status --json
+veriguard status --json     # adds approve_token_configured and cross_auditor { enabled, timeout_secs }
 ```
 
 The audit log (JSONL, `<vault>/<project>/audit/audit.jsonl`, disable via `[general] audit_log = false`) records: `blocked`, `grant_requested`, `grant_approved`, `grant_consumed`, `grant_finalized`, `baseline_updated`, `write_logged`, `delegated_skip`, and `protection_updated`.

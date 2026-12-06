@@ -7,7 +7,8 @@ use veriguard::config::Config;
 use veriguard::protocol::{HookDecision, HookPayload};
 use veriguard::ui_server::{self, UiServerOptions};
 use veriguard::{
-    auditlog, auditor, bash_guard, grants, ml_linter, notify, policy, scanner, vault, Result,
+    auditlog, auditor, bash_guard, doctor, grants, ml_linter, notify, policy, scanner, vault,
+    Result,
 };
 
 /// Global fail-closed state. Defaults to `true` before configuration is loaded
@@ -128,6 +129,11 @@ enum Commands {
         /// Merge the suggestions into veriguard.toml (tiered rules only; floor is unaffected)
         #[arg(long)]
         apply: bool,
+        /// Write the preset's explicit rules into veriguard.toml.
+        /// `ml-research` locks eval/**, tests/**, benchmarks/**, data/raw/**,
+        /// RESEARCH_CONTRACT.md and golden/** as visible [[protection.rules]].
+        #[arg(long)]
+        preset: Option<String>,
     },
 
     /// Show protection tiers, delegated guards, pending grants, and recent audit events
@@ -135,6 +141,13 @@ enum Commands {
         /// Include copyable pending-request approve commands
         #[arg(long)]
         pending: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Read-only installation diagnostics (host plugin versions, DSH profiles, project config)
+    Doctor {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -399,6 +412,7 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::Grants { .. } => "grants",
         Commands::Scan { .. } => "scan",
         Commands::Status { .. } => "status",
+        Commands::Doctor { .. } => "doctor",
         Commands::Vault { .. } => "vault",
         Commands::Ui { .. } => "ui",
         Commands::Help { .. } => "help",
@@ -533,8 +547,9 @@ fn help_schema() -> Value {
             command_codes("grants revoke", true, vec![0, 2], "Revoke a grant (TTY/token gate).", vec!["veriguard grants revoke <request_id> --json", "veriguard grants revoke --last --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command_codes("grants wait", true, vec![0, 2, 3], "Wait for a human to approve a request (3 = still pending/timeout).", vec!["veriguard grants wait <request_id> --timeout 120 --json"]),
             command("grants watch", false, false, "Watch pending requests (Ctrl+C to stop).", vec!["veriguard grants watch --interval 2"]),
-            command("scan", false, true, "Suggest tiered protection rules; --apply writes veriguard.toml.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply"]),
+            command("scan", false, true, "Suggest tiered protection rules; --apply merges suggestions; --preset ml-research writes explicit research rules.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply", "veriguard scan --preset ml-research"]),
             command("status", false, true, "Show protection tiers, pending grants, self-grant counts, and the audit tail.", vec!["veriguard status --json", "veriguard status --pending"]),
+            command("doctor", false, true, "Read-only installation diagnostics: PATH binary, host plugin versions (Claude/Codex/Antigravity/DSH), DSH profile snapshots, and project config compatibility. Problems are reported in the output (exit 0).", vec!["veriguard doctor", "veriguard doctor --json"]),
             command("vault log", false, true, "Show snapshots plus snapshot/CAS disk usage.", vec!["veriguard vault log --limit 20 --json"]),
             command("vault prune", false, true, "Apply snapshot retention and garbage-collect unreferenced CAS objects.", vec!["veriguard vault prune --keep-snapshots 100 --dry-run", "veriguard vault prune --json"]),
             command("vault restore", false, false, "Restore a snapshot byte-for-byte.", vec!["veriguard vault restore <snapshot_id>"]),
@@ -661,6 +676,7 @@ fn run_antigravity(cli: Cli) -> i32 {
         | Commands::Grants { .. }
         | Commands::Scan { .. }
         | Commands::Status { .. }
+        | Commands::Doctor { .. }
         | Commands::Help { .. }
         | Commands::Completions { .. } => Ok(HookDecision::Allow),
     };
@@ -724,6 +740,7 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
         | Commands::Grants { .. }
         | Commands::Scan { .. }
         | Commands::Status { .. }
+        | Commands::Doctor { .. }
         | Commands::Help { .. }
         | Commands::Completions { .. } => {
             json!({})
@@ -762,6 +779,7 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
         | Commands::Grants { .. }
         | Commands::Scan { .. }
         | Commands::Status { .. }
+        | Commands::Doctor { .. }
         | Commands::Help { .. }
         | Commands::Completions { .. } => json!({}),
     };
@@ -885,6 +903,21 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         }
         return Ok(HookDecision::Allow);
     }
+    // `doctor` is diagnostics FOR broken installs, so it must also run before
+    // Config::load: a corrupt veriguard.toml is exactly what it has to report
+    // (with exit 0), not a fail-closed crash. It parses the config itself.
+    if let Commands::Doctor { json: json_flag } = &cli.command {
+        let explicit_project_root = cli.project_root.clone();
+        let project_root = explicit_project_root
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let config_path = cli
+            .config
+            .clone()
+            .unwrap_or_else(|| project_root.join("veriguard.toml"));
+        let paths = doctor::DoctorPaths::resolve(&project_root, &config_path);
+        doctor::run(&paths, *json_flag)?;
+        return Ok(HookDecision::Allow);
+    }
     if let Commands::Completions { shell } = &cli.command {
         let mut command = Cli::command();
         clap_complete::generate(*shell, &mut command, "veriguard", &mut std::io::stdout());
@@ -923,6 +956,9 @@ fn execute(cli: Cli) -> Result<HookDecision> {
     FAIL_CLOSED.store(config.general.fail_closed, Ordering::SeqCst);
 
     match cli.command {
+        // Doctor is dispatched before Config::load (it must diagnose corrupt
+        // configs with exit 0); this arm is unreachable in practice.
+        Commands::Doctor { .. } => Ok(HookDecision::Allow),
         Commands::SessionInit => {
             let payload = HookPayload::from_reader(std::io::stdin().lock())?;
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
@@ -988,12 +1024,29 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         Commands::Scan {
             json: json_flag,
             apply,
+            preset,
         } => {
             let config_path = cli
                 .config
                 .clone()
                 .unwrap_or_else(|| project_root.join("veriguard.toml"));
-            run_scan(&config, &project_root, &config_path, json_flag, apply)?;
+            let preset_kind = match preset.as_deref() {
+                None => None,
+                Some("ml-research") => Some(scanner::PresetKind::MlResearch),
+                Some(other) => {
+                    return Err(veriguard::VeriGuardError::Config(format!(
+                        "unknown preset '{other}'; supported presets: ml-research"
+                    )));
+                }
+            };
+            run_scan(
+                &config,
+                &project_root,
+                &config_path,
+                json_flag,
+                apply,
+                preset_kind,
+            )?;
             Ok(HookDecision::Allow)
         }
         Commands::Status {
@@ -1787,6 +1840,7 @@ fn run_scan(
     config_path: &std::path::Path,
     json_flag: bool,
     apply: bool,
+    preset: Option<scanner::PresetKind>,
 ) -> Result<()> {
     let scan = scanner::scan_project(project_root)?;
     if json_flag {
@@ -1794,11 +1848,23 @@ fn run_scan(
     } else {
         print!("{}", scanner::render_checklist(&scan));
     }
-    if !apply {
+    let preset_rules = preset.map(|kind| match kind {
+        scanner::PresetKind::MlResearch => scanner::research_preset_rules(),
+    });
+    if !apply && preset_rules.is_none() {
         return Ok(());
     }
     let mut cfg = config.clone();
-    let applied = scanner::apply_suggestions(&mut cfg, &scan.suggestions);
+    let mut applied = 0usize;
+    if let Some(rules) = &preset_rules {
+        applied += scanner::apply_preset(&mut cfg, rules);
+    }
+    // General scan suggestions are a separate, opt-in action: only `--apply`
+    // merges them. `--preset` alone writes the preset rules and nothing else.
+    if apply {
+        let applied_scan = scanner::apply_suggestions(&mut cfg, &scan.suggestions);
+        applied += applied_scan;
+    }
     cfg.validate()
         .map_err(|errs| veriguard::VeriGuardError::Config(errs.join("; ")))?;
     cfg.save(config_path)?;
@@ -1807,11 +1873,15 @@ fn run_scan(
         project_root,
         auditlog::make_event(
             "protection_updated",
-            json!({ "source": "scan --apply", "applied": applied, "config_path": config_path.display().to_string() }),
+            json!({
+                "source": if preset_rules.is_some() { "scan --preset" } else { "scan --apply" },
+                "applied": applied,
+                "config_path": config_path.display().to_string()
+            }),
         ),
     );
     println!(
-        "已套用 {applied} 條掃描建議至 {}（原有規則保留）",
+        "已套用 {applied} 條規則至 {}（原有規則保留）",
         config_path.display()
     );
     Ok(())
@@ -1869,6 +1939,10 @@ fn run_status(
             serde_json::to_string_pretty(&json!({
                 "project_root": project_root.display().to_string(),
                 "approve_token_configured": grants::approve_token_configured(config, project_root),
+                "cross_auditor": {
+                    "enabled": config.cross_auditor.enabled,
+                    "timeout_secs": config.cross_auditor.timeout_secs,
+                },
                 "protection": entries,
                 "grants": grants_list,
                 "pending_grants": pending_grants,
@@ -1891,6 +1965,15 @@ fn run_status(
         } else {
             "未設定"
         }
+    );
+    println!(
+        "\n審查模型：{}（judge 逾時 {} 秒）",
+        if config.cross_auditor.enabled {
+            "已啟用"
+        } else {
+            "未啟用"
+        },
+        config.cross_auditor.timeout_secs,
     );
     println!("\n保護規則（優先序由上至下）：");
     for entry in matcher.entries() {

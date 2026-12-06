@@ -93,6 +93,24 @@
       if (!env.has_codex) $('install-codex').checked = false;
       $('claude-hint').textContent = '已內嵌外掛套件；勾選後自動釋放並背景註冊 veriguard@veriguard。';
       $('codex-hint').textContent = '已內嵌外掛套件；勾選後自動釋放並背景註冊 veriguard@veriguard。';
+
+      const profiles = Array.isArray(env.dsh_profiles) ? env.dsh_profiles : [];
+      if (!env.has_dsh || !env.has_npm) $('install-dsh').checked = false;
+      setBadge(
+        'env-dsh',
+        env.has_dsh ? (env.has_npm ? '已偵測' : '缺少 npm') : '未安裝',
+        env.has_dsh && env.has_npm ? 'ok' : 'neutral'
+      );
+      if (profiles.length) {
+        $('dsh-profiles').placeholder = `留空 = 預設 dsh-tui；已找到：${profiles.join(' ')}`;
+      }
+      if (!env.has_dsh) {
+        $('dsh-hint').textContent = '未偵測到 dsh CLI：此步驟會自動略過，可改用下方片段手動安裝。';
+      } else if (!env.has_npm) {
+        $('dsh-hint').textContent = '未偵測到 npm CLI：無法打包外掛，請改用下方片段手動安裝。';
+      } else {
+        $('dsh-hint').textContent = `DSH home：${env.dsh_home || '（未偵測）'}；已找到 profile：${profiles.length ? profiles.join(' ') : '（無）'}。profile 不會自動建立；未指定時預設安裝到 dsh-tui。`;
+      }
     } catch (err) {
       showToast(`環境偵測失敗：${err.message}`, false);
     }
@@ -220,6 +238,8 @@
           add_to_path: $('add-to-path').checked,
           install_claude: $('install-claude').checked,
           install_codex: $('install-codex').checked,
+          install_dsh: $('install-dsh').checked,
+          dsh_profiles: $('dsh-profiles').value.trim().split(/\s+/).filter(Boolean),
           project_dir: $('project-dir').value.trim() || null,
           close_running: $('close-running').checked,
         },

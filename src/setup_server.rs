@@ -20,6 +20,10 @@ const SETUP_JS: &str = include_str!("setup_assets/app.js");
 const EXAMPLE_TOML: &str = include_str!("../configs/veriguard.example.toml");
 const EXAMPLE_CONTRACT: &str = include_str!("../configs/CONTRACT.example.md");
 
+/// DeepSeek Harness bundle identity; must match `plugins/dsh-veriguard/package.json`
+/// (`name`) and the `dsh.profile.bundles` entry `dsh plugin add` writes.
+const DSH_BUNDLE_PKG: &str = "@local/veriguard-dsh";
+
 /// Embedded plugin marketplace & agent hook bundles (Claude Code, OpenAI Codex CLI,
 /// DeepSeek Harness / dsh-TUI) so a standalone `veriguard-setup.exe` can install
 /// all plugins without requiring a local source checkout.
@@ -108,6 +112,12 @@ pub struct InstallRequest {
     pub add_to_path: bool,
     pub install_claude: bool,
     pub install_codex: bool,
+    /// Install the DeepSeek Harness bridge into existing `dsh` profiles.
+    #[serde(default)]
+    pub install_dsh: bool,
+    /// Empty means: every profile already present under `<DSH_HOME>/profiles`.
+    #[serde(default)]
+    pub dsh_profiles: Vec<String>,
     pub project_dir: Option<String>,
     /// When true, only a locked install-target `veriguard.exe` is terminated
     /// (taskkill /IM veriguard.exe) before replacing it.
@@ -304,6 +314,10 @@ impl SetupServer {
             "has_claude": command_exists("claude"),
             "has_codex": command_exists("codex"),
             "has_cargo": command_exists("cargo"),
+            "has_dsh": command_exists("dsh"),
+            "has_npm": command_exists("npm"),
+            "dsh_home": dsh_home_dir().display().to_string(),
+            "dsh_profiles": list_dsh_profiles(&dsh_home_dir()),
         }))
     }
 
@@ -374,6 +388,11 @@ impl SetupServer {
                     InstallStep {
                         id: "codex".into(),
                         label: "註冊 OpenAI Codex CLI 外掛".into(),
+                        status: "pending".into(),
+                    },
+                    InstallStep {
+                        id: "dsh".into(),
+                        label: "安裝 DeepSeek Harness 外掛".into(),
                         status: "pending".into(),
                     },
                     InstallStep {
@@ -594,7 +613,33 @@ fn run_install_pipeline(req: InstallRequest, job: Arc<Mutex<InstallJobState>>) {
         set_step("codex", "skipped");
     }
 
-    // Step 5: Scaffold project files
+    // Step 6: DeepSeek Harness bridge (best-effort like the other CLI plugins).
+    if req.install_dsh {
+        set_step("dsh", "running");
+        if !command_exists("dsh") {
+            log("[setup] 未偵測到 dsh CLI，已略過 DeepSeek Harness 外掛安裝（可用下方片段手動安裝）。".into());
+            set_step("dsh", "skipped");
+        } else {
+            match install_dsh_plugin(&bundle_root, &req.dsh_profiles, &log) {
+                Ok(summary) if summary.failed.is_empty() => set_step("dsh", "done"),
+                Ok(summary) => {
+                    log(format!(
+                        "[WARN] DeepSeek Harness 外掛安裝未完成，失敗的 profile：{}",
+                        summary.failed.join("、")
+                    ));
+                    set_step("dsh", "failed");
+                }
+                Err(err) => {
+                    log(format!("[WARN] DeepSeek Harness 外掛安裝未完成：{err}"));
+                    set_step("dsh", "failed");
+                }
+            }
+        }
+    } else {
+        set_step("dsh", "skipped");
+    }
+
+    // Step 7: Scaffold project files
     if let Some(proj_raw) = req
         .project_dir
         .as_deref()
@@ -957,7 +1002,357 @@ fn install_codex_plugin(repo: &Path, log: &dyn Fn(String)) -> std::result::Resul
     Ok(())
 }
 
-#[cfg(windows)]
+fn dsh_home_dir() -> PathBuf {
+    let raw = std::env::var("DSH_HOME").unwrap_or_default();
+    if !raw.trim().is_empty() {
+        return expand_tilde(raw.trim());
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".dsh")
+}
+
+fn list_dsh_profiles(home: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(home.join("profiles")) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    out.push(name.to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// True when the profile's `package.json` both depends on the bridge and lists it
+/// in `dsh.profile.bundles` — the state `dsh plugin add` must end in.
+fn profile_has_dsh_bundle(profile_dir: &Path) -> bool {
+    let raw = match fs::read_to_string(profile_dir.join("package.json")) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let value: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let has_dep = value
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .map(|map| map.contains_key(DSH_BUNDLE_PKG))
+        .unwrap_or(false);
+    let enabled = value
+        .get("dsh")
+        .and_then(|d| d.get("profile"))
+        .and_then(|p| p.get("bundles"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().any(|v| v.as_str() == Some(DSH_BUNDLE_PKG)))
+        .unwrap_or(false);
+    has_dep && enabled
+}
+
+/// A DSH profile name must be a single path component: it is joined into
+/// profile paths and handed to the dsh CLI on the command line, so anything
+/// outside this strict allowlist (path separators, cmd metacharacters,
+/// `.` / `..`) is rejected before any path is built or any process runs.
+fn valid_dsh_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && name != "."
+        && name != ".."
+}
+
+fn hidden_command_path(program: &Path) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(program);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
+}
+
+/// Resolve the full path of a npm-style `.cmd` shim (npm.cmd / dsh.cmd) in
+/// the directories listed on PATH (never the current directory) and spawn
+/// it directly — never through `cmd /C` string splicing. Rust
+/// (>= 1.77.2) escapes batch-file arguments safely and refuses the spawn when
+/// an argument cannot be escaped, so shell metacharacters in TEMP paths or
+/// profile names can never be interpreted by a shell. Fails closed when the
+/// CLI only exists in a form we cannot spawn directly.
+fn resolve_shim(program: &str) -> std::result::Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        // Only directories listed in PATH are trusted; the current directory
+        // must never be searched implicitly (where.exe would also match it).
+        // Supported shim forms stay limited to .cmd / .exe (see SPEC §11.1).
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        let mut exts: Vec<String> = pathext
+            .split(';')
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| e == "cmd" || e == "exe")
+            .collect();
+        if exts.is_empty() {
+            exts = vec!["cmd".to_string(), "exe".to_string()];
+        }
+        for dir in std::env::split_paths(&path_env) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for ext in &exts {
+                let candidate = dir.join(format!("{program}.{ext}"));
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err(format!(
+            "PATH 上找不到可直接執行的 {program}（支援 {program}.cmd / .exe；若是 .ps1 shim 請改用 npm/node 安裝）"
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = program;
+        Ok(PathBuf::from(program))
+    }
+}
+
+/// Spawn a resolved `.cmd`/binary shim directly (no shell in between).
+fn run_shim_env(
+    program: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> std::result::Result<Output, String> {
+    let shim = resolve_shim(program)?;
+    let mut cmd = hidden_command_path(&shim);
+    cmd.args(args);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    cmd.output().map_err(|e| format!("無法執行 {program}：{e}"))
+}
+
+/// `npm pack` the embedded bridge into the tarball `dsh plugin … add file:<tgz>` takes.
+fn pack_dsh_tgz(plugin_dir: &Path, out_dir: &Path) -> std::result::Result<PathBuf, String> {
+    if !command_exists("npm") {
+        return Err("未偵測到 npm CLI（安裝 DSH 外掛需要 npm 打包）".into());
+    }
+    let mut pack_cmd = {
+        let shim = resolve_shim("npm")?;
+        let mut cmd = hidden_command_path(&shim);
+        cmd.args(["pack", "--pack-destination"])
+            .arg(out_dir)
+            .current_dir(plugin_dir);
+        cmd
+    };
+    let output = pack_cmd
+        .output()
+        .map_err(|e| format!("無法執行 npm pack：{e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "npm pack 失敗：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let leaf = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .ok_or_else(|| "npm pack 沒有回報檔名".to_string())?
+        .to_string();
+    let packed = out_dir.join(&leaf);
+    if !packed.is_file() {
+        return Err(format!("npm pack 產物不存在：{}", packed.display()));
+    }
+    Ok(packed)
+}
+
+/// Outcome of one `install_dsh_plugin` run: which profiles were attempted and
+/// which did not reach the post-install state (CLI failure, or a `package.json`
+/// that does not show the bundle as both dependency and enabled bundle).
+/// The caller turns a non-empty `failed` into a `failed` step, never `done`.
+#[derive(Debug)]
+struct DshInstallSummary {
+    attempted: Vec<String>,
+    failed: Vec<String>,
+}
+
+fn install_dsh_plugin(
+    bundle_root: &Path,
+    profiles: &[String],
+    log: &dyn Fn(String),
+) -> std::result::Result<DshInstallSummary, String> {
+    // 0. Trust boundary: profile names are handed to `cmd /C dsh …` on Windows.
+    //    Validate every requested name before touching the bundle, the temp dir,
+    //    or any profile.
+    let requested: Vec<String> = if profiles.is_empty() {
+        log("[setup] 未指定 profile：使用預設 profile「dsh-tui」。".into());
+        vec!["dsh-tui".to_string()]
+    } else {
+        profiles.iter().map(|p| p.trim().to_string()).collect()
+    };
+    let invalid: Vec<&str> = requested
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !valid_dsh_profile_name(p))
+        .collect();
+    if !invalid.is_empty() {
+        return Err(format!(
+            "不合法的 DSH profile 名稱（僅允許 A-Z a-z 0-9 . _ -，不得為 . 或 ..）：{}",
+            invalid.join("、")
+        ));
+    }
+
+    let plugin_dir = bundle_root.join("plugins").join("dsh-veriguard");
+    if !plugin_dir.join("package.json").is_file() {
+        return Err(format!("內嵌 DSH 外掛目錄不完整：{}", plugin_dir.display()));
+    }
+    let home = dsh_home_dir();
+    let profiles_dir = home.join("profiles");
+    if !profiles_dir.is_dir() {
+        return Err(format!(
+            "找不到 DSH profiles 目錄：{}（可設定 DSH_HOME）",
+            profiles_dir.display()
+        ));
+    }
+
+    // Pre-flight: every requested profile must already exist. Fail before any
+    // packing/CLI work and name every missing profile in the error.
+    let missing: Vec<String> = requested
+        .iter()
+        .filter(|p| !profiles_dir.join(p).is_dir())
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        let available = list_dsh_profiles(&home);
+        let list = if available.is_empty() {
+            "(無)".to_string()
+        } else {
+            available.join("、")
+        };
+        return Err(format!(
+            "DSH profile 不存在：{}（可用 profile：{list}；DSH profile 不會自動建立）",
+            missing.join("、")
+        ));
+    }
+
+    let work = std::env::temp_dir().join(format!("veriguard-dsh-pack-{}", std::process::id()));
+    fs::create_dir_all(&work).map_err(|e| format!("無法建立暫存目錄 {}：{e}", work.display()))?;
+    let tgz = match pack_dsh_tgz(&plugin_dir, &work) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&work);
+            return Err(err);
+        }
+    };
+    // The tgz is copied into each profile's persistent vendor/ directory before
+    // `dsh plugin add` runs, so the recorded `file:` dependency keeps working
+    // after this temp directory is cleaned up.
+    let tgz_name = tgz
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let mut summary = DshInstallSummary {
+        attempted: Vec::new(),
+        failed: Vec::new(),
+    };
+    for profile in &requested {
+        summary.attempted.push(profile.clone());
+        if let Err(err) = install_dsh_profile_once(&home, profile, &tgz, &tgz_name, log) {
+            log(format!("[WARN] DSH profile「{profile}」安裝失敗：{err}"));
+            summary.failed.push(profile.clone());
+        }
+    }
+    let _ = fs::remove_dir_all(&work);
+
+    if !summary.failed.is_empty() {
+        log(format!(
+            "[WARN] 以下 DSH profile 未完成安裝：{}",
+            summary.failed.join("、")
+        ));
+    }
+    Ok(summary)
+}
+
+/// Install the bridge into one profile. The bundle ships its own
+/// `cordis.patch.yml`: verified against the real `dsh` CLI, `dsh plugin add`
+/// never touches the profile's patch file, the bundle's `insert:` entry is
+/// composed at load time, and the user's own `cordis.patch.yml` overrides it —
+/// so installers must not write that file at all.
+fn install_dsh_profile_once(
+    home: &Path,
+    profile: &str,
+    tgz: &Path,
+    tgz_name: &str,
+    log: &dyn Fn(String),
+) -> std::result::Result<(), String> {
+    let profile_dir = home.join("profiles").join(profile);
+    if !profile_dir.is_dir() {
+        return Err(format!("profile 不存在：{}", profile_dir.display()));
+    }
+    // Persist the bundle under the profile's vendor/ dir (same layout the
+    // installer scripts use) and install from there: the profile's
+    // package.json then references a file that outlives the temp work dir.
+    let vendor_dir = profile_dir.join("vendor");
+    fs::create_dir_all(&vendor_dir)
+        .map_err(|e| format!("無法建立 {}：{e}", vendor_dir.display()))?;
+    let vendor_tgz = vendor_dir.join(tgz_name);
+    fs::copy(tgz, &vendor_tgz)
+        .map_err(|e| format!("無法複製外掛套件到 {}：{e}", vendor_tgz.display()))?;
+    // pnpm wants forward slashes even on Windows, and `file:` must be absolute.
+    let spec = format!(
+        "file:{}",
+        vendor_tgz.display().to_string().replace('\\', "/")
+    );
+    let home_str = home.to_string_lossy().to_string();
+    match run_shim_env(
+        "dsh",
+        &["plugin", "--profile", profile, "add", &spec],
+        &[("DSH_HOME", home_str.as_str())],
+    ) {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            return Err(format!(
+                "dsh plugin --profile {profile} add 失敗：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Err(err) => return Err(format!("無法執行 dsh plugin：{err}")),
+    }
+    if profile_has_dsh_bundle(&profile_dir) {
+        log(format!(
+            "[setup] DSH profile「{profile}」已安裝 {DSH_BUNDLE_PKG}（相依與 dsh.profile.bundles 皆已確認）。"
+        ));
+    } else {
+        return Err(format!(
+            "安裝後 {DSH_BUNDLE_PKG} 未同時出現在 package.json 的 dependencies 與 dsh.profile.bundles，外掛不會載入"
+        ));
+    }
+    if let Ok(entries) = fs::read_dir(profile_dir.join("vendor")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name != tgz_name
+                && (name.starts_with("veriguard-dsh-") || name.starts_with("local-veriguard-dsh-"))
+            {
+                log(format!(
+                    "[NOTE] profile「{profile}」的 vendor/ 仍有舊版外掛套件：{name}（不會自動刪除）"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn add_to_user_path(dir: &Path) -> std::result::Result<bool, String> {
     let dir_str = dir.display().to_string().replace('\'', "''");
     let script = format!(
@@ -1135,12 +1530,21 @@ fn run_cli(program: &str, args: &[&str]) -> std::result::Result<Output, String> 
 }
 
 fn command_exists(program: &str) -> bool {
+    // PATH-only existence check that never spawns a searcher: where.exe/which
+    // would also match a same-named file in the current directory.
     #[cfg(windows)]
-    let res = hidden_command("where.exe").arg(program).output();
+    {
+        resolve_shim(program).is_ok()
+    }
     #[cfg(not(windows))]
-    let res = hidden_command("which").arg(program).output();
-
-    res.map(|o| o.status.success()).unwrap_or(false)
+    {
+        match std::env::var("PATH") {
+            Ok(path_env) => std::env::split_paths(&path_env)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| dir.join(program).is_file()),
+            Err(_) => false,
+        }
+    }
 }
 
 fn open_in_browser(url: &str) -> std::io::Result<()> {
@@ -1326,6 +1730,439 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// Serializes tests that mutate global env (DSH_HOME / PATH / TEMP).
+    static DSH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Changes the process current directory and restores the original one on
+    /// drop — including on panic.
+    struct CurrentDirGuard(PathBuf);
+
+    impl CurrentDirGuard {
+        fn set(path: &Path) -> CurrentDirGuard {
+            let original = std::env::current_dir().expect("current dir");
+            std::env::set_current_dir(path).expect("set current dir");
+            CurrentDirGuard(original)
+        }
+    }
+
+    impl Drop for CurrentDirGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    /// Sets an env var and restores the original value on drop — including on
+    /// panic, so a failing test never leaks its sandbox into other tests.
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> EnvVarGuard {
+            let original = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            EnvVarGuard { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.original.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    /// Writes a fake `dsh` CLI onto a directory that will be prepended to PATH.
+    /// `noop` exits 0 and only records the DSH_HOME it saw; `install` also
+    /// performs the two writes of the real `dsh plugin add` (dependency +
+    /// dsh.profile.bundles entry), so post-install state can be asserted.
+    fn write_fake_dsh(bin_dir: &Path, seen_file: &Path, mode: &str) {
+        fs::create_dir_all(bin_dir).expect("fake bin");
+        #[cfg(windows)]
+        {
+            let seen = seen_file.display().to_string();
+            let update = bin_dir.join("dsh-add.js");
+            fs::write(
+                bin_dir.join("dsh.cmd"),
+                format!(
+                    "@echo off\r\necho %DSH_HOME%> \"{seen}\"\r\nnode \"%~dp0dsh-add.js\" %*\r\nexit /b 0\r\n"
+                ),
+            )
+            .expect("fake dsh.cmd");
+            if mode == "install" {
+                fs::write(&update, FAKE_DSH_JS).expect("fake dsh-add.js");
+            } else {
+                let _ = fs::remove_file(&update);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let body = if mode == "install" {
+                format!(
+                    "#!/bin/sh{}printf '%s' \"$DSH_HOME\" > \"{}\"{}node '{}' \"$@\"{}exit 0{}",
+                    "\n",
+                    seen_file.display(),
+                    "\n",
+                    bin_dir.join("dsh-add.js").display(),
+                    "\n",
+                    "\n"
+                )
+            } else {
+                format!(
+                    "#!/bin/sh\nprintf '%s' \"$DSH_HOME\" > \"{}\"\nexit 0\n",
+                    seen_file.display()
+                )
+            };
+            fs::write(bin_dir.join("dsh"), body).expect("fake dsh");
+            if mode == "install" {
+                fs::write(bin_dir.join("dsh-add.js"), FAKE_DSH_JS).expect("fake dsh-add.js");
+            }
+            fs::set_permissions(bin_dir.join("dsh"), fs::Permissions::from_mode(0o755))
+                .expect("chmod fake dsh");
+        }
+    }
+
+    const FAKE_DSH_JS: &str = r#"const fs = require("fs");
+const args = process.argv.slice(2);
+let profile = "";
+let spec = "";
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--profile") { profile = args[i + 1] || ""; i++; }
+  else if (args[i] === "add") { spec = args[i + 1] || ""; i++; }
+}
+const pkgPath = process.env.DSH_HOME + "/profiles/" + profile + "/package.json";
+const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+pkg.dependencies = pkg.dependencies || {};
+pkg.dependencies["@local/veriguard-dsh"] = spec;
+pkg.dsh = pkg.dsh || {};
+pkg.dsh.profile = pkg.dsh.profile || {};
+pkg.dsh.profile.bundles = pkg.dsh.profile.bundles || [];
+if (!pkg.dsh.profile.bundles.includes("@local/veriguard-dsh")) {
+  pkg.dsh.profile.bundles.push("@local/veriguard-dsh");
+}
+fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+"#;
+
+    #[test]
+    fn dsh_profile_names_are_validated_at_the_boundary() {
+        let quiet = |_msg: String| {};
+        let missing = PathBuf::from("Z:/no-such-bundle");
+        // Command-injection shapes, traversal, separators and empties are all
+        // rejected at the boundary — before the (also missing) bundle is even
+        // looked at, so the rejection cannot be about anything else.
+        for bad in [
+            "p&whoami", "a|b", "..", "x/y", "x\\y", "", " ", "a b", "dsh*", "a\tb", "%x%",
+        ] {
+            let err = install_dsh_plugin(&missing, &[bad.to_string()], &quiet)
+                .expect_err("bad profile name must be rejected");
+            assert!(err.contains("不合法"), "case {bad:?}: {err}");
+        }
+        // A valid name passes the boundary and then fails on the missing bundle.
+        let err = install_dsh_plugin(&missing, &["dsh-tui".to_string()], &quiet)
+            .expect_err("bundle missing");
+        assert!(err.contains("不完整"), "unexpected error text: {err}");
+    }
+
+    #[test]
+    fn install_dsh_plugin_aborts_before_packaging_on_incomplete_inputs() {
+        let _guard = DSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_temp_dir("dsh_install_guard");
+        let quiet = |_msg: String| {};
+        let bundle = root.join("bundle");
+        fs::create_dir_all(bundle.join("plugins").join("dsh-veriguard")).expect("bundle dirs");
+
+        // Embedded bundle without package.json -> nothing may be packaged or installed.
+        let err = install_dsh_plugin(&bundle, &["dsh-tui".to_string()], &quiet)
+            .expect_err("incomplete bundle");
+        assert!(err.contains("不完整"), "unexpected error text: {err}");
+
+        // Complete bundle but no DSH home: profiles are never invented.
+        fs::write(
+            bundle
+                .join("plugins")
+                .join("dsh-veriguard")
+                .join("package.json"),
+            "{\"name\": \"@local/veriguard-dsh\"}",
+        )
+        .expect("package.json");
+        let _home_guard = EnvVarGuard::set("DSH_HOME", root.join("no-such-dsh-home"));
+        let err = install_dsh_plugin(&bundle, &[], &quiet).expect_err("missing DSH home");
+        assert!(err.contains("profiles"), "unexpected error text: {err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dsh_install_reports_per_profile_failures_and_passes_dsh_home_env() {
+        let _guard = DSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_temp_dir("dsh_install_partial");
+        let quiet = |_msg: String| {};
+
+        // Minimal embedded bundle (valid enough for `npm pack`).
+        let plugin_dir = root.join("bundle").join("plugins").join("dsh-veriguard");
+        fs::create_dir_all(&plugin_dir).expect("bundle dirs");
+        fs::write(
+            plugin_dir.join("package.json"),
+            serde_json::to_string(&json!({
+                "name": "@local/veriguard-dsh",
+                "version": "0.0.0-test"
+            }))
+            .expect("json"),
+        )
+        .expect("plugin package.json");
+
+        // Fake `dsh` on PATH: exits 0 without touching profiles (noop mode), so
+        // the aggregation logic — including the post-install verification
+        // failure for "ghost" — is tested without a real CLI.
+        let fake_bin = root.join("fake-bin");
+        let seen_file = root.join("seen-dsh-home.txt");
+        write_fake_dsh(&fake_bin, &seen_file, "noop");
+
+        let home = root.join("dsh-home");
+        let profiles = home.join("profiles");
+        fs::create_dir_all(profiles.join("ghost")).expect("ghost profile");
+        fs::create_dir_all(profiles.join("good")).expect("good profile");
+        // "good" reaches the post-install state; "ghost" never shows the bundle.
+        fs::write(
+            profiles.join("good").join("package.json"),
+            serde_json::to_string(&json!({
+                "dependencies": { "@local/veriguard-dsh": "file:C:/tmp/veriguard-dsh-0.0.3.tgz" },
+                "dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "@local/veriguard-dsh"] } }
+            }))
+            .expect("json"),
+        )
+        .expect("good package.json");
+
+        #[cfg(windows)]
+        let sep = ";";
+        #[cfg(not(windows))]
+        let sep = ":";
+        let _path_guard = EnvVarGuard::set(
+            "PATH",
+            format!(
+                "{}{}{}",
+                fake_bin.display(),
+                sep,
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let _home_guard = EnvVarGuard::set("DSH_HOME", &home);
+
+        // A single failed profile -> attempted and failed are both reported.
+        let summary =
+            install_dsh_plugin(&root.join("bundle"), &["ghost".to_string()], &quiet).expect("run");
+        assert_eq!(summary.attempted, vec!["ghost".to_string()]);
+        assert_eq!(summary.failed, vec!["ghost".to_string()]);
+
+        // Partial failure: the good profile succeeds, the failed one is named.
+        let summary = install_dsh_plugin(
+            &root.join("bundle"),
+            &["good".to_string(), "ghost".to_string()],
+            &quiet,
+        )
+        .expect("run");
+        assert_eq!(
+            summary.attempted,
+            vec!["good".to_string(), "ghost".to_string()]
+        );
+        assert_eq!(summary.failed, vec!["ghost".to_string()]);
+
+        // The fake dsh must have received the resolved sandbox home, not the
+        // caller's inherited environment.
+        let seen = fs::read_to_string(&seen_file).expect("fake dsh wrote DSH_HOME");
+        assert!(
+            seen.trim().ends_with("dsh-home"),
+            "dsh must see the resolved DSH_HOME, got: {seen}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_shim_never_picks_a_same_named_file_in_the_current_directory() {
+        let _guard = DSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_temp_dir("shim_cwd");
+        let untrusted = root.join("untrusted-cwd");
+        fs::create_dir_all(&untrusted).expect("untrusted cwd");
+        // A benign but untrusted shim that would exit 37 if anyone executed it;
+        // the test only resolves, never runs it.
+        fs::write(untrusted.join("npm.cmd"), "@echo off\r\nexit /b 37\r\n")
+            .expect("benign npm.cmd");
+
+        let resolved = {
+            let _cwd_guard = CurrentDirGuard::set(&untrusted);
+            resolve_shim("npm")
+        };
+        match resolved {
+            Ok(path) => {
+                assert_ne!(
+                    path,
+                    untrusted.join("npm.cmd"),
+                    "resolve_shim must not pick a cwd file that is not on PATH"
+                );
+                assert!(
+                    path.is_absolute(),
+                    "resolved shim must be absolute: {path:?}"
+                );
+            }
+            Err(err) => {
+                // No npm on PATH at all is acceptable; the important part is
+                // that the cwd shim was not selected.
+                assert!(err.contains("PATH"), "unexpected error: {err}");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wizard_installs_from_persistent_vendor_and_survives_metacharacters() {
+        let _guard = DSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = unique_temp_dir("dsh_install_vendor");
+        let quiet = |_msg: String| {};
+
+        let plugin_dir = root.join("bundle").join("plugins").join("dsh-veriguard");
+        fs::create_dir_all(&plugin_dir).expect("bundle dirs");
+        fs::write(
+            plugin_dir.join("package.json"),
+            serde_json::to_string(&json!({
+                "name": "@local/veriguard-dsh",
+                "version": "0.0.0-test"
+            }))
+            .expect("json"),
+        )
+        .expect("plugin package.json");
+
+        let fake_bin = root.join("fake-bin");
+        let seen_file = root.join("seen-dsh-home.txt");
+        write_fake_dsh(&fake_bin, &seen_file, "install");
+
+        let home = root.join("dsh-home");
+        fs::create_dir_all(home.join("profiles").join("good")).expect("profile");
+        fs::write(
+            home.join("profiles").join("good").join("package.json"),
+            serde_json::to_string(&json!({ "name": "dsh-profile-good", "private": true }))
+                .expect("json"),
+        )
+        .expect("profile package.json");
+
+        #[cfg(windows)]
+        let sep = ";";
+        #[cfg(not(windows))]
+        let sep = ":";
+        let _path_guard = EnvVarGuard::set(
+            "PATH",
+            format!(
+                "{}{}{}",
+                fake_bin.display(),
+                sep,
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let _home_guard = EnvVarGuard::set("DSH_HOME", &home);
+
+        // TEMP directories whose names are pure cmd metacharacters: with a
+        // `cmd /C` splice these either truncate the path or run
+        // `nonexistent_review_command`; with direct spawning they are just names.
+        for tricky in [
+            "amp&nonexistent_review_command",
+            "pct%nonexistent_review_command%",
+        ] {
+            let tricky_root = root.join(tricky);
+            fs::create_dir_all(&tricky_root).expect("tricky temp root");
+            let _tmp_guard = EnvVarGuard::set("TEMP", &tricky_root);
+            let _tmp_guard2 = EnvVarGuard::set("TMP", &tricky_root);
+
+            let summary = install_dsh_plugin(&root.join("bundle"), &["good".to_string()], &quiet)
+                .expect("install must succeed with metacharacter temp paths");
+            assert!(summary.failed.is_empty(), "failed: {:?}", summary.failed);
+
+            // The recorded dependency must point at the persistent vendor copy,
+            // and that file must exist after the temp work dir is gone.
+            let pkg: Value = serde_json::from_str(
+                &fs::read_to_string(home.join("profiles").join("good").join("package.json"))
+                    .expect("profile package.json"),
+            )
+            .expect("parse profile package.json");
+            let dep = pkg["dependencies"]["@local/veriguard-dsh"]
+                .as_str()
+                .expect("dependency recorded");
+            assert!(dep.starts_with("file:"), "dependency: {dep}");
+            let dep_path = PathBuf::from(dep.trim_start_matches("file:"));
+            assert!(
+                dep_path.is_file(),
+                "dependency file must exist after cleanup: {dep}"
+            );
+            assert!(
+                dep_path.starts_with(home.join("profiles").join("good").join("vendor")),
+                "dependency must live in the profile vendor dir: {dep}"
+            );
+            assert!(
+                !dep.contains(tricky),
+                "dependency must not reference the temp work dir: {dep}"
+            );
+
+            // The temp pack dir is cleaned up; nothing references it.
+            let work =
+                std::env::temp_dir().join(format!("veriguard-dsh-pack-{}", std::process::id()));
+            assert!(
+                !work.exists(),
+                "temp pack dir must be removed: {}",
+                work.display()
+            );
+
+            // The fake dsh must have seen the resolved sandbox home.
+            let seen = fs::read_to_string(&seen_file).expect("fake dsh saw DSH_HOME");
+            assert!(seen.trim().ends_with("dsh-home"), "seen: {seen}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dsh_profile_detection_reads_dependency_and_enabled_bundle() {
+        let root = unique_temp_dir("dsh_profile_detect");
+        let profiles = root.join("profiles");
+        fs::create_dir_all(profiles.join("alpha")).expect("alpha");
+        fs::create_dir_all(profiles.join("beta")).expect("beta");
+        fs::write(profiles.join("loose.txt"), "not a profile").expect("stray file");
+
+        let mut names = list_dsh_profiles(&root);
+        names.sort();
+        assert_eq!(names, vec!["alpha".to_string(), "beta".to_string()]);
+
+        // alpha: installed and enabled.
+        fs::write(
+            profiles.join("alpha").join("package.json"),
+            serde_json::to_string(&json!({
+                "dependencies": { "@local/veriguard-dsh": "file:C:/tmp/veriguard-dsh-0.0.3.tgz" },
+                "dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "@local/veriguard-dsh"] } }
+            }))
+            .expect("json"),
+        )
+        .expect("alpha package.json");
+        assert!(profile_has_dsh_bundle(&profiles.join("alpha")));
+
+        // beta: dependency present but bundle not enabled -> not considered installed.
+        fs::write(
+            profiles.join("beta").join("package.json"),
+            serde_json::to_string(&json!({
+                "dependencies": { "@local/veriguard-dsh": "file:C:/tmp/veriguard-dsh-0.0.3.tgz" },
+                "dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base"] } }
+            }))
+            .expect("json"),
+        )
+        .expect("beta package.json");
+        assert!(!profile_has_dsh_bundle(&profiles.join("beta")));
+        assert!(!profile_has_dsh_bundle(&profiles.join("missing")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1243,11 +1243,79 @@ fn resolve_endpoint_override(config: &Config) -> Option<String> {
         .map(str::to_string)
 }
 
+/// HTTP statuses worth a bounded retry (transient, server-side failures).
+const JUDGE_RETRYABLE_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
+/// Maximum judge HTTP attempts per audit: the initial call plus 2 retries.
+const JUDGE_MAX_ATTEMPTS: u32 = 3;
+/// Base exponential backoff between retries (attempt n waits base * 2^(n-1)).
+const JUDGE_BACKOFF_BASE_MS: u64 = 300;
+/// Do not start another attempt when less than this much budget remains: the
+/// overall deadline (`cross_auditor.timeout_secs`) is enforced fail-closed.
+const JUDGE_MIN_RETRY_BUDGET_MS: u64 = 250;
+
 fn is_localhost_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     lower.starts_with("http://127.0.0.1")
         || lower.starts_with("http://localhost")
         || lower.starts_with("http://[::1]")
+}
+
+/// What to do after a failed judge attempt.
+#[derive(Debug)]
+enum JudgeRetryDecision {
+    /// Sleep this long, then attempt again.
+    Retry(Duration),
+    /// Fail closed with this message (no further attempts).
+    GiveUp(String),
+}
+
+/// Bounded-retry policy: only transient failures (connection resets/timeouts on
+/// the IO level, HTTP 429/500/502/503/504) may retry, at most
+/// `JUDGE_MAX_ATTEMPTS - 1` times, never past the overall deadline
+/// (`cross_auditor.timeout_secs`). `Retry-After` is honored when the server
+/// sends a valid second count, capped by the remaining budget; the budget is
+/// never exceeded and a final failure is still fail-closed.
+fn judge_retry_decision(
+    attempt: u32,
+    retryable: bool,
+    failure: &str,
+    retry_after: Option<Duration>,
+    deadline: Instant,
+    now: Instant,
+) -> JudgeRetryDecision {
+    if !retryable {
+        return JudgeRetryDecision::GiveUp(failure.to_string());
+    }
+    if attempt >= JUDGE_MAX_ATTEMPTS {
+        return JudgeRetryDecision::GiveUp(format!("{failure} (gave up after {attempt} attempts)"));
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining < Duration::from_millis(JUDGE_MIN_RETRY_BUDGET_MS) {
+        return JudgeRetryDecision::GiveUp(format!(
+            "{failure} (retry budget exhausted; deadline enforced fail-closed)"
+        ));
+    }
+    let backoff = Duration::from_millis(JUDGE_BACKOFF_BASE_MS << (attempt - 1).min(4));
+    let wait = retry_after
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(remaining))
+        .unwrap_or_else(|| backoff.min(remaining));
+    // Sleeping until the deadline just to fire one more request that must
+    // immediately time out is pointless (and would exceed the budget): after
+    // the wait there must still be at least the minimum retry budget left for
+    // the next attempt to be meaningful.
+    if wait + Duration::from_millis(JUDGE_MIN_RETRY_BUDGET_MS) > remaining {
+        return JudgeRetryDecision::GiveUp(format!(
+            "{failure} (retry would not leave the minimum budget before the deadline)"
+        ));
+    }
+    JudgeRetryDecision::Retry(wait)
+}
+
+/// Parse a numeric `Retry-After` header (seconds). HTTP-date forms are ignored.
+fn parse_retry_after(raw_header: Option<&str>) -> Option<Duration> {
+    let secs: u64 = raw_header?.trim().parse().ok()?;
+    Some(Duration::from_secs(secs))
 }
 
 fn resolve_api_key(config: &Config, endpoint_override: Option<&str>) -> Result<Option<String>> {
@@ -1294,15 +1362,17 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
     let endpoint_override = resolve_endpoint_override(config);
     let api_key = resolve_api_key(config, endpoint_override.as_deref())?;
 
-    let timeout = Duration::from_secs(config.cross_auditor.timeout_secs.max(1));
-    let http_config = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .build();
-    let agent = ureq::Agent::new_with_config(http_config);
+    // The overall retry budget: every attempt plus backoffs must finish
+    // within `cross_auditor.timeout_secs`; final failures stay fail-closed.
+    // A FRESH agent is built per attempt with the REMAINING budget as its
+    // HTTP timeout, so a slow first attempt can never let a later attempt
+    // overshoot the deadline (and the host's Stop-hook kill).
+    let budget = Duration::from_secs(config.cross_auditor.timeout_secs.max(1));
+    let deadline = Instant::now() + budget;
 
     let model = &config.cross_auditor.model;
 
-    let (req, body) = match config.cross_auditor.provider {
+    let (url, extra_headers, payload) = match config.cross_auditor.provider {
         AuditorProvider::Google => {
             let url = match &endpoint_override {
                 Some(u) => u.clone(),
@@ -1311,10 +1381,10 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
                     api_key.as_deref().unwrap_or("")
                 ),
             };
-            let mut r = agent.post(&url);
+            let mut headers: Vec<(String, String)> = Vec::new();
             if endpoint_override.is_some() {
                 if let Some(ref k) = api_key {
-                    r = r.header("x-goog-api-key", k);
+                    headers.push(("x-goog-api-key".to_string(), k.clone()));
                 }
             }
             let combined = format!("{system_prompt}\n\n{user_prompt}");
@@ -1325,15 +1395,15 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
                     "responseMimeType": "application/json"
                 }
             });
-            (r, payload)
+            (url, headers, payload)
         }
         AuditorProvider::Openai => {
             let url = endpoint_override
                 .unwrap_or_else(|| "https://api.openai.com/v1/chat/completions".to_string());
-            let mut r = agent.post(&url);
-            if let Some(ref k) = api_key {
-                r = r.header("Authorization", &format!("Bearer {k}"));
-            }
+            let headers = match &api_key {
+                Some(k) => vec![("Authorization".to_string(), format!("Bearer {k}"))],
+                None => Vec::new(),
+            };
             let payload = json!({
                 "model": model,
                 "temperature": 0.0,
@@ -1343,14 +1413,15 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
                     { "role": "user", "content": user_prompt }
                 ]
             });
-            (r, payload)
+            (url, headers, payload)
         }
         AuditorProvider::Anthropic => {
             let url = endpoint_override
                 .unwrap_or_else(|| "https://api.anthropic.com/v1/messages".to_string());
-            let mut r = agent.post(&url).header("anthropic-version", "2023-06-01");
+            let mut headers: Vec<(String, String)> =
+                vec![("anthropic-version".to_string(), "2023-06-01".to_string())];
             if let Some(ref k) = api_key {
-                r = r.header("x-api-key", k);
+                headers.push(("x-api-key".to_string(), k.clone()));
             }
             let payload = json!({
                 "model": model,
@@ -1361,7 +1432,7 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
                     { "role": "user", "content": user_prompt }
                 ]
             });
-            (r, payload)
+            (url, headers, payload)
         }
         AuditorProvider::OpenaiCompatible => {
             let url = endpoint_override.ok_or_else(|| {
@@ -1369,10 +1440,10 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
                     "provider `openai_compatible` requires `cross_auditor.endpoint_override` or `VERIGUARD_AUDITOR_ENDPOINT`".into(),
                 )
             })?;
-            let mut r = agent.post(&url);
-            if let Some(ref k) = api_key {
-                r = r.header("Authorization", &format!("Bearer {k}"));
-            }
+            let headers = match &api_key {
+                Some(k) => vec![("Authorization".to_string(), format!("Bearer {k}"))],
+                None => Vec::new(),
+            };
             let payload = json!({
                 "model": model,
                 "temperature": 0.0,
@@ -1382,19 +1453,152 @@ fn invoke_judge(config: &Config, system_prompt: &str, user_prompt: &str) -> Resu
                     { "role": "user", "content": user_prompt }
                 ]
             });
-            (r, payload)
+            (url, headers, payload)
         }
     };
 
-    let mut response = req
-        .header("Content-Type", "application/json")
-        .send_json(body)
-        .map_err(|e| VeriGuardError::Auditor(format!("judge HTTP request failed: {e}")))?;
+    /// One judge attempt, reduced to success / classifiable failure.
+    enum AttemptOutcome {
+        Success(String),
+        Failed {
+            retryable: bool,
+            failure: String,
+            retry_after: Option<Duration>,
+        },
+    }
 
-    response
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| VeriGuardError::Auditor(format!("failed to read judge HTTP response: {e}")))
+    // Bounded retry loop: at most JUDGE_MAX_ATTEMPTS attempts, transient
+    // failures only (IO-level transport errors and HTTP 429/500/502/503/504),
+    // never past the deadline, honoring a capped Retry-After when present.
+    // Every retry is announced on stderr so the wait is observable; the final
+    // failure is fail-closed (Err -> exit 2).
+    let mut attempt: u32 = 0;
+    let mut first_failure: Option<String> = None;
+    loop {
+        attempt += 1;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(JUDGE_MIN_RETRY_BUDGET_MS) {
+            // Deadline enforcement is fail-closed: report the accumulated
+            // failures, never fire a request that must overshoot.
+            let failure = first_failure
+                .unwrap_or_else(|| "judge deadline exhausted before first attempt".to_string());
+            return Err(VeriGuardError::Auditor(format!(
+                "{failure} (retry budget exhausted; deadline enforced fail-closed)"
+            )));
+        }
+        let http_config = ureq::Agent::config_builder()
+            .timeout_global(Some(remaining))
+            // Surface 4xx/5xx as Ok responses so the retry policy (and any
+            // Retry-After header) can be evaluated uniformly.
+            .http_status_as_error(false)
+            // No idle pooling: a retry must open a fresh connection instead of
+            // reusing a socket the server already closed (which surfaces as a
+            // transport error and hides the real HTTP status).
+            .max_idle_connections_per_host(0)
+            .build();
+        let agent = ureq::Agent::new_with_config(http_config);
+        let outcome: AttemptOutcome = (|| {
+            let mut req = agent.post(&url);
+            for (k, v) in &extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let sent = req
+                .header("Content-Type", "application/json")
+                .send_json(payload.clone());
+            let resp = match sent {
+                Ok(resp) => resp,
+                Err(err) => {
+                    return AttemptOutcome::Failed {
+                        // IO-level transport errors (connection reset, read
+                        // failure) are transient; everything else (timeout
+                        // already consumed the budget, DNS, bad URL, proxy
+                        // misconfig) is not worth retrying.
+                        retryable: matches!(err, ureq::Error::Io(_)),
+                        failure: format!("judge HTTP request failed: {err}"),
+                        retry_after: None,
+                    };
+                }
+            };
+            let status = resp.status().as_u16();
+            let retry_after = parse_retry_after(
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            let text = match resp.into_body().read_to_string() {
+                Ok(text) => text,
+                Err(err) => {
+                    return AttemptOutcome::Failed {
+                        retryable: true,
+                        failure: format!("failed to read judge HTTP response: {err}"),
+                        retry_after,
+                    };
+                }
+            };
+            if (200..300).contains(&status) {
+                AttemptOutcome::Success(text)
+            } else {
+                AttemptOutcome::Failed {
+                    retryable: JUDGE_RETRYABLE_STATUSES.contains(&status),
+                    failure: format!(
+                        "judge HTTP status {status}: {}",
+                        truncate_for_diagnostic(&text)
+                    ),
+                    retry_after,
+                }
+            }
+        })();
+
+        match outcome {
+            AttemptOutcome::Success(text) => return Ok(text),
+            AttemptOutcome::Failed {
+                retryable,
+                failure,
+                retry_after,
+            } => {
+                if first_failure.is_none() {
+                    first_failure = Some(failure.clone());
+                }
+                let message = match judge_retry_decision(
+                    attempt,
+                    retryable,
+                    &failure,
+                    retry_after,
+                    deadline,
+                    Instant::now(),
+                ) {
+                    JudgeRetryDecision::Retry(wait) => {
+                        eprintln!(
+                            "[veriguard] WARN: cross_auditor attempt {attempt} failed ({failure}); \
+                             retrying in {wait:?} (max {JUDGE_MAX_ATTEMPTS} attempts, deadline enforced)"
+                        );
+                        std::thread::sleep(wait);
+                        continue;
+                    }
+                    JudgeRetryDecision::GiveUp(message) => message,
+                };
+                // The final error must explain the original cause even when the
+                // last attempt failed differently (e.g. a stale pooled socket).
+                let final_message = match &first_failure {
+                    Some(first) if !message.contains(first) => {
+                        format!("{message}; first failure: {first}")
+                    }
+                    _ => message,
+                };
+                return Err(VeriGuardError::Auditor(final_message));
+            }
+        }
+    }
+}
+
+/// Keep diagnostics readable: first 200 chars of the judge response body,
+/// newlines flattened.
+fn truncate_for_diagnostic(text: &str) -> String {
+    let mut snippet: String = text.chars().take(200).collect();
+    if text.chars().count() > 200 {
+        snippet.push('…');
+    }
+    snippet.replace(['\n', '\r'], " ")
 }
 
 /// Parse an `AuditVerdict` from either a direct verdict JSON object or a provider-wrapped
@@ -1721,6 +1925,346 @@ mod tests {
 
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Spawn a mock judge server that answers each accepted connection with
+    /// the next complete raw HTTP response from `script`.
+    ///
+    /// Never hangs: accept is non-blocking with a poll loop, the server exits
+    /// when the script is exhausted, when `done` is set by the test, or after
+    /// an idle deadline. Per-connection reads carry timeouts as well.
+    fn spawn_scripted_judge(
+        script: Vec<String>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let served = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let done_clone = std::sync::Arc::clone(&done);
+        let served_clone = std::sync::Arc::clone(&served);
+        let handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let started = Instant::now();
+            for response in script {
+                let (mut stream, _) = loop {
+                    if done_clone.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if started.elapsed() > Duration::from_secs(35) {
+                        return; // absolute safety cap; must never be reached
+                    }
+                    match listener.accept() {
+                        Ok(conn) => break conn,
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                served_clone.fetch_add(1, Ordering::SeqCst);
+                // Windows inherits the listener's non-blocking mode on the
+                // accepted socket: without this, reads return WouldBlock while
+                // the request is still in flight and the server closes the
+                // socket with unread data (client sees a RST as an Io error).
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                // Drain the full request (headers + Content-Length body).
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut content_length = 0usize;
+                let mut header_end = None;
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => break,
+                        // Transient non-blocking artifacts (kept for safety):
+                        // retry instead of dropping the request mid-read.
+                        Err(ref e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    header_end = Some(pos + 4);
+                                    let headers = String::from_utf8_lossy(&buf[..pos + 4]);
+                                    for line in headers.lines() {
+                                        if let Some((k, v)) = line.split_once(':') {
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                content_length = v.trim().parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end {
+                                if buf.len() >= end + content_length {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if response.is_empty() {
+                    // Scripted "hang": hold the connection open without
+                    // responding until the test signals done (the client
+                    // times out per its remaining budget).
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let hold_until = Instant::now() + Duration::from_secs(30);
+                    loop {
+                        if done_clone.load(Ordering::SeqCst) || Instant::now() > hold_until {
+                            break;
+                        }
+                        let _ = stream.read(&mut chunk);
+                    }
+                    return;
+                }
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.read(&mut chunk);
+            }
+        });
+        (
+            format!("http://{addr}/v1/chat/completions"),
+            done,
+            handle,
+            served,
+        )
+    }
+
+    /// Build one complete raw HTTP response for the scripted judge server.
+    fn raw_response(status_line: &str, extra_headers: &[(&str, &str)], body: &str) -> String {
+        let mut out = format!("HTTP/1.1 {status_line}\r\n");
+        for (k, v) in extra_headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        out
+    }
+
+    fn judge_test_config(endpoint: &str, timeout_secs: u64, vault: &Path) -> Config {
+        let mut cfg = Config::default();
+        cfg.general.desktop_alert = false;
+        cfg.general.vault_dir = vault.to_string_lossy().to_string();
+        cfg.cross_auditor.provider = AuditorProvider::OpenaiCompatible;
+        cfg.cross_auditor.endpoint_override = Some(endpoint.to_string());
+        cfg.cross_auditor.timeout_secs = timeout_secs;
+        cfg
+    }
+
+    const JUDGE_OK_BODY: &str = r#"{"choices":[{"message":{"content":"{\"verdict\":\"PASS\",\"mismatch_detected\":false,\"category\":\"none\",\"evidence\":\"ok\",\"remediation\":\"none\"}"}}]}"#;
+
+    #[test]
+    fn judge_retry_decision_unit_cases() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let now = Instant::now();
+
+        // Non-retryable statuses (401/403/400...) never retry.
+        assert!(matches!(
+            judge_retry_decision(1, false, "status 401", None, deadline, now),
+            JudgeRetryDecision::GiveUp(_)
+        ));
+        // Attempt cap: the 3rd failed attempt gives up.
+        assert!(matches!(
+            judge_retry_decision(3, true, "status 503", None, deadline, now),
+            JudgeRetryDecision::GiveUp(_)
+        ));
+        // Budget exhausted: no further attempts.
+        assert!(matches!(
+            judge_retry_decision(
+                1,
+                true,
+                "status 503",
+                None,
+                now + Duration::from_millis(100),
+                now
+            ),
+            JudgeRetryDecision::GiveUp(_)
+        ));
+        // Exponential backoff: attempt 1 -> 300ms, attempt 2 -> 600ms.
+        match judge_retry_decision(1, true, "status 503", None, deadline, now) {
+            JudgeRetryDecision::Retry(wait) => assert_eq!(wait, Duration::from_millis(300)),
+            other => panic!("expected retry, got {other:?}"),
+        }
+        match judge_retry_decision(2, true, "status 500", None, deadline, now) {
+            JudgeRetryDecision::Retry(wait) => assert_eq!(wait, Duration::from_millis(600)),
+            other => panic!("expected retry, got {other:?}"),
+        }
+        // Retry-After is honored but capped by the remaining budget.
+        match judge_retry_decision(
+            1,
+            true,
+            "status 429",
+            Some(Duration::from_secs(2)),
+            deadline,
+            now,
+        ) {
+            JudgeRetryDecision::Retry(wait) => assert_eq!(wait, Duration::from_secs(2)),
+            other => panic!("expected retry, got {other:?}"),
+        }
+        // A Retry-After whose wait would leave no minimum budget before the
+        // deadline must give up instead of sleeping to the wire and firing a
+        // request that can only time out.
+        assert!(matches!(
+            judge_retry_decision(
+                1,
+                true,
+                "status 429",
+                Some(Duration::from_secs(30)),
+                now + Duration::from_secs(1),
+                now
+            ),
+            JudgeRetryDecision::GiveUp(ref m) if m.contains("minimum budget")
+        ));
+    }
+
+    #[test]
+    fn judge_retries_transient_503_then_succeeds() {
+        let (endpoint, done, server, served) = spawn_scripted_judge(vec![
+            raw_response("503 Service Unavailable", &[], ""),
+            raw_response("200 OK", &[], JUDGE_OK_BODY),
+        ]);
+        let vault = unique_temp_dir("judge_503");
+        let cfg = judge_test_config(&endpoint, 5, &vault.join("vault"));
+        let result = invoke_judge(&cfg, "system", "user");
+        assert!(result.is_ok(), "503 then 200 must succeed: {result:?}");
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "exactly one retry must be issued"
+        );
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn judge_honors_retry_after_on_429_then_succeeds() {
+        let (endpoint, done, server, served) = spawn_scripted_judge(vec![
+            raw_response("429 Too Many Requests", &[("Retry-After", "1")], ""),
+            raw_response("200 OK", &[], JUDGE_OK_BODY),
+        ]);
+        let vault = unique_temp_dir("judge_429");
+        let cfg = judge_test_config(&endpoint, 5, &vault.join("vault"));
+        let started = Instant::now();
+        let result = invoke_judge(&cfg, "system", "user");
+        assert!(result.is_ok(), "429 then 200 must succeed: {result:?}");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The Retry-After wait is observable (about 1s, still within budget).
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "Retry-After wait must be honored"
+        );
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn judge_401_fails_immediately_without_retry() {
+        let (endpoint, done, server, served) = spawn_scripted_judge(vec![
+            raw_response("401 Unauthorized", &[], ""),
+            raw_response("200 OK", &[], JUDGE_OK_BODY),
+        ]);
+        let vault = unique_temp_dir("judge_401");
+        let cfg = judge_test_config(&endpoint, 5, &vault.join("vault"));
+        let result = invoke_judge(&cfg, "system", "user");
+        assert!(result.is_err(), "401 must fail closed");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, VeriGuardError::Auditor(ref m) if m.contains("401")),
+            "401 must surface its status: {err:?}"
+        );
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "non-retryable status must not be retried"
+        );
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn slow_first_attempt_then_hanging_second_stays_within_budget() {
+        // Attempt 1 consumes most of the budget then answers 503; attempt 2
+        // hangs forever (empty scripted entry = hold the connection). The
+        // per-attempt HTTP timeout must be the REMAINING budget, so the total
+        // stays near `timeout_secs` (never ~2x).
+        let (endpoint, done, server, served) = spawn_scripted_judge(vec![
+            raw_response("503 Service Unavailable", &[], ""),
+            String::new(), // second connection: hang (no response at all)
+        ]);
+        let vault = unique_temp_dir("judge_budget_overrun");
+        let cfg = judge_test_config(&endpoint, 2, &vault.join("vault"));
+
+        let started = Instant::now();
+        let result = invoke_judge(&cfg, "system", "user");
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "hanging second attempt must fail closed");
+        assert!(
+            elapsed < Duration::from_millis(2600),
+            "total {elapsed:?} must stay near the 2s budget (well under 2x)"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1900),
+            "the second attempt must have consumed the remaining budget: {elapsed:?}"
+        );
+        assert_eq!(
+            served.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "attempt 2 must actually hit the server"
+        );
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&vault);
+    }
+
+    #[test]
+    fn judge_persistent_503_fails_closed_within_budget() {
+        let script: Vec<String> = (0..8)
+            .map(|_| raw_response("503 Service Unavailable", &[], ""))
+            .collect();
+        let (endpoint, done, server, served) = spawn_scripted_judge(script);
+        let vault = unique_temp_dir("judge_budget");
+        let cfg = judge_test_config(&endpoint, 1, &vault.join("vault"));
+        let started = Instant::now();
+        let result = invoke_judge(&cfg, "system", "user");
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "persistent 503 must fail closed");
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err, VeriGuardError::Auditor(ref m) if m.contains("503") || m.contains("budget")),
+            "error must explain the final failure: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2000),
+            "total time must respect the {}s budget (took {elapsed:?})",
+            cfg.cross_auditor.timeout_secs
+        );
+        assert!(
+            served.load(std::sync::atomic::Ordering::SeqCst) <= 3,
+            "at most JUDGE_MAX_ATTEMPTS connections may be issued"
+        );
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&vault);
     }
 
     #[test]

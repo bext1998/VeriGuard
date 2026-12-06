@@ -57,6 +57,10 @@
             <span id="env-codex" class="badge badge-neutral">檢查中</span>
           </div>
           <div class="env-item">
+            <span class="env-label">DeepSeek Harness (dsh)</span>
+            <span id="env-dsh" class="badge badge-neutral">檢查中</span>
+          </div>
+          <div class="env-item">
             <span class="env-label">既有 VeriGuard</span>
             <span id="env-existing" class="badge badge-neutral">檢查中</span>
           </div>
@@ -128,6 +132,27 @@
               </div>
               <input type="checkbox" role="switch" class="switch-input" id="install-codex" name="install_codex" checked>
             </div>
+
+            <div class="switch-row">
+              <div class="switch-copy">
+                <label for="install-dsh">安裝 DeepSeek Harness 外掛（<code>dsh plugin … add</code>）</label>
+                <span class="muted-text" id="dsh-hint">打包內嵌外掛並以 <code>dsh plugin add</code> 安裝到既有 DSH profile；外掛自帶的 <code>cordis.patch.yml</code> 於載入時組合，安裝器不會修改你的 patch 檔。</span>
+              </div>
+              <input type="checkbox" role="switch" class="switch-input" id="install-dsh" name="install_dsh" checked>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="dsh-profiles">DSH profile（空格分隔；留空＝預設 dsh-tui）</label>
+            <input
+              type="text"
+              id="dsh-profiles"
+              name="dsh_profiles"
+              placeholder="留空 = 預設 dsh-tui"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+            >
           </div>
 
           <div class="separator"></div>

@@ -8,6 +8,10 @@
     contractTemplate: '',
     dirty: false,
     currentConfig: null,
+    // Whether the loaded veriguard.toml explicitly wrote
+    // `[immutable] paths = ...` (an explicit empty list opts OUT of the
+    // generic confirm defaults and must survive a UI save verbatim).
+    immutablePathsExplicit: false,
     grants: [],
     selectedGrantId: null,
     scanSuggestions: [],
@@ -572,7 +576,13 @@
         audit_log: state.currentConfig?.general?.audit_log ?? true,
       },
       immutable: {
-        paths: splitLines($('immutable-paths').value),
+        // Preserve the omitted-vs-explicit contract: send `paths` when the
+        // config explicitly wrote it (even as `[]`) or when the user typed
+        // entries; omit it when the config omitted it and the list is empty.
+        ...(state.immutablePathsExplicit ||
+        splitLines($('immutable-paths').value).length
+          ? { paths: splitLines($('immutable-paths').value) }
+          : {}),
         allow_paths: splitLines($('immutable-allow-paths').value),
       },
       protection: {
@@ -622,8 +632,12 @@
       cfg.general.vault_max_snapshots ?? 500
     );
 
-    $('immutable-paths').value = (cfg.immutable.paths || []).join('\n');
-    $('immutable-allow-paths').value = (cfg.immutable.allow_paths || []).join('\n');
+    // `Array.isArray` distinguishes an explicit `paths = []` from an omitted
+    // key (the backend skips None on serialization), so a UI save keeps the
+    // exact same semantics the file had.
+    state.immutablePathsExplicit = Array.isArray(cfg.immutable?.paths);
+    $('immutable-paths').value = (cfg.immutable?.paths || []).join('\n');
+    $('immutable-allow-paths').value = (cfg.immutable?.allow_paths || []).join('\n');
 
     $('bash-force-git').checked = Boolean(cfg.bash_guard.block_force_git);
     $('bash-inline-interpreters').checked = Boolean(

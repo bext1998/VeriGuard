@@ -41,6 +41,8 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
 | Show the machine-readable CLI contract | `veriguard help --json` |
 | Scan project for protection suggestions | `veriguard scan` |
 | Apply reviewed suggestions (writes veriguard.toml) | `veriguard scan --json --apply` |
+| Enable research protection (writes explicit rules) | `veriguard scan --preset ml-research` |
+| Diagnose installation consistency (read-only) | `veriguard doctor` |
 | Inspect snapshots + disk usage | `veriguard vault log --limit 20` |
 | Machine-readable usage/snapshots | `veriguard vault log --json` |
 | Preview retention/GC | `veriguard vault prune --dry-run` |
@@ -102,6 +104,11 @@ Exit `0` = approved (retry the exact write), `3` = pending_human (give the id to
 human), `2` = denied. The mandatory floor, `eval/`, `tests/`, `benchmarks/`, `.claude/`,
 `.codex/`, `.git/`, `veriguard.toml`, and `locked_grant_mode = "disabled"` can never be
 self-granted. `--uses` currently supports only `1`.
+
+Generic default (no preset): `eval/`, `tests/`, `benchmarks/` are NOT protected
+— writes are allowed and snapshotted. Research assets are protected only when
+the project enabled the `ml-research` preset or listed `[immutable].paths`;
+`veriguard status` shows every effective rule and its source.
 
 If the human declines, choose a different approach that does not touch the protected
 path (or ask them to revise the rule).

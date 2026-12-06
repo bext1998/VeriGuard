@@ -65,6 +65,8 @@ The JSON contains `name`, `version`, `exit_codes`, `notes`, and `commands[]` wit
 | Print shell completions (includes pending ids helper) | `veriguard completions bash` |
 | Suggest project-tailored protection rules | `veriguard scan` |
 | Apply selected suggestions to `veriguard.toml` (human review first) | `veriguard scan --json --apply` |
+| Enable research protection (writes explicit rules) | `veriguard scan --preset ml-research` |
+| Diagnose installation consistency (read-only; host plugin versions, DSH snapshots, project config) | `veriguard doctor` |
 | Inspect snapshots + disk usage | `veriguard vault log --limit 20` |
 | Machine-readable snapshot/usage data | `veriguard vault log --json` |
 | Reclaim vault space (dry-run first) | `veriguard vault prune --dry-run` |

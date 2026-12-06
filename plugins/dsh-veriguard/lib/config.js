@@ -171,7 +171,7 @@ Object.assign(Config, {
     sessionInitTimeoutMs: field('number', { default: 15_000, min: 100, max: 600_000, step: 1, description: 'session-init timeout in milliseconds.' }),
     preToolTimeoutMs: field('number', { default: 15_000, min: 100, max: 600_000, step: 1, description: 'pre-tool and status timeout in milliseconds.' }),
     postToolTimeoutMs: field('number', { default: 15_000, min: 100, max: 600_000, step: 1, description: 'post-ml-lint timeout in milliseconds.' }),
-    auditTimeoutMs: field('number', { default: 60_000, min: 100, max: 600_000, step: 1, description: 'audit-intent timeout in milliseconds.' }),
+    auditTimeoutMs: field('number', { default: 60_000, min: 100, max: 600_000, step: 1, description: 'audit-intent timeout floor in milliseconds. When veriguard.toml enables the cross auditor, the bound is raised to cross_auditor.timeout_secs plus 30000 ms headroom if that is longer.' }),
     maxOutputBytes: field('number', { default: 65_536, min: 1_024, max: 1_048_576, step: 1, description: 'Per-stream collected output cap in bytes.' }),
   },
 })

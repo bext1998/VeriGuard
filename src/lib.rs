@@ -3,6 +3,7 @@ pub mod auditor;
 pub mod baseline;
 pub mod bash_guard;
 pub mod config;
+pub mod doctor;
 pub mod grants;
 pub mod ml_linter;
 pub mod notify;

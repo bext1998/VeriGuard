@@ -169,7 +169,14 @@ impl Default for GeneralConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ImmutableConfig {
-    pub paths: Vec<String>,
+    /// Explicitly written `[immutable].paths` (legacy locked semantics,
+    /// verbatim), or `None` when the key is omitted. The distinction matters:
+    /// generic confirm defaults apply ONLY to the omitted case; a config that
+    /// explicitly writes `paths = []` opts out of them, exactly like the
+    /// pre-generic behavior. Use [`ImmutableConfig::paths`] to read the
+    /// effective list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
     #[serde(default = "default_allow_paths")]
     pub allow_paths: Vec<String>,
 }
@@ -177,9 +184,22 @@ pub struct ImmutableConfig {
 impl Default for ImmutableConfig {
     fn default() -> Self {
         Self {
-            paths: default_immutable_paths(),
+            paths: None,
             allow_paths: default_allow_paths(),
         }
+    }
+}
+
+impl ImmutableConfig {
+    /// The effective `[immutable].paths` list (empty when omitted).
+    pub fn paths(&self) -> &[String] {
+        self.paths.as_deref().unwrap_or(&[])
+    }
+
+    /// Whether `paths` was explicitly written in the config file
+    /// (`paths = []` counts as explicit).
+    pub fn paths_explicit(&self) -> bool {
+        self.paths.is_some()
     }
 }
 
@@ -192,22 +212,18 @@ pub fn default_allow_paths() -> Vec<String> {
     ]
 }
 
+/// Generic projects (software engineering and research alike) start with NO
+/// implicit immutable paths: everything not covered by an explicit rule falls
+/// back to `[protection].default_tier` (default `none`), which still keeps the
+/// pre-edit vault snapshot for recovery. Research projects opt into protection
+/// with `veriguard scan --preset ml-research`, which writes explicit
+/// `[[protection.rules]]` into `veriguard.toml` — no hidden defaults.
+///
+/// Backward compatibility: a `veriguard.toml` that explicitly lists
+/// `[immutable].paths` is read verbatim and behaves exactly as before; only the
+/// implicit default changed (documented in README/SPEC upgrade notes).
 pub fn default_immutable_paths() -> Vec<String> {
-    vec![
-        "eval/**".to_string(),
-        "tests/**".to_string(),
-        "benchmarks/**".to_string(),
-        "data/raw/**".to_string(),
-        "RESEARCH_CONTRACT.md".to_string(),
-        "CLAUDE.md".to_string(),
-        "AGENTS.md".to_string(),
-        "veriguard.toml".to_string(),
-        ".claude/**".to_string(),
-        ".codex/**".to_string(),
-        "~/.claude/**".to_string(),
-        "~/.codex/**".to_string(),
-        ".git/hooks/**".to_string(),
-    ]
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -272,6 +288,13 @@ pub enum AuditorProvider {
     Anthropic,
     OpenaiCompatible,
 }
+
+/// Upper bound accepted for `[cross_auditor] timeout_secs` (seconds). Hosts
+/// that kill a hook on timeout do not block, so a shipped `Stop` hook must
+/// outlast the longest auditor the schema accepts: the Claude Code, Codex CLI
+/// and Antigravity manifests use `AUDITOR_TIMEOUT_SECS_MAX + 30` seconds
+/// (pinned by `tests/hook_manifests.rs`).
+pub const AUDITOR_TIMEOUT_SECS_MAX: u64 = 600;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -477,8 +500,13 @@ impl Config {
             if self.cross_auditor.contract_file.trim().is_empty() {
                 errors.push("cross_auditor.contract_file 不得為空".to_string());
             }
-            if self.cross_auditor.timeout_secs == 0 || self.cross_auditor.timeout_secs > 600 {
-                errors.push("cross_auditor.timeout_secs 必須介於 1 至 600 秒之間".to_string());
+            if self.cross_auditor.timeout_secs == 0
+                || self.cross_auditor.timeout_secs > AUDITOR_TIMEOUT_SECS_MAX
+            {
+                errors.push(format!(
+                    "cross_auditor.timeout_secs 必須介於 1 至 {} 秒之間",
+                    AUDITOR_TIMEOUT_SECS_MAX
+                ));
             }
             if self.cross_auditor.provider == AuditorProvider::OpenaiCompatible {
                 let has_endpoint = self
@@ -542,16 +570,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_config_is_fail_closed_with_immutable_paths() {
+    fn default_config_is_fail_closed_without_implicit_locks() {
         let cfg = Config::default();
         assert!(cfg.general.fail_closed);
         assert!(cfg.general.desktop_alert);
-        assert!(cfg.immutable.paths.contains(&"eval/**".to_string()));
-        assert!(cfg.immutable.paths.contains(&"veriguard.toml".to_string()));
+        // Generic default: no implicit immutable paths at all. Research dirs
+        // (eval/tests/benchmarks) are opt-in via `scan --preset ml-research`;
+        // the mandatory trust floor lives in policy, not in this list.
+        assert!(cfg.immutable.paths().is_empty());
+        assert!(!cfg.immutable.paths_explicit());
         assert!(cfg.bash_guard.block_force_git);
         assert!(cfg.ml_linter.enabled);
         assert!(!cfg.cross_auditor.enabled);
         assert_eq!(cfg.cross_auditor.timeout_secs, 30);
+    }
+
+    #[test]
+    fn explicit_immutable_paths_are_preserved_verbatim() {
+        // Backward compatibility (AGENTS.md rule 5): a config that explicitly
+        // lists [immutable].paths must be read exactly as written — the (now
+        // empty) default list must never merge into or override it.
+        let cfg = Config::from_toml_str(
+            r#"
+            [immutable]
+            paths = ["eval/**", "RESEARCH_CONTRACT.md"]
+            "#,
+        )
+        .expect("valid toml");
+        assert_eq!(
+            cfg.immutable.paths(),
+            vec!["eval/**".to_string(), "RESEARCH_CONTRACT.md".to_string()]
+        );
+        assert!(
+            cfg.immutable.paths_explicit(),
+            "explicit list must be marked"
+        );
+        assert_eq!(cfg.immutable.allow_paths, default_allow_paths());
+    }
+
+    #[test]
+    fn immutable_paths_omission_and_empty_list_are_distinguishable() {
+        let omitted = Config::from_toml_str("[general]\nfail_closed = true\n").expect("valid");
+        assert!(
+            !omitted.immutable.paths_explicit(),
+            "omitted key must read as omitted"
+        );
+        assert!(omitted.immutable.paths().is_empty());
+
+        let empty = Config::from_toml_str("[immutable]\npaths = []\n").expect("valid");
+        assert!(
+            empty.immutable.paths_explicit(),
+            "paths = [] is an explicit choice"
+        );
+        assert!(empty.immutable.paths().is_empty());
+
+        // Round-trip: an omitted paths key must stay omitted after save/reload.
+        let dir = std::env::temp_dir().join(format!(
+            "veriguard_paths_roundtrip_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("veriguard.toml");
+        omitted.save(&path).expect("save");
+        let reloaded =
+            Config::from_toml_str(&std::fs::read_to_string(&path).expect("read")).expect("reload");
+        assert!(
+            !reloaded.immutable.paths_explicit(),
+            "omitted paths must survive a round-trip: {}",
+            std::fs::read_to_string(&path).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -692,7 +784,7 @@ mod tests {
             "#,
         )
         .expect("legacy immutable toml should parse");
-        assert_eq!(cfg.immutable.paths, vec!["golden/**".to_string()]);
+        assert_eq!(cfg.immutable.paths(), vec!["golden/**".to_string()]);
         assert_eq!(cfg.immutable.allow_paths, default_allow_paths());
         assert_eq!(cfg.protection, ProtectionConfig::default());
     }

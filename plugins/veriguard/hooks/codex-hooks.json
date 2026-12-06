@@ -1,5 +1,5 @@
 {
-  "description": "VeriGuard v0.0.3 lifecycle hooks for OpenAI Codex CLI (fail-closed exit code 2)",
+  "description": "VeriGuard v0.0.4 lifecycle hooks for OpenAI Codex CLI (fail-closed exit code 2)",
   "hooks": {
     "SessionStart": [
       {
@@ -42,7 +42,7 @@
           {
             "type": "command",
             "command": "veriguard audit-intent",
-            "timeout": 120
+            "timeout": 630
           }
         ]
       }

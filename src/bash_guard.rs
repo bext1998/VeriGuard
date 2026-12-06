@@ -2234,6 +2234,23 @@ mod tests {
     fn eval_with_rules(cmd: &str, rules: &[&str]) -> HookDecision {
         let mut cfg = Config::default();
         cfg.bash_guard.blocked_commands = rules.iter().map(|rule| rule.to_string()).collect();
+        // Research-preset protection so the red-team semantics (writes into
+        // eval/tests/benchmarks and the contract) stay exercised. Generic
+        // defaults deliberately leave these directories unprotected; tests that
+        // study generic-default behavior use their own configs.
+        cfg.protection.rules.push(crate::config::ProtectionRule {
+            paths: vec![
+                "eval/**".to_string(),
+                "tests/**".to_string(),
+                "benchmarks/**".to_string(),
+                "data/raw/**".to_string(),
+                "RESEARCH_CONTRACT.md".to_string(),
+            ],
+            tier: crate::config::Tier::Locked,
+            allow_single_grant: None,
+            allow_agent_self_grant: false,
+            note: Some("preset ml-research (test)".to_string()),
+        });
         // Keep unit tests hermetic: no grant/audit side effects outside the test sandbox.
         let tmp = std::env::temp_dir().join(format!(
             "veriguard_bash_test_{}_{}",
