@@ -93,9 +93,11 @@ Compress-Archive -Path (Join-Path $Stage "*") -DestinationPath $Archive -Compres
 
 $Hash = (Get-FileHash -Algorithm SHA256 -Path $Archive).Hash.ToLowerInvariant()
 $Line = "$Hash  " + $Name + ".zip"
-# Keep the trailing newline: the publish workflow concatenates these per-target
-# files, and a missing newline glues two checksum entries onto one line.
-Set-Content -Path ($Archive + ".sha256") -Value $Line -Encoding ascii
+# End with exactly one LF: the publish workflow concatenates these per-target
+# files on Linux, so a missing newline glues two entries onto one line and a
+# CRLF (Set-Content's default on Windows) leaves "\r" in the file name, which
+# the SHA256SUMS validation rejects.
+[System.IO.File]::WriteAllText(($Archive + ".sha256"), "$Line`n", [System.Text.Encoding]::ASCII)
 
 Write-Host "[package] $Archive"
 Write-Host $Line
