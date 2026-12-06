@@ -1737,9 +1737,11 @@ mod tests {
     static DSH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Changes the process current directory and restores the original one on
-    /// drop — including on panic.
+    /// drop — including on panic. Only the Windows shim-resolution test uses it.
+    #[cfg(windows)]
     struct CurrentDirGuard(PathBuf);
 
+    #[cfg(windows)]
     impl CurrentDirGuard {
         fn set(path: &Path) -> CurrentDirGuard {
             let original = std::env::current_dir().expect("current dir");
@@ -1748,6 +1750,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     impl Drop for CurrentDirGuard {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.0);
@@ -1985,6 +1988,10 @@ fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
         let _ = fs::remove_dir_all(&root);
     }
 
+    // Windows-only: there resolve_shim walks PATH itself to find npm.cmd /
+    // dsh.cmd. Elsewhere it returns the bare program name and the OS exec
+    // (execvp) searches PATH, never the cwd, so there is nothing to resolve.
+    #[cfg(windows)]
     #[test]
     fn resolve_shim_never_picks_a_same_named_file_in_the_current_directory() {
         let _guard = DSH_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
