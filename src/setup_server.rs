@@ -1353,6 +1353,7 @@ fn install_dsh_profile_once(
     Ok(())
 }
 
+#[cfg(windows)]
 fn add_to_user_path(dir: &Path) -> std::result::Result<bool, String> {
     let dir_str = dir.display().to_string().replace('\'', "''");
     let script = format!(
