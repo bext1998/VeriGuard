@@ -30,3 +30,11 @@ tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 tree-sitter-python = "0.25"
 ureq = { version = "3", features = ["json"] }
+
+[profile.dev]
+# Keep file:line backtraces while cutting PDB/DWARF size and link time.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Skip debuginfo for third-party dependencies to shrink target/debug/deps and speed up linking/CI cache.
+debug = 0

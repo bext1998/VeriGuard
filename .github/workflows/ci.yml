@@ -16,6 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
 
 jobs:
   rust:
@@ -38,8 +39,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.os }}
+          cache-on-failure: true
 
       - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
 
       - name: Clippy
@@ -55,29 +58,14 @@ jobs:
       - name: Test
         run: cargo test --all-targets --locked --no-fail-fast
 
-  plugin-js:
-    name: dsh plugin / node (windows)
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: plugin-js
-
-      - name: Build veriguard (debug)
-        run: cargo build --bin veriguard
-
-      - uses: actions/setup-node@v6
+      - name: Setup Node.js (dsh plugin tests)
+        if: matrix.os == 'windows-latest'
+        uses: actions/setup-node@v6
         with:
           node-version: '20'
 
-      - name: Run plugin tests
+      - name: Run dsh plugin tests
+        if: matrix.os == 'windows-latest'
         working-directory: plugins/dsh-veriguard
         shell: bash
         env:
@@ -98,6 +86,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: installer
+          cache-on-failure: true
 
       - name: Build embedded setup wizard
         shell: pwsh
