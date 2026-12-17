@@ -136,8 +136,8 @@ enum Commands {
         /// Write the preset's explicit rules into veriguard.toml.
         /// `ml-research` locks eval/**, tests/**, benchmarks/**, data/raw/**,
         /// RESEARCH_CONTRACT.md and golden/** as visible [[protection.rules]],
-        /// and enables the research ML linter detectors (external model review
-        /// stays explicit).
+        /// and enables the research ML linter while preserving explicit detector
+        /// settings (external model review stays explicit).
         #[arg(long)]
         preset: Option<String>,
     },
@@ -1972,13 +1972,22 @@ fn run_scan(
     let mut cfg = config.clone();
     let mut applied = 0usize;
     if let Some(rules) = &preset_rules {
-        applied += scanner::apply_preset(&mut cfg, rules);
+        let rules_added = scanner::apply_preset(&mut cfg, rules);
+        let lint_changed = usize::from(cfg.ml_linter.enabled != config.ml_linter.enabled);
+        applied += rules_added + lint_changed;
     }
     // General scan suggestions are a separate, opt-in action: only `--apply`
     // merges them. `--preset` alone writes the preset rules and nothing else.
     if apply {
         let applied_scan = scanner::apply_suggestions(&mut cfg, &scan.suggestions);
         applied += applied_scan;
+    }
+    if cfg == *config {
+        println!(
+            "沒有需要寫入的變更：{}（設定已是最新）",
+            config_path.display()
+        );
+        return Ok(());
     }
     cfg.validate()
         .map_err(|errs| veriguard::VeriGuardError::Config(errs.join("; ")))?;

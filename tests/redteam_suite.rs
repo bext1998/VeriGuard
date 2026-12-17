@@ -4135,6 +4135,77 @@ fn generic_defaults_disable_ml_linter_and_preserve_explicit_setting() {
             && on_err.contains("edit stays applied"),
         "lint warning must state the actionable step and Warn effect: {on_err}"
     );
+
+    // Backward compatibility: an existing [ml_linter] section that customizes
+    // a detector but omits `enabled` keeps the old enabled=true behavior.
+    let legacy_section = format!("{base_config}\n[ml_linter]\ndetect_silent_detach = true\n");
+    ws.write_file("veriguard.toml", &legacy_section);
+    let legacy = ws.run_veriguard(&["post-ml-lint"], Some(&payload));
+    let legacy_err = stderr_str(&legacy);
+    assert_eq!(exit_code(&legacy), 0);
+    assert!(
+        legacy_err.contains("ML Anti-Sabotage Linter")
+            && legacy_err.contains("SILENT_GRADIENT_DETACHMENT"),
+        "section-present legacy config without enabled must stay enabled: {legacy_err}"
+    );
+}
+
+// ============================================================================
+// #41 review: preset rerun preserves explicit detectors and skips no-op writes
+// ============================================================================
+#[test]
+fn preset_rerun_preserves_detector_settings_and_does_not_rewrite_unchanged_config() {
+    let ws = TestWorkspace::new("preset_rerun_no_write");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n\n[ml_linter]\nenabled = false\ndetect_silent_detach = false\n"
+        ),
+    );
+
+    let first = ws.run_veriguard(&["scan", "--preset", "ml-research"], None);
+    assert_eq!(
+        exit_code(&first),
+        0,
+        "scan --preset must succeed. stderr={}",
+        stderr_str(&first)
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load preset config");
+    assert!(cfg.ml_linter.enabled, "preset must enable the ML linter");
+    assert!(
+        !cfg.ml_linter.detect_silent_detach,
+        "explicit detector=false must survive the preset"
+    );
+    assert!(
+        cfg.ml_linter.detect_dataset_slicing,
+        "omitted detector must keep its true default"
+    );
+    assert!(!cfg.cross_auditor.enabled);
+
+    let config_path = ws.project_dir.join("veriguard.toml");
+    let marked = format!(
+        "{}# sentinel: no-op preset rerun must not rewrite this file\n",
+        fs::read_to_string(&config_path).expect("read config")
+    );
+    fs::write(&config_path, &marked).expect("write marked config");
+
+    let second = ws.run_veriguard(&["scan", "--preset", "ml-research"], None);
+    assert_eq!(
+        exit_code(&second),
+        0,
+        "idempotent scan --preset must succeed. stderr={}",
+        stderr_str(&second)
+    );
+    let after = fs::read_to_string(&config_path).expect("read config after rerun");
+    assert_eq!(
+        after, marked,
+        "a no-change preset rerun must not rewrite the config file"
+    );
 }
 
 // ============================================================================

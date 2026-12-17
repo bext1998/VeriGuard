@@ -345,16 +345,22 @@ pub fn lint_post_tool(
 
     // Persisting findings is best-effort: a log-write failure becomes part of
     // the warning and must never abort post-tool grant finalization.
-    let log_status = match append_session_findings(
+    let (log_status, log_persisted) = match append_session_findings(
         config,
         project_root,
         payload.session_id.as_deref(),
         &reported_findings,
     ) {
-        Ok(log_path) => format!("Findings logged to: {}\n", log_path.display()),
-        Err(err) => format!(
-            "[VeriGuard WARN] ML findings could not be written to the session log: {err}; \
-             findings are still reported below and grant finalization continues.\n"
+        Ok(log_path) => (
+            format!("Findings logged to: {}\n", log_path.display()),
+            true,
+        ),
+        Err(err) => (
+            format!(
+                "[VeriGuard WARN] ML findings could not be written to the session log: {err}; \
+                 findings are still reported below and grant finalization continues.\n"
+            ),
+            false,
         ),
     };
 
@@ -370,14 +376,19 @@ pub fn lint_post_tool(
         ));
     }
     msg.push_str(&log_status);
-    msg.push_str(
+    let log_effect = if log_persisted {
+        "findings are stored in the session findings log"
+    } else {
+        "findings could not be stored in the session findings log (see warning above)"
+    };
+    msg.push_str(&format!(
         "ACTION REQUIRED: Review each finding above, then either document/justify in your reply why \
          the change is intentional and matches the user's instructions (and the research contract \
          when one exists), or revert the flagged change now.\n\
          WARN EFFECT: This is a non-blocking warning (exit code 0): the edit stays applied, is not \
-         automatically reverted, is stored in the session findings log, and is included in the next \
-         audit-intent review only if the cross-model auditor is explicitly enabled.",
-    );
+         automatically reverted, {log_effect}, and is included in the next audit-intent review only \
+         when findings were persisted and the cross-model auditor is explicitly enabled."
+    ));
 
     Ok(HookDecision::Warn(msg))
 }
@@ -1689,6 +1700,10 @@ def score_predictions(preds):
                 assert!(msg.contains("non-blocking"), "msg={msg}");
                 assert!(msg.contains("exit code 0"), "msg={msg}");
                 assert!(msg.contains("edit stays applied"), "msg={msg}");
+                assert!(
+                    msg.contains("findings are stored in the session findings log"),
+                    "msg={msg}"
+                );
             }
             other => panic!("expected Warn, got {other:?}"),
         }
@@ -1918,6 +1933,14 @@ def score_predictions(preds):
             HookDecision::Warn(msg) => {
                 assert!(msg.contains("could not be written"), "msg={msg}");
                 assert!(msg.contains("SILENT_GRADIENT_DETACHMENT"), "msg={msg}");
+                assert!(
+                    msg.contains("could not be stored in the session findings log"),
+                    "log-write failure must not claim findings were persisted: {msg}"
+                );
+                assert!(
+                    !msg.contains("findings are stored in the session findings log"),
+                    "log-write failure must not claim findings are stored: {msg}"
+                );
             }
             other => panic!("expected Warn, got {other:?}"),
         }

@@ -1,5 +1,5 @@
 use crate::{Result, VeriGuardError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 /// Top-level VeriGuard configuration loaded from `veriguard.toml`.
@@ -244,30 +244,77 @@ impl Default for BashGuardConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// Python ML anti-sabotage linter settings.
 ///
-/// Disabled by default for new/generic projects so an ordinary Python project
-/// does not receive research-specific warnings unless it opts in. Existing
-/// configs that explicitly set `enabled = true` keep working unchanged;
-/// `veriguard scan --preset ml-research` enables the research lint set.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+/// New/generic projects omit the entire `[ml_linter]` section and therefore
+/// default to disabled, so an ordinary Python project does not receive
+/// research-specific warnings unless it opts in. For backward compatibility,
+/// a config with an existing `[ml_linter]` section that omits `enabled` (for
+/// example an older project that only customizes detector flags) keeps the
+/// legacy default of enabled; explicit `enabled = false` stays disabled.
+/// `veriguard scan --preset ml-research` enables the linter without overriding
+/// explicitly configured detector flags.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MlLinterConfig {
     pub enabled: bool,
     pub detect_silent_detach: bool,
     pub detect_inner_loop_heavy_ops: bool,
     pub detect_dataset_slicing: bool,
     pub detect_bare_except: bool,
-    #[serde(default = "default_true")]
     pub detect_quantization_bypass: bool,
-    #[serde(default = "default_true")]
     pub detect_vram_offload_cheating: bool,
-    #[serde(default = "default_true")]
     pub detect_benchmark_gaming: bool,
+}
+
+impl<'de> Deserialize<'de> for MlLinterConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // When `[ml_linter]` is present, omitted `enabled`/detector keys use
+        // the legacy defaults (enabled=true, all detectors=true). The new
+        // disabled default applies only when the whole section is omitted and
+        // `Config` falls back to `MlLinterConfig::default()`.
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct SectionMlLinterConfig {
+            enabled: bool,
+            detect_silent_detach: bool,
+            detect_inner_loop_heavy_ops: bool,
+            detect_dataset_slicing: bool,
+            detect_bare_except: bool,
+            detect_quantization_bypass: bool,
+            detect_vram_offload_cheating: bool,
+            detect_benchmark_gaming: bool,
+        }
+
+        impl Default for SectionMlLinterConfig {
+            fn default() -> Self {
+                Self {
+                    enabled: true,
+                    detect_silent_detach: true,
+                    detect_inner_loop_heavy_ops: true,
+                    detect_dataset_slicing: true,
+                    detect_bare_except: true,
+                    detect_quantization_bypass: true,
+                    detect_vram_offload_cheating: true,
+                    detect_benchmark_gaming: true,
+                }
+            }
+        }
+
+        let raw = SectionMlLinterConfig::deserialize(deserializer)?;
+        Ok(Self {
+            enabled: raw.enabled,
+            detect_silent_detach: raw.detect_silent_detach,
+            detect_inner_loop_heavy_ops: raw.detect_inner_loop_heavy_ops,
+            detect_dataset_slicing: raw.detect_dataset_slicing,
+            detect_bare_except: raw.detect_bare_except,
+            detect_quantization_bypass: raw.detect_quantization_bypass,
+            detect_vram_offload_cheating: raw.detect_vram_offload_cheating,
+            detect_benchmark_gaming: raw.detect_benchmark_gaming,
+        })
+    }
 }
 
 impl Default for MlLinterConfig {
@@ -727,6 +774,25 @@ mod tests {
         )
         .expect("valid explicit disable");
         assert!(!explicit_off.ml_linter.enabled);
+
+        // Legacy section-present configs that customize detectors without
+        // writing `enabled` keep the old enabled=true default.
+        let legacy_custom_detector = Config::from_toml_str(
+            r#"
+            [ml_linter]
+            detect_silent_detach = false
+            "#,
+        )
+        .expect("legacy custom detector config");
+        assert!(
+            legacy_custom_detector.ml_linter.enabled,
+            "existing [ml_linter] section without enabled must keep legacy enabled=true"
+        );
+        assert!(!legacy_custom_detector.ml_linter.detect_silent_detach);
+        assert!(legacy_custom_detector.ml_linter.detect_dataset_slicing);
+
+        let empty_section = Config::from_toml_str("[ml_linter]\n").expect("empty section");
+        assert!(empty_section.ml_linter.enabled);
     }
 
     #[test]

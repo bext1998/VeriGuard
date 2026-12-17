@@ -189,8 +189,9 @@ blocked_commands = [
 [ml_linter]
 # Python ML anti-sabotage lint is OPTIONAL and OFF by default for new/generic
 # projects. Existing configs that explicitly set enabled = true keep working.
-# `veriguard scan --preset ml-research` enables this linter and all research
-# detectors below. Warnings are non-blocking (exit 0, edit remains applied).
+# `veriguard scan --preset ml-research` enables this linter while preserving
+# explicit detector settings below. Warnings are non-blocking (exit 0, edit
+# remains applied).
 enabled = false
 
 # Detect covert gradient detachment (`x.detach()`, `.detach().cpu()`, `with torch.no_grad():` in train loops).
