@@ -376,6 +376,7 @@ fn decide_path(
         tool: ctx.tool,
         session_id: ctx.session_id,
         raw_path: effective,
+        resolved_path: None,
         header,
         advice,
     };

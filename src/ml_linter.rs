@@ -305,11 +305,7 @@ pub fn lint_post_tool(
             continue;
         }
 
-        let resolved = if path_obj.is_absolute() {
-            path_obj.to_path_buf()
-        } else {
-            project_root.join(path_obj)
-        };
+        let resolved = crate::policy::resolve_payload_target_path(&raw_path, payload, project_root);
 
         if !resolved.is_file() {
             continue;

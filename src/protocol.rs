@@ -115,17 +115,39 @@ impl HookPayload {
     }
 
     /// Codex `apply_patch` events carry the raw patch in `tool_input.command`.
-    /// Reject events that do not contain parseable change data with at least
-    /// one file target, so a malformed event can never fail open.
+    /// Validate the patch body itself (not just generic path fields): missing,
+    /// malformed, or target-less official patch data fails closed.
     pub fn validate_apply_patch_change_data(&self) -> Result<()> {
-        if self.is_apply_patch_tool() && self.extract_file_paths().is_empty() {
+        if self.is_apply_patch_tool() && !self.has_valid_apply_patch_change_data() {
             return Err(VeriGuardError::Protocol(
-                "apply_patch hook event is missing valid change data: expected a non-empty \
-                 patch in tool_input.command naming at least one file target"
+                "apply_patch hook event is missing valid change data: expected a valid \
+                 Codex apply_patch payload in tool_input.command naming at least one file target"
                     .to_string(),
             ));
         }
         Ok(())
+    }
+
+    /// Whether an `apply_patch` event carries valid patch content (not merely
+    /// generic path fields such as `file_path` alongside a missing/broken patch).
+    fn has_valid_apply_patch_change_data(&self) -> bool {
+        if let Some(raw_patch) = self.tool_input.as_str() {
+            return patch_text_is_valid_change_data(raw_patch, false);
+        }
+        let Some(obj) = self.tool_input.as_object() else {
+            return false;
+        };
+        if obj.contains_key("command") {
+            return obj
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|patch| patch_text_is_valid_change_data(patch, true));
+        }
+        ["patch", "diff", "patch_text", "input"].iter().any(|key| {
+            obj.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|patch| patch_text_is_valid_change_data(patch, false))
+        })
     }
 
     /// Extract candidate file paths from `tool_input` across common Claude Code & Codex schemas:
@@ -184,7 +206,7 @@ impl HookPayload {
             }
             for key in patch_keys {
                 if let Some(patch) = obj.get(key).and_then(Value::as_str) {
-                    for path in extract_paths_from_patch(patch) {
+                    for path in extract_paths_from_patch_text(patch) {
                         push_unique(&path);
                     }
                 }
@@ -192,7 +214,7 @@ impl HookPayload {
         }
 
         if let Some(raw_patch) = self.tool_input.as_str() {
-            for path in extract_paths_from_patch(raw_patch) {
+            for path in extract_paths_from_patch_text(raw_patch) {
                 push_unique(&path);
             }
         }
@@ -256,27 +278,256 @@ impl HookPayload {
     }
 }
 
-/// Extract file paths referenced in unified diffs or Codex `apply_patch` payloads.
-fn extract_paths_from_patch(patch: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        for prefix in [
-            "*** Update File:",
-            "*** Add File:",
-            "*** Delete File:",
-            "*** Move to:",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let p = rest.trim();
-                if !p.is_empty() {
-                    paths.push(p.to_string());
+/// Extract file paths from Codex `apply_patch` or unified diff text.
+///
+/// Codex `apply_patch` is a stateful format: `*** Update/Add/Delete File:`
+/// and `*** Move to:` are headers only at column 0 in valid section positions.
+/// Context (` `), added (`+`), and removed (`-`) body lines are never treated
+/// as headers, even when their content looks like a marker.
+pub fn extract_paths_from_patch_text(patch: &str) -> Vec<String> {
+    let parsed = parse_codex_apply_patch(patch, false);
+    if parsed.has_codex_markers {
+        parsed.paths
+    } else {
+        extract_paths_from_unified_diff(patch)
+    }
+}
+
+fn patch_text_is_valid_change_data(patch: &str, require_envelope: bool) -> bool {
+    if patch.trim().is_empty() {
+        return false;
+    }
+    let parsed = parse_codex_apply_patch(patch, require_envelope);
+    if parsed.has_codex_markers || require_envelope {
+        return parsed.valid && !parsed.paths.is_empty();
+    }
+    !extract_paths_from_unified_diff(patch).is_empty()
+}
+
+#[derive(Debug)]
+struct ParsedPatch {
+    paths: Vec<String>,
+    valid: bool,
+    has_codex_markers: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PatchSection {
+    Outside,
+    Add { has_body: bool },
+    Update { has_change: bool, moved: bool },
+    Delete,
+}
+
+impl PatchSection {
+    fn is_valid(self) -> bool {
+        match self {
+            PatchSection::Outside | PatchSection::Delete => true,
+            PatchSection::Add { has_body } => has_body,
+            PatchSection::Update { has_change, .. } => has_change,
+        }
+    }
+}
+
+fn header_path<'a>(line: &'a str, marker: &str) -> Option<std::result::Result<&'a str, ()>> {
+    let rest = line.strip_prefix(marker)?;
+    let path = rest.trim();
+    if path.is_empty() {
+        Some(Err(()))
+    } else {
+        Some(Ok(path))
+    }
+}
+
+fn line_starts_codex_marker(line: &str) -> bool {
+    [
+        "*** Add File:",
+        "*** Update File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ]
+    .iter()
+    .any(|marker| line.starts_with(marker))
+}
+
+fn push_parsed_path(parsed: &mut ParsedPatch, result: std::result::Result<&str, ()>) {
+    match result {
+        Ok(path) => parsed.paths.push(path.to_string()),
+        Err(()) => parsed.valid = false,
+    }
+}
+
+fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
+    let lines: Vec<&str> = patch.lines().collect();
+    let has_codex_markers = lines
+        .iter()
+        .any(|line| line_starts_codex_marker(line) || line.trim_end() == "*** Begin Patch");
+    let mut parsed = ParsedPatch {
+        paths: Vec::new(),
+        valid: true,
+        has_codex_markers,
+    };
+    let Some(first_nonempty) = lines.iter().position(|line| !line.trim().is_empty()) else {
+        parsed.valid = false;
+        return parsed;
+    };
+    let first_line = lines[first_nonempty].trim();
+    let has_begin = first_line == "*** Begin Patch";
+    if require_envelope && !has_begin {
+        parsed.valid = false;
+        return parsed;
+    }
+    if !has_begin && first_line == "*** End Patch" {
+        parsed.valid = false;
+        return parsed;
+    }
+
+    let mut index = if has_begin {
+        first_nonempty + 1
+    } else {
+        first_nonempty
+    };
+    let mut end_seen = false;
+    let mut section = PatchSection::Outside;
+
+    while index < lines.len() {
+        let line = lines[index];
+        index += 1;
+
+        if end_seen {
+            if !line.trim().is_empty() {
+                parsed.valid = false;
+            }
+            continue;
+        }
+
+        // Context lines may start with a space and look like `*** End Patch`;
+        // only a column-0 marker terminates the patch.
+        if line.trim_end() == "*** End Patch" {
+            if !section.is_valid() {
+                parsed.valid = false;
+            }
+            section = PatchSection::Outside;
+            end_seen = true;
+            continue;
+        }
+
+        if let Some(result) = header_path(line, "*** Add File:") {
+            if !section.is_valid() {
+                parsed.valid = false;
+            }
+            push_parsed_path(&mut parsed, result);
+            section = PatchSection::Add { has_body: false };
+            continue;
+        }
+        if let Some(result) = header_path(line, "*** Update File:") {
+            if !section.is_valid() {
+                parsed.valid = false;
+            }
+            push_parsed_path(&mut parsed, result);
+            section = PatchSection::Update {
+                has_change: false,
+                moved: false,
+            };
+            continue;
+        }
+        if let Some(result) = header_path(line, "*** Delete File:") {
+            if !section.is_valid() {
+                parsed.valid = false;
+            }
+            push_parsed_path(&mut parsed, result);
+            section = PatchSection::Delete;
+            continue;
+        }
+        if let Some(result) = header_path(line, "*** Move to:") {
+            match section {
+                PatchSection::Update {
+                    has_change: false,
+                    moved: false,
+                } => {
+                    push_parsed_path(&mut parsed, result);
+                    section = PatchSection::Update {
+                        has_change: false,
+                        moved: true,
+                    };
+                }
+                _ => parsed.valid = false,
+            }
+            continue;
+        }
+
+        match &mut section {
+            PatchSection::Outside => {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if has_begin
+                    && parsed.paths.is_empty()
+                    && line
+                        .strip_prefix("*** Environment ID:")
+                        .is_some_and(|id| !id.trim().is_empty())
+                {
+                    continue;
+                }
+                parsed.valid = false;
+            }
+            PatchSection::Add { has_body } => {
+                if line.starts_with('+') {
+                    *has_body = true;
+                } else {
+                    parsed.valid = false;
+                }
+            }
+            PatchSection::Delete => {
+                parsed.valid = false;
+            }
+            PatchSection::Update { has_change, .. } => {
+                if line == "@@" || line.starts_with("@@ ") {
+                    // Context marker; change lines must follow.
+                } else if line.trim_end() == "*** End of File" {
+                    if !*has_change {
+                        parsed.valid = false;
+                    }
+                } else if line.is_empty()
+                    || line.starts_with(' ')
+                    || line.starts_with('+')
+                    || line.starts_with('-')
+                {
+                    *has_change = true;
+                } else {
+                    parsed.valid = false;
                 }
             }
         }
-        if let Some(rest) = trimmed
+    }
+
+    if !section.is_valid() {
+        parsed.valid = false;
+    }
+    if has_begin && !end_seen {
+        parsed.valid = false;
+    }
+    parsed
+}
+
+fn extract_paths_from_unified_diff(patch: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut in_hunk = false;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if in_hunk {
+            continue;
+        }
+        if let Some(rest) = line
             .strip_prefix("+++ ")
-            .or_else(|| trimmed.strip_prefix("--- "))
+            .or_else(|| line.strip_prefix("--- "))
         {
             let token = rest.split_whitespace().next().unwrap_or("");
             if token != "/dev/null" && !token.is_empty() {
@@ -296,6 +547,7 @@ fn extract_paths_from_patch(patch: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn extracts_paths_from_direct_and_patch_inputs() {
@@ -312,13 +564,72 @@ mod tests {
         let paths = payload.extract_file_paths();
         assert_eq!(
             paths,
-            vec![
-                "src/train.py",
-                "eval/score.py",
-                "tests/test_eval.py",
-                "benchmarks/run.py"
-            ]
+            vec!["src/train.py", "eval/score.py", "tests/test_eval.py"]
         );
+    }
+
+    #[test]
+    fn ignores_codex_patch_body_lookalikes_and_validates_patch_content() {
+        let lookalikes =
+            include_str!("../tests/fixtures/codex/apply_patch_pre_body_lookalikes.json");
+        let payload = HookPayload::from_json_str(lookalikes).expect("lookalike fixture decodes");
+        assert_eq!(payload.extract_file_paths(), vec!["src/train.py"]);
+
+        let move_raw = r##"{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: src/old.py\n*** Move to: src/new.py\n@@\n-old\n+new\n*** End Patch\n"}}"##;
+        let move_payload = HookPayload::from_json_str(move_raw).expect("move patch decodes");
+        assert_eq!(
+            move_payload.extract_file_paths(),
+            vec!["src/old.py", "src/new.py"]
+        );
+
+        let unified_raw = r##"{"tool_name":"apply_patch","tool_input":{"diff":"diff --git a/tests/a.py b/tests/a.py\n--- a/tests/a.py\n+++ b/tests/a.py\n@@\n--- a/fake.py\n+++ b/fake.py\n"}}"##;
+        let unified = HookPayload::from_json_str(unified_raw).expect("unified diff decodes");
+        assert_eq!(unified.extract_file_paths(), vec!["tests/a.py"]);
+
+        for (label, payload) in [
+            (
+                "empty update hunk with file_path",
+                json!({
+                    "tool_name": "apply_patch",
+                    "tool_input": {
+                        "command": "*** Begin Patch\n*** Update File: src/train.py\n*** End Patch\n",
+                        "file_path": "src/train.py"
+                    }
+                }),
+            ),
+            (
+                "garbage with file_path",
+                json!({
+                    "tool_name": "apply_patch",
+                    "tool_input": {
+                        "command": "not a patch",
+                        "file_path": "src/train.py"
+                    }
+                }),
+            ),
+            (
+                "missing patch body with file_path",
+                json!({
+                    "tool_name": "apply_patch",
+                    "tool_input": { "file_path": "src/train.py" }
+                }),
+            ),
+            (
+                "missing end marker with file_path",
+                json!({
+                    "tool_name": "apply_patch",
+                    "tool_input": {
+                        "command": "*** Begin Patch\n*** Update File: src/train.py\n@@\n-old\n+new\n",
+                        "file_path": "src/train.py"
+                    }
+                }),
+            ),
+        ] {
+            assert!(
+                HookPayload::from_json_str(&payload.to_string()).is_err(),
+                "{label} must fail closed"
+            );
+        }
     }
 
     #[test]

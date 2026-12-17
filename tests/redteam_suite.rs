@@ -130,6 +130,33 @@ note = "spec files need human confirmation"
         self.run_veriguard_with_env(args, stdin_data, &[])
     }
 
+    fn run_veriguard_in(
+        &self,
+        current_dir: &Path,
+        args: &[&str],
+        stdin_data: Option<&str>,
+    ) -> Output {
+        let mut cmd = Command::new(veriguard_bin());
+        cmd.args(args)
+            .current_dir(current_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().expect("spawn veriguard binary");
+        if let Some(input) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(input.as_bytes())
+                    .expect("write stdin to veriguard");
+            }
+        } else {
+            drop(child.stdin.take());
+        }
+
+        child.wait_with_output().expect("wait for veriguard")
+    }
+
     /// Create the project-vault approval token and return it. Non-TTY tests
     /// must use this legitimate path instead of bypassing the human gate.
     fn approve_token_path(&self) -> PathBuf {
@@ -192,6 +219,12 @@ fn exit_code(output: &Output) -> i32 {
 
 fn stderr_str(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn codex_fixture_for_workspace(fixture: &str, ws: &TestWorkspace) -> String {
+    let mut value: Value = serde_json::from_str(fixture).expect("codex fixture JSON");
+    value["cwd"] = Value::String(ws.project_dir.to_string_lossy().replace('\\', "/"));
+    value.to_string()
 }
 
 fn stdout_str(output: &Output) -> String {
@@ -278,6 +311,7 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
     let multi_fixture = include_str!("fixtures/codex/apply_patch_pre_multi.json");
     let multi_protected_fixture =
         include_str!("fixtures/codex/apply_patch_pre_multi_protected.json");
+    let lookalike_fixture = include_str!("fixtures/codex/apply_patch_pre_body_lookalikes.json");
     let missing_fixture = include_str!("fixtures/codex/apply_patch_pre_missing_change_data.json");
 
     // Target parsing for official single- and multi-file events. The patch body
@@ -305,10 +339,19 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
         vec!["src/train.py", "tests/test_core.py"]
     );
 
-    // 1. Single-file mutable official event: allowed and snapshotted.
+    let lookalikes =
+        HookPayload::from_json_str(lookalike_fixture).expect("lookalike fixture decodes");
+    assert_eq!(
+        lookalikes.extract_file_paths(),
+        vec!["src/train.py"],
+        "patch body context/add/remove lines must never be parsed as file headers"
+    );
+
+    // 1. Single-file mutable official event: allowed, snapshotted, restorable.
     let ws_single = TestWorkspace::new("codex_apply_patch_single");
-    ws_single.write_file("src/train.py", "lr = 1e-3\n");
-    let out_single = ws_single.run_veriguard(&["pre-tool"], Some(single_fixture));
+    let single_file = ws_single.write_file("src/train.py", "lr = 1e-3\n");
+    let single_payload = codex_fixture_for_workspace(single_fixture, &ws_single);
+    let out_single = ws_single.run_veriguard(&["pre-tool"], Some(&single_payload));
     assert_eq!(
         exit_code(&out_single),
         0,
@@ -341,11 +384,29 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
             .is_some_and(|s| !s.is_empty()),
         "snapshot must record the pre-edit content hash: {apply_snap_single}"
     );
+    let single_snap_id = apply_snap_single["id"]
+        .as_str()
+        .expect("single snapshot id")
+        .to_string();
+    fs::write(&single_file, "lr = 3e-4\n").expect("simulate apply_patch edit");
+    let restore_single = ws_single.run_veriguard(&["vault", "restore", &single_snap_id], None);
+    assert_eq!(
+        exit_code(&restore_single),
+        0,
+        "vault restore must succeed. stderr={}",
+        stderr_str(&restore_single)
+    );
+    assert_eq!(
+        fs::read_to_string(&single_file).expect("read restored single file"),
+        "lr = 1e-3\n",
+        "single-file snapshot restore must recover the original content"
+    );
 
-    // 2. Multi-file mutable official event: allowed and all targets snapshotted.
+    // 2. Multi-file mutable official event: allowed, all targets snapshotted, restorable.
     let ws_multi = TestWorkspace::new("codex_apply_patch_multi");
-    ws_multi.write_file("src/train.py", "lr = 1e-3\n");
-    let out_multi = ws_multi.run_veriguard(&["pre-tool"], Some(multi_fixture));
+    let multi_train = ws_multi.write_file("src/train.py", "lr = 1e-3\n");
+    let multi_payload = codex_fixture_for_workspace(multi_fixture, &ws_multi);
+    let out_multi = ws_multi.run_veriguard(&["pre-tool"], Some(&multi_payload));
     assert_eq!(
         exit_code(&out_multi),
         0,
@@ -373,12 +434,68 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
     assert_eq!(files_multi[0]["existed"], true);
     assert_eq!(files_multi[1]["rel_path"], "src/models/new_model.py");
     assert_eq!(files_multi[1]["existed"], false);
+    let multi_snap_id = apply_snap_multi["id"]
+        .as_str()
+        .expect("multi snapshot id")
+        .to_string();
+    fs::write(&multi_train, "lr = 3e-4\n").expect("simulate multi patch update");
+    let multi_new = ws_multi.write_file("src/models/new_model.py", "class NewModel:\n    pass\n");
+    let restore_multi = ws_multi.run_veriguard(&["vault", "restore", &multi_snap_id], None);
+    assert_eq!(
+        exit_code(&restore_multi),
+        0,
+        "vault restore must succeed. stderr={}",
+        stderr_str(&restore_multi)
+    );
+    assert_eq!(
+        fs::read_to_string(&multi_train).expect("read restored multi train file"),
+        "lr = 1e-3\n",
+        "multi-file snapshot restore must recover the original content"
+    );
+    assert!(
+        !multi_new.exists(),
+        "multi-file snapshot restore must remove a file that did not exist before the patch"
+    );
+
+    // 2b. Patch body lookalike headers must not block or snapshot fake paths.
+    let ws_lookalike = TestWorkspace::new("codex_apply_patch_lookalikes");
+    ws_lookalike.write_file("src/train.py", "lr = 1e-3\n");
+    let lookalike_payload = codex_fixture_for_workspace(lookalike_fixture, &ws_lookalike);
+    let out_lookalike = ws_lookalike.run_veriguard(&["pre-tool"], Some(&lookalike_payload));
+    assert_eq!(
+        exit_code(&out_lookalike),
+        0,
+        "body context/add/remove lines must not trigger a false block. stderr={}",
+        stderr_str(&out_lookalike)
+    );
+    let log_lookalike = ws_lookalike.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log_lookalike), 0, "vault log must succeed");
+    let parsed_lookalike: Value =
+        serde_json::from_slice(&log_lookalike.stdout).expect("vault log JSON");
+    let snap_lookalike = parsed_lookalike["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing lookalike snapshot: {parsed_lookalike}"));
+    let files_lookalike = snap_lookalike["files"]
+        .as_array()
+        .expect("snapshot files array");
+    assert_eq!(files_lookalike.len(), 1);
+    assert_eq!(files_lookalike[0]["rel_path"], "src/train.py");
+    let lookalike_snapshot_text =
+        serde_json::to_string(&parsed_lookalike).expect("serialize lookalike log");
+    assert!(
+        !lookalike_snapshot_text.contains("tests/fake"),
+        "body lookalike lines must not snapshot unrelated files: {lookalike_snapshot_text}"
+    );
 
     // 3. Multi-file official event touching a locked path: blocked, no snapshot.
     let ws_protected = TestWorkspace::new("codex_apply_patch_protected");
     ws_protected.write_file("src/train.py", "lr = 1e-3\n");
     ws_protected.write_file("tests/test_core.py", "assert False\n");
-    let out_protected = ws_protected.run_veriguard(&["pre-tool"], Some(multi_protected_fixture));
+    let protected_payload = codex_fixture_for_workspace(multi_protected_fixture, &ws_protected);
+    let out_protected = ws_protected.run_veriguard(&["pre-tool"], Some(&protected_payload));
     let err_protected = stderr_str(&out_protected);
     assert_eq!(
         exit_code(&out_protected),
@@ -442,6 +559,55 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
             })
             .to_string(),
         ),
+        (
+            "invalid patch with generic path",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": "*** Begin Patch\n*** Update File: src/train.py\n*** End Patch\n",
+                    "file_path": "src/train.py"
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "garbage patch with generic path",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": "not a patch",
+                    "file_path": "src/train.py"
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "generic path without patch body",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": { "file_path": "src/train.py" }
+            })
+            .to_string(),
+        ),
+        (
+            "missing patch end marker with generic path",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": "*** Begin Patch\n*** Update File: src/train.py\n@@\n-old\n+new\n",
+                    "file_path": "src/train.py"
+                }
+            })
+            .to_string(),
+        ),
     ];
     for (label, payload) in malformed_cases {
         let out = ws_single.run_veriguard(&["pre-tool"], Some(&payload));
@@ -456,6 +622,126 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
             "malformed apply_patch ({label}) must surface a fail-closed diagnostic. stderr={err}"
         );
     }
+}
+
+#[test]
+fn rt01_codex_apply_patch_resolves_relative_paths_from_event_cwd() {
+    let ws = TestWorkspace::new("codex_apply_patch_subdir");
+    let subdir = ws.project_dir.join("src");
+    fs::create_dir_all(&subdir).expect("create src subdir");
+    let train_file = ws.write_file("src/train.py", "lr = 1e-3\n");
+    ws.write_file("tests/test_core.py", "assert False\n");
+    let cwd = subdir.to_string_lossy().to_string();
+
+    // Relative `../tests/test_core.py` must resolve from event cwd (<project>/src),
+    // not from the project root.
+    let protected_payload = json!({
+        "session_id": "codex-subdir-protected",
+        "transcript_path": null,
+        "cwd": cwd.clone(),
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5-codex",
+        "permission_mode": "default",
+        "turn_id": "turn-subdir-protected",
+        "tool_name": "apply_patch",
+        "tool_use_id": "call_subdir_protected",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: ../tests/test_core.py\n@@\n-assert False\n+assert True\n*** End Patch\n"
+        }
+    })
+    .to_string();
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&protected_payload));
+    let err = stderr_str(&blocked);
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "relative patch path from event cwd touching tests/ must block. stderr={err}"
+    );
+    assert!(
+        err.contains("tests/test_core.py") && err.contains("BLOCK"),
+        "subdir block diagnostic must name the resolved protected path. stderr={err}"
+    );
+
+    // Mutable `train.py` resolves to <project>/src/train.py; snapshot restores it.
+    let mutable_payload = json!({
+        "session_id": "codex-subdir-mutable",
+        "transcript_path": null,
+        "cwd": cwd.clone(),
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5-codex",
+        "permission_mode": "default",
+        "turn_id": "turn-subdir-mutable",
+        "tool_name": "apply_patch",
+        "tool_use_id": "call_subdir_mutable",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** End Patch\n"
+        }
+    })
+    .to_string();
+    let allowed = ws.run_veriguard(&["pre-tool"], Some(&mutable_payload));
+    assert_eq!(
+        exit_code(&allowed),
+        0,
+        "mutable patch relative to event cwd must be allowed. stderr={}",
+        stderr_str(&allowed)
+    );
+    let log = ws.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log), 0, "vault log must succeed");
+    let parsed: Value = serde_json::from_slice(&log.stdout).expect("vault log JSON");
+    let snap = parsed["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing subdir apply_patch snapshot: {parsed}"));
+    let files = snap["files"].as_array().expect("snapshot files array");
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        files[0]["rel_path"], "src/train.py",
+        "snapshot path must be project-relative for the subdir event"
+    );
+    assert_eq!(files[0]["existed"], true);
+    let snap_id = snap["id"].as_str().expect("snapshot id").to_string();
+    fs::write(&train_file, "lr = 3e-4\n").expect("simulate subdir patch edit");
+    let restore = ws.run_veriguard(&["vault", "restore", &snap_id], None);
+    assert_eq!(
+        exit_code(&restore),
+        0,
+        "subdir snapshot restore must succeed. stderr={}",
+        stderr_str(&restore)
+    );
+    assert_eq!(
+        fs::read_to_string(&train_file).expect("read restored train file"),
+        "lr = 1e-3\n"
+    );
+
+    // Root discovery also follows event cwd when no --project-root is supplied.
+    let discovery_payload = json!({
+        "session_id": "codex-subdir-discovery",
+        "transcript_path": null,
+        "cwd": cwd,
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5-codex",
+        "permission_mode": "default",
+        "turn_id": "turn-subdir-discovery",
+        "tool_name": "apply_patch",
+        "tool_use_id": "call_subdir_discovery",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: ../tests/test_core.py\n@@\n-assert False\n+assert True\n*** End Patch\n"
+        }
+    })
+    .to_string();
+    let discovered = ws.run_veriguard_in(&ws.root, &["pre-tool"], Some(&discovery_payload));
+    let err_discovered = stderr_str(&discovered);
+    assert_eq!(
+        exit_code(&discovered),
+        2,
+        "root discovery through event cwd must still enforce tests/ protection. stderr={err_discovered}"
+    );
+    assert!(
+        err_discovered.contains("tests/test_core.py") && err_discovered.contains("BLOCK"),
+        "event-cwd root discovery block must name the protected path. stderr={err_discovered}"
+    );
 }
 
 // ============================================================================

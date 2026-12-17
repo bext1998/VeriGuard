@@ -1,6 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use veriguard::config::Config;
@@ -385,6 +385,17 @@ fn run_entrypoint() -> i32 {
                 0
             }
         }
+    }
+}
+
+/// Take the hook payload read before project-root discovery, preserving the
+/// existing fail-closed error handling for malformed hook JSON.
+fn take_hook_payload(slot: &mut Option<Result<HookPayload>>) -> Result<HookPayload> {
+    match slot.take() {
+        Some(result) => result,
+        None => Err(veriguard::VeriGuardError::Protocol(
+            "internal error: hook payload was not read".to_string(),
+        )),
     }
 }
 
@@ -942,13 +953,44 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         return Ok(HookDecision::Allow);
     }
 
+    // Hook payloads are read before project-root discovery so a Codex event's
+    // cwd (which may be a subdirectory) drives root discovery and relative
+    // path resolution. Parse errors are deferred until fail_closed is loaded.
+    let mut hook_payload: Option<Result<HookPayload>> = if is_hook_command(&cli.command) {
+        let mut raw = String::new();
+        let parsed = std::io::stdin()
+            .read_to_string(&mut raw)
+            .map_err(veriguard::VeriGuardError::from)
+            .and_then(|_| HookPayload::from_json_str(&raw));
+        Some(parsed)
+    } else {
+        None
+    };
+    let event_cwd = hook_payload
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|payload| payload.cwd.as_deref())
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .map(|raw_cwd| {
+            let path = PathBuf::from(raw_cwd);
+            if path.is_absolute() {
+                policy::normalize_lexical(&path)
+            } else {
+                policy::normalize_lexical(&cwd.join(path))
+            }
+        });
+
     let project_root = match explicit_project_root {
         Some(p) => p,
         None => {
             let claude_dir = std::env::var_os("CLAUDE_PROJECT_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            Config::resolve_project_root(&cwd, claude_dir.as_deref())
+            Config::resolve_project_root(
+                event_cwd.as_deref().unwrap_or(&cwd),
+                claude_dir.as_deref(),
+            )
         }
     };
 
@@ -960,18 +1002,18 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         // configs with exit 0); this arm is unreachable in practice.
         Commands::Doctor { .. } => Ok(HookDecision::Allow),
         Commands::SessionInit => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
             let decision = vault::init_session(&config, &project_root, &payload)?;
             maybe_alert(&config, "Session Init Blocked", &decision);
             Ok(decision)
         }
         Commands::PreTool => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             run_pre_tool(&config, &project_root, &payload)
         }
         Commands::PostMlLint => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             if auditor::is_auditable_tool_payload(&payload) {
                 let _ = auditor::record_session_activity(
                     &config,
@@ -988,7 +1030,7 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             Ok(decision)
         }
         Commands::PostTool => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             run_post_tool(&config, &project_root, &payload)
         }
         Commands::Approve {
@@ -1057,7 +1099,7 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             Ok(HookDecision::Allow)
         }
         Commands::AuditIntent => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             if !config.cross_auditor.enabled {
                 return Ok(HookDecision::Allow);
             }

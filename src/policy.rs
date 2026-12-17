@@ -835,6 +835,7 @@ pub(crate) struct ProtectionAttempt<'a> {
     pub tool: &'a str,
     pub session_id: Option<&'a str>,
     pub raw_path: &'a str,
+    pub resolved_path: Option<&'a str>,
     pub header: &'a str,
     pub advice: Option<&'a str>,
 }
@@ -866,6 +867,7 @@ pub fn enforce_protection_path(
         tool,
         session_id,
         raw_path,
+        resolved_path: None,
         header,
         advice,
     };
@@ -880,7 +882,8 @@ pub(crate) fn enforce_protection_path_with_attempt(
 ) -> Result<EnforceOutcome> {
     let raw_path = attempt.raw_path;
     let tool = attempt.tool;
-    let Some((pattern, entry)) = matcher.match_protection(raw_path) else {
+    let match_path = attempt.resolved_path.unwrap_or(raw_path);
+    let Some((pattern, entry)) = matcher.match_protection(match_path) else {
         if config.protection.default_tier == DefaultTier::Audit {
             auditlog::try_append_event(
                 config,
@@ -932,7 +935,10 @@ pub(crate) fn enforce_protection_path_with_attempt(
             Ok(EnforceOutcome::DelegatedSkip)
         }
         ResolvedTier::Locked | ResolvedTier::Confirm => {
-            let resolved = normalize_path(raw_path, project_root);
+            let resolved = match attempt.resolved_path {
+                Some(resolved) => PathBuf::from(resolved),
+                None => normalize_path(raw_path, project_root),
+            };
             let resolved_str = to_forward_slash(&resolved);
             let rel = project_relative_path(project_root, &resolved).unwrap_or_default();
             let current_sha = grants::current_file_sha(&resolved_str);
@@ -1159,11 +1165,14 @@ pub fn evaluate_pre_tool(
     let session = payload.session_id.as_deref();
 
     for path in &target_paths {
+        let resolved = resolve_payload_target_path(path, payload, project_root);
+        let resolved_str = to_forward_slash(&resolved);
         let header = format!("Tool '{tool}' attempted to modify a protected path");
         let attempt = ProtectionAttempt {
             tool,
             session_id: session,
             raw_path: path,
+            resolved_path: Some(&resolved_str),
             header: &header,
             advice: Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）"),
         };
@@ -1197,9 +1206,12 @@ fn payload_references_approve_token(
     if lower.contains("approve.token") || (!token_fwd.is_empty() && input.contains(&token_fwd)) {
         return true;
     }
-    extract_write_target_paths(payload)
-        .iter()
-        .any(|candidate| same_path(&normalize_path(candidate, project_root), &token))
+    extract_write_target_paths(payload).iter().any(|candidate| {
+        same_path(
+            &resolve_payload_target_path(candidate, payload, project_root),
+            &token,
+        )
+    })
 }
 
 /// Determine whether a `HookPayload` represents a file-modifying tool invocation.
@@ -1331,41 +1343,10 @@ pub fn extract_write_target_paths(payload: &HookPayload) -> Vec<String> {
     out
 }
 
-/// Extract file paths from Codex `apply_patch` or unified diff text.
+/// Extract file paths from Codex `apply_patch` or unified diff text
+/// (delegates to the shared protocol parser).
 pub fn extract_paths_from_patch_text(patch: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        for prefix in [
-            "*** Update File:",
-            "*** Add File:",
-            "*** Delete File:",
-            "*** Move to:",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let p = rest.trim();
-                if !p.is_empty() {
-                    paths.push(p.to_string());
-                }
-            }
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("+++ ")
-            .or_else(|| trimmed.strip_prefix("--- "))
-        {
-            let token = rest.split_whitespace().next().unwrap_or("");
-            if token != "/dev/null" && !token.is_empty() {
-                let cleaned = token
-                    .strip_prefix("a/")
-                    .or_else(|| token.strip_prefix("b/"))
-                    .unwrap_or(token);
-                if !cleaned.is_empty() {
-                    paths.push(cleaned.to_string());
-                }
-            }
-        }
-    }
-    paths
+    crate::protocol::extract_paths_from_patch_text(patch)
 }
 
 /// Normalize a raw path string (expanding `~`, resolving relative paths against `project_root`,
@@ -1378,6 +1359,31 @@ pub fn normalize_path(raw: &str, project_root: &Path) -> PathBuf {
         project_root.join(expanded)
     };
     normalize_lexical(&combined)
+}
+
+/// Effective working directory for a hook event: the event `cwd` when present
+/// (Codex resolves apply_patch relative paths against its tool cwd), otherwise
+/// the project root.
+pub fn payload_working_dir(payload: &HookPayload, project_root: &Path) -> PathBuf {
+    match payload
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+    {
+        Some(cwd) => normalize_path(cwd, project_root),
+        None => normalize_lexical(project_root),
+    }
+}
+
+/// Resolve a tool-input target path against the event cwd (fallback: project root).
+pub fn resolve_payload_target_path(
+    raw: &str,
+    payload: &HookPayload,
+    project_root: &Path,
+) -> PathBuf {
+    let base = payload_working_dir(payload, project_root);
+    normalize_path(raw, &base)
 }
 
 /// Lexically normalize `.` and `..` components of a path without hitting the filesystem.

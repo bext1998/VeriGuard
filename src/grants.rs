@@ -823,7 +823,7 @@ pub fn finalize_after_tool(
 
     let mut notes = Vec::new();
     for raw in &targets {
-        let resolved = crate::policy::normalize_path(raw, project_root);
+        let resolved = crate::policy::resolve_payload_target_path(raw, payload, project_root);
         let resolved_str = resolved.to_string_lossy().replace('\\', "/");
         let rel = crate::policy::project_relative_path(project_root, &resolved).unwrap_or_default();
 

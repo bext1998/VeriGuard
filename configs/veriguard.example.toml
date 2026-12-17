@@ -38,7 +38,9 @@ vault_max_snapshots = 500
 [immutable]
 # Glob patterns for read-only / protected assets.
 # Direct edits (Edit/Write/MultiEdit/apply_patch) AND indirect shell writes targeting
-# any matching path are deterministically blocked with exit code 2.
+# any matching path are deterministically blocked with exit code 2. Codex apply_patch
+# events carry the patch in tool_input.command; relative patch paths resolve against
+# the event cwd, and missing/invalid patch change data fails closed.
 #
 # GENERIC DEFAULT: this list starts EMPTY. Unlisted paths fall back to
 # [protection].default_tier (default "none" — no blocking, but the pre-edit

@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::policy::{
-    extract_write_target_paths, is_write_or_edit_tool, normalize_lexical, normalize_path,
-    strip_verbatim_prefix, to_forward_slash,
+    extract_write_target_paths, is_write_or_edit_tool, normalize_lexical,
+    resolve_payload_target_path, strip_verbatim_prefix, to_forward_slash,
 };
 use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
@@ -372,7 +372,7 @@ pub fn snapshot_before_edit(
     let mut seen_rel = HashSet::new();
 
     for raw in &raw_paths {
-        let resolved = normalize_path(raw, &root_norm);
+        let resolved = resolve_payload_target_path(raw, payload, project_root);
         let Some(rel_path) = relative_to_project(&resolved, &root_norm, root_canon.as_deref())
         else {
             continue;
