@@ -862,7 +862,17 @@ fn run_pre_tool(
     }
 
     let liveness_refreshed =
-        vault::snapshot_before_edit_for_pre_tool(config, project_root, payload)?;
+        match vault::snapshot_before_edit_for_pre_tool(config, project_root, payload)? {
+            vault::PreToolSnapshotOutcome::Continue { liveness_refreshed } => liveness_refreshed,
+            vault::PreToolSnapshotOutcome::Blocked(reason) => {
+                notify::send_desktop_alert(
+                    config.general.desktop_alert,
+                    "VeriGuard: Policy Violation Blocked",
+                    &reason,
+                );
+                return Ok(HookDecision::Block(reason));
+            }
+        };
 
     if auditor::is_auditable_tool_payload(payload) {
         auditor::record_session_activity_pre_tool(

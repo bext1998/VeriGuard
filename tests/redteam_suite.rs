@@ -2900,6 +2900,110 @@ fn protected_edit_snapshot_lock_timeout_preserves_single_grant_for_retry() {
     );
 }
 
+#[test]
+fn protected_edit_grant_lost_before_snapshot_consume_blocks_even_fail_open() {
+    let ws = TestWorkspace::new("grant_lost_fail_open");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = false\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n\n[[protection.rules]]\npaths = [\"tests/**\"]\ntier = \"locked\"\n"
+        ),
+    );
+    ws.write_file("tests/golden.json", "acc = 0.9\n");
+    let edit_payload = json!({
+        "session_id": "grant-lost-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/golden.json",
+            "old_string": "acc = 0.9",
+            "new_string": "acc = 1.0"
+        }
+    })
+    .to_string();
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    let err = stderr_str(&blocked);
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "initial block expected. stderr={err}"
+    );
+    let request_id = extract_request_id(&err);
+    let token = ws.write_approve_token();
+    let approved = ws.run_veriguard_with_env(
+        &["approve", &request_id, "--reason", "reviewed"],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
+    assert_eq!(
+        exit_code(&approved),
+        0,
+        "approve failed: {}",
+        stderr_str(&approved)
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let grant_path = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir)
+        .join("grants")
+        .join(format!("{request_id}.json"));
+    assert!(grant_path.exists(), "approved grant file must exist");
+
+    let guard = veriguard::vault::lock_project_vault(&cfg, &ws.project_dir)
+        .expect("hold project vault lock");
+    let mut child = Command::new(veriguard_bin())
+        .arg("--project-root")
+        .arg(&ws.project_dir)
+        .arg("pre-tool")
+        .current_dir(&ws.project_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pre-tool");
+    child
+        .stdin
+        .take()
+        .expect("pre-tool stdin")
+        .write_all(edit_payload.as_bytes())
+        .expect("write pre-tool stdin");
+    // Let policy evaluation pass provisionally, then invalidate the approval
+    // while pre-tool is waiting for the bounded snapshot lock.
+    thread::sleep(Duration::from_millis(400));
+    fs::remove_file(&grant_path).expect("remove approved grant before snapshot lock");
+    drop(guard);
+    let status = wait_for_exit(&mut child, Duration::from_secs(3));
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let status = status.expect("pre-tool must finish after the vault lock is released");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("pre-tool stderr")
+        .read_to_string(&mut stderr)
+        .expect("read pre-tool stderr");
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "lost grant during snapshot must stay a policy block (exit 2) even fail_closed=false. stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("protected path") || stderr.contains("locked"),
+        "expected structured policy block diagnostic. stderr={stderr}"
+    );
+    assert_eq!(
+        veriguard::vault::list_snapshots(&cfg, &ws.project_dir)
+            .expect("list snapshots")
+            .len(),
+        1,
+        "snapshot transaction must have run and blocked at locked grant revalidation"
+    );
+}
 // ============================================================================
 // Packaging & Config template smoke validation
 // ============================================================================

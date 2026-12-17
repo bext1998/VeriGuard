@@ -1031,27 +1031,34 @@ fn enforce_protection_path_with_attempt_mode(
     }
 }
 
-/// Consume single-shot grants for protected targets while the caller holds the
-/// project vault lock. Runs after the pre-edit snapshot is written and before
-/// the pre-tool hook returns, so a lock timeout leaves approvals unconsumed.
+/// Validate and consume single-shot grants for all protected targets while the
+/// caller holds the project vault lock. Validation is two-phase: every target
+/// is checked before any grant is consumed, and a missing/expired/consumed
+/// grant returns a structured Block reason (exit 2 even when fail_closed=false)
+/// instead of a fail-open-able infrastructure error.
 pub fn consume_deferred_grants_locked(
     config: &Config,
     project_root: &Path,
     payload: &HookPayload,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if !is_write_or_edit_tool(payload) {
-        return Ok(());
+        return Ok(None);
     }
     let target_paths = extract_write_target_paths(payload);
     if target_paths.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let matcher = ImmutableMatcher::new(config, project_root)?;
     let tool = payload.tool_name.as_deref().unwrap_or("unknown");
+    let session = payload.session_id.as_deref();
+    let header = format!("Tool '{tool}' attempted to modify a protected path");
+    let advice = Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）");
+    let mut validated = Vec::new();
+
     for path in &target_paths {
         let resolved = resolve_payload_target_path(path, payload, project_root);
         let resolved_str = to_forward_slash(&resolved);
-        let Some((_, entry)) = matcher.match_protection(&resolved_str) else {
+        let Some((pattern, entry)) = matcher.match_protection(&resolved_str) else {
             continue;
         };
         if !matches!(entry.tier, ResolvedTier::Locked | ResolvedTier::Confirm) {
@@ -1059,11 +1066,34 @@ pub fn consume_deferred_grants_locked(
         }
         let rel = project_relative_path(project_root, &resolved).unwrap_or_default();
         let current_sha = grants::current_file_sha(&resolved_str);
-        if !entry.allow_single_grant {
-            return Err(crate::VeriGuardError::Vault(format!(
-                "protected target {resolved_str} is not eligible for a single-shot grant"
-            )));
+        let active = entry.allow_single_grant
+            && grants::find_active_grant(
+                config,
+                project_root,
+                &resolved_str,
+                &rel,
+                current_sha.as_deref(),
+            )
+            .is_some();
+        if !active {
+            let reason = build_block_message_locked(
+                config,
+                project_root,
+                tool,
+                session,
+                &resolved_str,
+                path,
+                &pattern,
+                &entry,
+                &header,
+                advice,
+            );
+            return Ok(Some(reason));
         }
+        validated.push((resolved_str, rel, current_sha, path.clone(), pattern, entry));
+    }
+
+    for (resolved_str, rel, current_sha, raw_path, pattern, entry) in validated {
         let Some(grant) = grants::consume_if_active_locked(
             config,
             project_root,
@@ -1071,9 +1101,19 @@ pub fn consume_deferred_grants_locked(
             &rel,
             current_sha.as_deref(),
         ) else {
-            return Err(crate::VeriGuardError::Vault(format!(
-                "approved single-shot grant is no longer valid for {resolved_str}; retry after the vault lock is released"
-            )));
+            let reason = build_block_message_locked(
+                config,
+                project_root,
+                tool,
+                session,
+                &resolved_str,
+                &raw_path,
+                &pattern,
+                &entry,
+                &header,
+                advice,
+            );
+            return Ok(Some(reason));
         };
         auditlog::try_append_event(
             config,
@@ -1090,7 +1130,7 @@ pub fn consume_deferred_grants_locked(
             ),
         );
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Build the structured block diagnostic and record the pending release request.
@@ -1109,6 +1149,63 @@ pub fn build_block_message(
     entry: &ProtectionEntry,
     header: &str,
     advice: Option<&str>,
+) -> String {
+    build_block_message_impl(
+        config,
+        project_root,
+        tool,
+        session_id,
+        resolved_path,
+        display_path,
+        pattern,
+        entry,
+        header,
+        advice,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_block_message_locked(
+    config: &Config,
+    project_root: &Path,
+    tool: &str,
+    session_id: Option<&str>,
+    resolved_path: &str,
+    display_path: &str,
+    pattern: &str,
+    entry: &ProtectionEntry,
+    header: &str,
+    advice: Option<&str>,
+) -> String {
+    build_block_message_impl(
+        config,
+        project_root,
+        tool,
+        session_id,
+        resolved_path,
+        display_path,
+        pattern,
+        entry,
+        header,
+        advice,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_block_message_impl(
+    config: &Config,
+    project_root: &Path,
+    tool: &str,
+    session_id: Option<&str>,
+    resolved_path: &str,
+    display_path: &str,
+    pattern: &str,
+    entry: &ProtectionEntry,
+    header: &str,
+    advice: Option<&str>,
+    lock_held: bool,
 ) -> String {
     let is_token_secret = entry.source.contains("approval token");
     let safe_path = if is_token_secret {
@@ -1131,19 +1228,20 @@ pub fn build_block_message(
     };
 
     if !is_token_secret {
-        let _ = grants::record_pending(
-            config,
-            project_root,
-            &grants::PendingRequest {
-                rel_path: &rel,
-                resolved_path: safe_path,
-                rule: pattern,
-                tier: entry.tier_label(),
-                tool,
-                old_sha256: old_sha.as_deref(),
-                session_id,
-            },
-        );
+        let pending = grants::PendingRequest {
+            rel_path: &rel,
+            resolved_path: safe_path,
+            rule: pattern,
+            tier: entry.tier_label(),
+            tool,
+            old_sha256: old_sha.as_deref(),
+            session_id,
+        };
+        let _ = if lock_held {
+            grants::record_pending_with_ttl_locked(config, project_root, &pending, None)
+        } else {
+            grants::record_pending(config, project_root, &pending)
+        };
     }
 
     auditlog::try_append_event(
@@ -2753,5 +2851,104 @@ mod tests {
             assert!(!reason.contains("veriguard approve"), "reason={reason}");
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn deferred_grant_multi_target_validates_all_before_consuming() {
+        let root = unique_test_dir("deferred_multi_patch");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/a.txt"), "old\n").unwrap();
+        fs::write(root.join("tests/b.txt"), "old\n").unwrap();
+        let mut cfg = research_config();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.general.audit_log = false;
+
+        let resolved_a = to_forward_slash(&root.join("tests/a.txt"));
+        let sha_a = grants::current_file_sha(&resolved_a).unwrap();
+        let pending_a = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/a.txt",
+                resolved_path: &resolved_a,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_a),
+                session_id: Some("multi"),
+            },
+        )
+        .expect("pending a");
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_a.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .expect("approve a");
+
+        let resolved_b = to_forward_slash(&root.join("tests/b.txt"));
+        let sha_b = grants::current_file_sha(&resolved_b).unwrap();
+        let pending_b = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/b.txt",
+                resolved_path: &resolved_b,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_b),
+                session_id: Some("multi"),
+            },
+        )
+        .expect("pending b");
+
+        let patch = "*** Begin Patch\n*** Update File: tests/a.txt\n@@\n-old\n+new\n*** Update File: tests/b.txt\n@@\n-old\n+new\n*** End Patch\n";
+        let payload = make_payload("apply_patch", json!({ "command": patch }));
+
+        let lock = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let blocked = consume_deferred_grants_locked(&cfg, &root, &payload).unwrap();
+        assert!(
+            blocked.is_some(),
+            "second target without an active grant must block the whole patch"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_a.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Approved,
+            "valid first target's grant must stay unconsumed when a later target fails"
+        );
+        drop(lock);
+
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_b.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .expect("approve b");
+        let lock = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let allowed = consume_deferred_grants_locked(&cfg, &root, &payload).unwrap();
+        assert!(
+            allowed.is_none(),
+            "both grants valid -> no block: {allowed:?}"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_a.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Consumed
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_b.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Consumed
+        );
+        drop(lock);
+        let _ = fs::remove_dir_all(&root);
     }
 }
