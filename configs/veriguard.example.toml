@@ -244,12 +244,26 @@ detect_benchmark_gaming = true
 # change the fingerprint. Claude/Codex `stop_hook_active` and Antigravity
 # `continuation_active` re-entries allow Stop without another judge call. Each
 # audit makes at most 3 HTTP attempts within timeout_secs (1..=600).
-# The audit input includes tracked working-tree changes, untracked new files (names plus
-# bounded content), the contract, ML findings, and the final summary. A configured
-# `api_key_file` inside the project is excluded from untracked input; keep key files
-# outside the project anyway. Provider/network/timeout/key/verdict failures are a
-# non-blocking WARN (exit 0); local git/metadata failures remain fail-closed (exit 2).
+# Destination: endpoint_override or VERIGUARD_AUDITOR_ENDPOINT when set; otherwise
+# Google generativelanguage.googleapis.com / OpenAI api.openai.com /
+# Anthropic api.anthropic.com. `openai_compatible` requires endpoint_override.
+# The minimal default audit input is: contract_file, final summary, tracked git diff
+# (excluding VeriGuard vault/session state and api_key_file), ML findings, and modified
+# tracked Markdown. Task instructions and untracked file contents are excluded unless
+# explicitly enabled below. Configured api_key_file and secret-like untracked paths
+# (.env*, *.key, *.pem, id_rsa*, credentials*, secrets*, etc.) are never sent; symlinks
+# are never followed. Disabled means no outbound request.
+# Provider/network/timeout/key/verdict failures are a non-blocking WARN (exit 0);
+# local git/metadata failures remain fail-closed (exit 2).
 enabled = false
+
+# Include the latest human task prompt (payload.prompt) in the review request.
+# Default false: keeps task instructions out of external egress unless opted in.
+include_task_prompt = false
+
+# Inline untracked file contents in the review request. Default false: only
+# names/kinds/sizes are listed; secret-like untracked files are always excluded.
+include_untracked_content = false
 
 # Path to the Research Integrity Contract (relative to project root).
 contract_file = "RESEARCH_CONTRACT.md"
@@ -270,5 +284,6 @@ api_key_env = "VERIGUARD_JUDGE_KEY"
 # Optional custom HTTP endpoint (useful for local vLLM / OpenAI-compatible gateways or testing).
 # endpoint_override = "http://127.0.0.1:8000/v1/chat/completions"
 
-# HTTP request timeout in seconds before triggering fail-closed block.
+# HTTP request timeout in seconds before treating the optional review as unavailable
+# (non-blocking WARN; core policy remains fail-closed).
 timeout_secs = 30

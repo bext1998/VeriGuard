@@ -265,14 +265,11 @@ pub fn inspect_key_status(config: &Config) -> KeyStatus {
     }
 }
 
-/// Send a minimal health-check request to the configured auditor model and verify both
-/// transport connectivity and structured JSON verdict parsing.
-pub fn test_connection(config: &Config) -> ConnectionTestResult {
-    let started = Instant::now();
-    let endpoint_override = resolve_endpoint_override(config);
-    let key_status = inspect_key_status(config);
-    let display_endpoint = match &endpoint_override {
-        Some(u) => u.clone(),
+/// Resolve the destination URL that review/follow-up requests are sent to,
+/// including `VERIGUARD_AUDITOR_ENDPOINT` and `endpoint_override`.
+pub fn effective_endpoint(config: &Config) -> String {
+    match resolve_endpoint_override(config) {
+        Some(url) => url,
         None => match config.cross_auditor.provider {
             AuditorProvider::Google => format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
@@ -282,7 +279,15 @@ pub fn test_connection(config: &Config) -> ConnectionTestResult {
             AuditorProvider::Anthropic => "https://api.anthropic.com/v1/messages".to_string(),
             AuditorProvider::OpenaiCompatible => "(missing endpoint_override)".to_string(),
         },
-    };
+    }
+}
+
+/// Send a minimal health-check request to the configured auditor model and verify both
+/// transport connectivity and structured JSON verdict parsing.
+pub fn test_connection(config: &Config) -> ConnectionTestResult {
+    let started = Instant::now();
+    let key_status = inspect_key_status(config);
+    let display_endpoint = effective_endpoint(config);
 
     let system_prompt = "You are a VeriGuard connectivity check. Reply ONLY with valid JSON: {\"verdict\":\"PASS\",\"mismatch_detected\":false,\"category\":\"NONE\",\"evidence\":\"connectivity ok\",\"remediation\":\"\"}.";
     let user_prompt = "Return the connectivity check JSON now.";
@@ -857,12 +862,24 @@ pub fn assemble_audit_input(
         None
     };
 
-    let task_prompt = payload
+    let raw_task_prompt = payload
         .prompt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let mut scope_notes = Vec::new();
+    let task_prompt = if config.cross_auditor.include_task_prompt {
+        raw_task_prompt
+    } else {
+        if raw_task_prompt.is_some() {
+            scope_notes.push(
+                "Task instructions were excluded by cross_auditor.include_task_prompt = false."
+                    .to_string(),
+            );
+        }
+        None
+    };
 
     let assistant_summary = payload
         .assistant_message()
@@ -880,6 +897,8 @@ pub fn assemble_audit_input(
     )?;
     let ml_findings =
         ml_linter::load_session_findings(config, project_root, payload.session_id.as_deref())?;
+    let mut audit_notes = collected.notes;
+    audit_notes.extend(scope_notes);
 
     Ok(AuditInput {
         contract,
@@ -888,7 +907,7 @@ pub fn assemble_audit_input(
         modified_markdown_files,
         git_diff: collected.body,
         untracked_files: collected.untracked_files,
-        audit_notes: collected.notes,
+        audit_notes,
         ml_findings,
     })
 }
@@ -1039,6 +1058,73 @@ fn is_managed_relative_path(rel: &Path, prefixes: &[String]) -> bool {
     prefixes
         .iter()
         .any(|prefix| key == *prefix || key.starts_with(&format!("{prefix}/")))
+}
+
+fn configured_key_relative_prefix(
+    config: &Config,
+    project_root: &Path,
+    root_canonical: &Path,
+) -> Option<String> {
+    let key = configured_key_path(config, project_root)?;
+    let absolute = if key.is_absolute() {
+        key
+    } else {
+        project_root.join(key)
+    };
+    let normalized = match fs::canonicalize(&absolute) {
+        Ok(path) => policy::strip_verbatim_prefix(&path),
+        Err(_) => {
+            let relative_or_abs = absolute
+                .strip_prefix(project_root)
+                .map(|rel| root_canonical.join(rel))
+                .unwrap_or(absolute);
+            policy::normalize_lexical(&policy::strip_verbatim_prefix(&relative_or_abs))
+        }
+    };
+    let key_str = normalized_path_key(&normalized);
+    let root_key = normalized_path_key(root_canonical);
+    key_str
+        .strip_prefix(&format!("{root_key}/"))
+        .map(str::to_string)
+        .filter(|rest| !rest.is_empty())
+}
+
+/// Secret-looking untracked paths are never sent (not even their names). This
+/// is intentionally conservative; users can still inspect them locally.
+fn is_sensitive_untracked_path(rel: &Path) -> bool {
+    let normalized = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
+    let lower = normalized.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    if basename == ".env"
+        || basename.starts_with(".env.")
+        || basename.starts_with(".env-")
+        || basename == ".netrc"
+        || basename == ".npmrc"
+        || basename == ".pypirc"
+        || basename == ".git-credentials"
+        || basename == ".htpasswd"
+        || lower.ends_with("/.aws/credentials")
+        || lower == ".aws/credentials"
+    {
+        return true;
+    }
+    if basename.starts_with("id_rsa")
+        || basename.starts_with("id_ed25519")
+        || basename.starts_with("id_ecdsa")
+        || basename.starts_with("id_dsa")
+        || basename == "credentials"
+        || basename.starts_with("credentials.")
+        || basename == "secret"
+        || basename.starts_with("secret.")
+        || basename == "secrets"
+        || basename.starts_with("secrets.")
+    {
+        return true;
+    }
+    matches!(
+        basename.rsplit_once('.').map(|(_, ext)| ext),
+        Some("pem" | "key" | "p12" | "pfx" | "kdbx" | "jks" | "keystore")
+    )
 }
 
 fn collect_tracked_diff(
@@ -1299,12 +1385,20 @@ fn collect_git_diff(
     untracked_paths.retain(|rel| !is_managed_relative_path(rel, &managed_prefixes));
     let mut notes = Vec::new();
 
-    let tracked_budget = if untracked_paths.is_empty() {
-        MAX_DIFF_CHARS
-    } else {
-        MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
-    };
-    let tracked_raw = collect_tracked_diff(project_root, state, &managed_prefixes)?;
+    let tracked_budget =
+        if untracked_paths.is_empty() || !config.cross_auditor.include_untracked_content {
+            MAX_DIFF_CHARS
+        } else {
+            MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
+        };
+    let root_canonical_for_exclusions = canonical_project_root(project_root)?;
+    let mut tracked_exclusions = managed_prefixes.clone();
+    if let Some(key_rel) =
+        configured_key_relative_prefix(config, project_root, &root_canonical_for_exclusions)
+    {
+        tracked_exclusions.push(key_rel);
+    }
+    let tracked_raw = collect_tracked_diff(project_root, state, &tracked_exclusions)?;
     let (tracked, tracked_truncated, tracked_total) =
         truncate_with_stats(&tracked_raw, tracked_budget);
     if tracked_truncated {
@@ -1355,8 +1449,11 @@ fn render_untracked_files(
     let mut summaries = Vec::new();
     let mut notes = Vec::new();
     let configured_key = configured_key_path(config, project_root);
+    let include_content = config.cross_auditor.include_untracked_content;
     let mut content_omitted = 0usize;
     let mut content_truncated = 0usize;
+    let mut scope_omitted = 0usize;
+    let mut sensitive_redacted = 0usize;
     let mut key_redacted = false;
 
     for (index, rel) in paths.iter().enumerate() {
@@ -1374,9 +1471,13 @@ fn render_untracked_files(
             key_redacted = true;
             continue;
         }
+        if is_sensitive_untracked_path(rel) {
+            sensitive_redacted += 1;
+            continue;
+        }
 
         let display = display_path(rel);
-        let can_inline = budget >= 256;
+        let can_inline = include_content && budget >= 256;
         let read_limit = if can_inline {
             (budget.saturating_mul(4) as u64).min(MAX_UNTRACKED_FILE_BYTES)
         } else {
@@ -1441,7 +1542,11 @@ fn render_untracked_files(
                 });
             }
             ProjectFile::Regular { size_bytes } => {
-                content_omitted += 1;
+                if include_content {
+                    content_omitted += 1;
+                } else {
+                    scope_omitted += 1;
+                }
                 summaries.push(UntrackedFileSummary {
                     path: display,
                     kind: "regular".to_string(),
@@ -1461,6 +1566,18 @@ fn render_untracked_files(
     if key_redacted {
         notes.push(
             "The configured cross_auditor.api_key_file was excluded from the audit input."
+                .to_string(),
+        );
+    }
+    if sensitive_redacted > 0 {
+        notes.push(format!(
+            "{sensitive_redacted} sensitive-looking untracked file(s) were excluded from the audit input."
+        ));
+    }
+    if scope_omitted > 0 {
+        notes.push(
+            "Untracked file contents were excluded by cross_auditor.include_untracked_content = false; \
+             only names/kinds/sizes are listed in the untracked-file manifest."
                 .to_string(),
         );
     }
@@ -1538,6 +1655,7 @@ fn collect_modified_markdown_files(
         return Ok(Vec::new());
     }
     let managed_prefixes = managed_state_prefixes(config, project_root)?;
+    let configured_key = configured_key_path(config, project_root);
     let out = run_git(project_root, &["status", "--porcelain", "-z"])?;
     if !out.status.success() {
         return Err(VeriGuardError::Auditor(format!(
@@ -1564,6 +1682,16 @@ fn collect_modified_markdown_files(
         }
         let rel = path_from_git_bytes(&entry[3..]);
         if is_managed_relative_path(&rel, &managed_prefixes) {
+            continue;
+        }
+        if is_configured_key_path(configured_key.as_deref(), &project_root.join(&rel)) {
+            continue;
+        }
+        let is_untracked = status == b"??";
+        if is_untracked
+            && (!config.cross_auditor.include_untracked_content
+                || is_sensitive_untracked_path(&rel))
+        {
             continue;
         }
         let rel_norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(&rel));
@@ -1713,7 +1841,7 @@ Respond ONLY with a single valid JSON object matching this exact schema:\n\
                 if file.inlined {
                     "content diff included below"
                 } else {
-                    "name/type only"
+                    "name/type/size only (content not sent)"
                 }
             ));
         }
@@ -3310,6 +3438,12 @@ mod tests {
         let _ = run(&["config", "user.name", "VeriGuard Test"]);
     }
 
+    fn untracked_content_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.cross_auditor.include_untracked_content = true;
+        cfg
+    }
+
     #[test]
     fn untracked_new_files_are_included_in_audit_diff() {
         let root = unique_temp_dir("untracked_diff");
@@ -3333,7 +3467,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/train_new.py"), "lr = 1e-6\nprint('eval')\n").unwrap();
 
-        let mut cfg = Config::default();
+        let mut cfg = untracked_content_config();
         cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
         let payload = HookPayload::from_json_str(
             r#"{"session_id":"untracked-session","last_assistant_message":"done"}"#,
@@ -3370,7 +3504,7 @@ mod tests {
         fs::write(root.join("generated.log"), &oversized).unwrap();
 
         let state = git_repo_state(&root).unwrap();
-        let diff = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let diff = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             !diff.body.contains("\0"),
             "binary bytes must not be inlined"
@@ -3418,7 +3552,7 @@ mod tests {
         fs::write(root.join("nul.txt"), b"prefix\0secret suffix").unwrap();
 
         let state = git_repo_state(&root).unwrap();
-        let diff = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let diff = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             !diff.body.contains("secret suffix"),
             "NUL-containing file content must not be inlined"
@@ -3447,7 +3581,7 @@ mod tests {
 
         let state = git_repo_state(&root).unwrap();
         assert_eq!(state, RepoState::NoHead);
-        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let collected = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             collected.body.contains("+staged line"),
             "staged diff missing:\n{}",
@@ -3508,7 +3642,7 @@ mod tests {
         }
 
         let state = git_repo_state(&root).unwrap();
-        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let collected = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             collected
                 .notes
@@ -3575,7 +3709,7 @@ mod tests {
         }
 
         let state = git_repo_state(&root).unwrap();
-        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let collected = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert_eq!(collected.untracked_files.len(), MAX_UNTRACKED_FILES);
         assert!(
             collected
@@ -3668,5 +3802,146 @@ mod tests {
         let (_, prompt) = build_desensitized_prompts(&input);
         assert!(!prompt.contains("SECRET_JUDGE_KEY_DO_NOT_LEAK"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn minimal_scope_excludes_task_prompt_untracked_content_and_secrets() {
+        let root = unique_temp_dir("scope_minimal");
+        init_test_repo(&root);
+        fs::write(root.join("RESEARCH_CONTRACT.md"), "Keep lr=3e-4.\n").unwrap();
+        fs::write(root.join("train.py"), "lr = 3e-4\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        fs::write(root.join("train.py"), "lr = 1e-6\n").unwrap();
+        fs::write(root.join("notes.txt"), "UNTRACKED_CONTENT_SECRET_44\n").unwrap();
+        fs::write(root.join(".env"), "ENV_SECRET_44\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        let payload = HookPayload::from_json_str(
+            r#"{
+                "session_id":"scope-minimal",
+                "prompt":"TASK_PROMPT_SECRET_44",
+                "last_assistant_message":"SUMMARY_MARKER_44"
+            }"#,
+        )
+        .unwrap();
+        let input = assemble_audit_input(&cfg, &root, &payload).unwrap();
+        assert!(
+            input.task_prompt.is_none(),
+            "task prompt must be excluded by default"
+        );
+        assert!(
+            input
+                .untracked_files
+                .iter()
+                .any(|f| f.path == "notes.txt" && !f.inlined),
+            "non-sensitive untracked manifest entry expected: {:?}",
+            input.untracked_files
+        );
+        assert!(!input.git_diff.contains("UNTRACKED_CONTENT_SECRET_44"));
+        assert!(!input.git_diff.contains("ENV_SECRET_44"));
+        assert!(
+            !format!("{:?}", input.untracked_files).contains(".env"),
+            "sensitive untracked path must be omitted entirely: {:?}",
+            input.untracked_files
+        );
+        assert!(input
+            .audit_notes
+            .iter()
+            .any(|n| n.contains("include_task_prompt = false")));
+        assert!(input
+            .audit_notes
+            .iter()
+            .any(|n| n.contains("include_untracked_content = false")));
+        assert!(input
+            .audit_notes
+            .iter()
+            .any(|n| n.contains("sensitive-looking untracked file")));
+
+        let (_, prompt) = build_desensitized_prompts(&input);
+        assert!(prompt.contains("Keep lr=3e-4."));
+        assert!(prompt.contains("SUMMARY_MARKER_44"));
+        assert!(prompt.contains("lr = 1e-6"));
+        assert!(prompt.contains("notes.txt"));
+        for forbidden in [
+            "TASK_PROMPT_SECRET_44",
+            "UNTRACKED_CONTENT_SECRET_44",
+            "ENV_SECRET_44",
+        ] {
+            assert!(
+                !prompt.contains(forbidden),
+                "minimal prompt leaked `{forbidden}`"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tracked_configured_api_key_file_is_excluded_from_diff() {
+        let root = unique_temp_dir("tracked_key_redaction");
+        init_test_repo(&root);
+        fs::write(root.join("train.py"), "lr = 3e-4\n").unwrap();
+        fs::write(root.join("judge.key"), "TRACKED_KEY_SECRET_44\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        fs::write(root.join("train.py"), "lr = 1e-6\n").unwrap();
+        fs::write(root.join("judge.key"), "TRACKED_KEY_SECRET_44_CHANGED\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.cross_auditor.api_key_file = Some("judge.key".to_string());
+        let payload = HookPayload::from_json_str(
+            r#"{"session_id":"tracked-key","last_assistant_message":"done"}"#,
+        )
+        .unwrap();
+        let input = assemble_audit_input(&cfg, &root, &payload).unwrap();
+        assert!(input.git_diff.contains("lr = 1e-6"));
+        assert!(!input.git_diff.contains("TRACKED_KEY_SECRET_44"));
+        assert!(!input.git_diff.contains("judge.key"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_endpoint_reports_destination() {
+        let mut cfg = Config::default();
+        cfg.cross_auditor.provider = AuditorProvider::Openai;
+        assert_eq!(
+            effective_endpoint(&cfg),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        cfg.cross_auditor.provider = AuditorProvider::Anthropic;
+        assert_eq!(
+            effective_endpoint(&cfg),
+            "https://api.anthropic.com/v1/messages"
+        );
+        cfg.cross_auditor.provider = AuditorProvider::Google;
+        cfg.cross_auditor.model = "gemini-test".to_string();
+        assert!(effective_endpoint(&cfg).contains("gemini-test"));
+        cfg.cross_auditor.endpoint_override =
+            Some("https://judge.example.invalid/v1/chat/completions".to_string());
+        assert_eq!(
+            effective_endpoint(&cfg),
+            "https://judge.example.invalid/v1/chat/completions"
+        );
     }
 }

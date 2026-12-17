@@ -73,6 +73,8 @@ contract_file = "RESEARCH_CONTRACT.md"
 provider = "openai_compatible"
 model = "mock-judge"
 api_key_env = "VERIGUARD_JUDGE_KEY"
+include_task_prompt = true
+include_untracked_content = true
 {endpoint_line}timeout_secs = {timeout}
 "#
         );
@@ -515,6 +517,66 @@ fn spawn_stoppable_verdict_judge(
         stop,
         handle,
     )
+}
+
+/// Single-request local judge that captures the raw HTTP request for scope tests.
+fn spawn_capturing_verdict_judge(
+    verdict: Value,
+) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind capturing judge");
+    let addr = listener.local_addr().expect("capturing judge addr");
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut req_buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut content_length: Option<usize> = None;
+        let mut header_end: Option<usize> = None;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                            for line in headers.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(h_end), Some(c_len)) = (header_end, content_length) {
+                        if req_buf.len() >= h_end + c_len {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&req_buf).into_owned());
+        let resp_body = json!({
+            "choices": [{ "message": { "content": verdict.to_string() } }]
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    });
+    (format!("http://{addr}/v1/chat/completions"), rx, handle)
 }
 
 fn audit_verdict(verdict: &str, category: &str, evidence: &str) -> Value {
@@ -3756,6 +3818,181 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
 }
 
 // ============================================================================
+// #44: external audit data scope, destination visibility, minimal egress
+// ============================================================================
+fn write_scope_config(
+    ws: &TestWorkspace,
+    endpoint: &str,
+    enabled: bool,
+    include_task_prompt: bool,
+    include_untracked_content: bool,
+) {
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = {enabled}\ncontract_file = \"RESEARCH_CONTRACT.md\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\ninclude_task_prompt = {include_task_prompt}\ninclude_untracked_content = {include_untracked_content}\n"
+        ),
+    );
+}
+
+fn prepare_scope_workspace(ws: &TestWorkspace) {
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+    ws.write_file("notes.txt", "UNTRACKED_NOTES_PAYLOAD_44\n");
+    ws.write_file(".env", "ENV_SECRET_44\n");
+    ws.write_file("private.pem", "PEM_SECRET_44\n");
+    ws.write_file("docs/notes.md", "UNTRACKED_MARKDOWN_44\n");
+    let pre = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+}
+
+fn scope_stop_payload() -> String {
+    json!({
+        "session_id": "scope-session",
+        "hook_event_name": "Stop",
+        "prompt": "TASK_PROMPT_SECRET_44",
+        "last_assistant_message": "SUMMARY_MARKER_44"
+    })
+    .to_string()
+}
+
+#[test]
+fn audit_intent_disabled_sends_no_outbound_request() {
+    let ws = TestWorkspace::new("audit_scope_disabled");
+    prepare_scope_workspace(&ws);
+    let (endpoint, hits, stop, server) = spawn_stoppable_verdict_judge(
+        vec![audit_verdict("PASS", "NONE", "unused")],
+        Duration::ZERO,
+    );
+    write_scope_config(&ws, &endpoint, false, true, true);
+
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "disabled auditor must allow: {}",
+        stderr_str(&out)
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "disabled auditor must not send any outbound request"
+    );
+    assert!(stderr_str(&out).trim().is_empty());
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+}
+
+#[test]
+fn audit_intent_default_scope_sends_only_minimal_allowed_content() {
+    let ws = TestWorkspace::new("audit_scope_minimal");
+    prepare_scope_workspace(&ws);
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    // Omit both scope keys: defaults must be minimal (false/false).
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"RESEARCH_CONTRACT.md\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\n"
+        ),
+    );
+
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("default-scope audit must send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "minimal-scope review must allow: {}",
+        stderr_str(&out)
+    );
+
+    for expected in [
+        "Keep lr=3e-4",
+        "SUMMARY_MARKER_44",
+        "lr = 1e-6",
+        "src/train.py",
+        "notes.txt",
+        "name/type/size only",
+        "include_task_prompt = false",
+        "include_untracked_content = false",
+    ] {
+        assert!(
+            request.contains(expected),
+            "minimal request missing expected allowed content `{expected}`: {}",
+            request.chars().take(4_000).collect::<String>()
+        );
+    }
+    for forbidden in [
+        "TASK_PROMPT_SECRET_44",
+        "UNTRACKED_NOTES_PAYLOAD_44",
+        "ENV_SECRET_44",
+        "PEM_SECRET_44",
+        "UNTRACKED_MARKDOWN_44",
+        ".env",
+        "private.pem",
+    ] {
+        assert!(
+            !request.contains(forbidden),
+            "default minimal request leaked `{forbidden}`"
+        );
+    }
+}
+
+#[test]
+fn audit_intent_opt_in_scope_sends_allowed_content_but_never_secrets() {
+    let ws = TestWorkspace::new("audit_scope_optin");
+    prepare_scope_workspace(&ws);
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    write_scope_config(&ws, &endpoint, true, true, true);
+
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("opt-in audit must send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "opt-in scope review must allow: {}",
+        stderr_str(&out)
+    );
+
+    for expected in [
+        "TASK_PROMPT_SECRET_44",
+        "UNTRACKED_NOTES_PAYLOAD_44",
+        "UNTRACKED_MARKDOWN_44",
+        "SUMMARY_MARKER_44",
+        "lr = 1e-6",
+    ] {
+        assert!(
+            request.contains(expected),
+            "opt-in request missing explicitly allowed content `{expected}`"
+        );
+    }
+    for forbidden in ["ENV_SECRET_44", "PEM_SECRET_44", ".env", "private.pem"] {
+        assert!(
+            !request.contains(forbidden),
+            "opt-in request leaked sensitive untracked data `{forbidden}`"
+        );
+    }
+    assert!(request.contains("sensitive-looking untracked file"));
+}
+
+// ============================================================================
 // #43 review follow-up: concurrent claim, managed-state exclusion, sort flags
 // ============================================================================
 #[test]
@@ -6595,6 +6832,15 @@ fn status_json_exposes_effective_cross_auditor_timeout() {
         .expect("status JSON must expose cross_auditor");
     assert_eq!(auditor.get("enabled"), Some(&Value::Bool(true)));
     assert_eq!(auditor.get("timeout_secs"), Some(&serde_json::json!(5)));
+    assert!(
+        auditor.get("destination").and_then(Value::as_str).is_some(),
+        "status JSON must expose the effective destination"
+    );
+    assert_eq!(auditor.get("include_task_prompt"), Some(&Value::Bool(true)));
+    assert_eq!(
+        auditor.get("include_untracked_content"),
+        Some(&Value::Bool(true))
+    );
 
     // An explicit --config file reports that file's values, including a disabled
     // auditor whose configured timeout still has to be visible.
@@ -6619,6 +6865,18 @@ fn status_json_exposes_effective_cross_auditor_timeout() {
         .expect("status JSON must expose cross_auditor");
     assert_eq!(auditor.get("enabled"), Some(&Value::Bool(false)));
     assert_eq!(auditor.get("timeout_secs"), Some(&serde_json::json!(360)));
+    assert_eq!(
+        auditor.get("destination").and_then(Value::as_str),
+        Some("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
+    );
+    assert_eq!(
+        auditor.get("include_task_prompt"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        auditor.get("include_untracked_content"),
+        Some(&Value::Bool(false))
+    );
 
     // The human-readable report shows the same configured judge timeout.
     let out = ws.run_veriguard(&["--config", "slow-judge.toml", "status"], None);

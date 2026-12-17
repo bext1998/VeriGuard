@@ -297,6 +297,7 @@ impl UiServer {
             "config": config,
             "defaults": Config::default(),
             "key_status": key_status,
+            "auditor_destination": auditor::effective_endpoint(&config),
             "recommended_key_file": recommended_key_file_path(),
             "binary_path": binary_path,
             "contract": {

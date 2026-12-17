@@ -360,6 +360,14 @@ pub struct CrossAuditorConfig {
     pub api_key_file: Option<String>,
     pub endpoint_override: Option<String>,
     pub timeout_secs: u64,
+    /// Include the latest human task prompt (`payload.prompt`) in the review
+    /// request. Defaults to false: contract/diff/summary review does not need
+    /// task instructions egress unless explicitly opted in.
+    pub include_task_prompt: bool,
+    /// Inline untracked file contents in the review request. Defaults to false:
+    /// only names/kinds/sizes are listed unless explicitly opted in. Secret-like
+    /// untracked files are excluded even when this is true.
+    pub include_untracked_content: bool,
 }
 
 impl Default for CrossAuditorConfig {
@@ -373,6 +381,8 @@ impl Default for CrossAuditorConfig {
             api_key_file: None,
             endpoint_override: None,
             timeout_secs: 30,
+            include_task_prompt: false,
+            include_untracked_content: false,
         }
     }
 }
@@ -639,6 +649,38 @@ mod tests {
         );
         assert!(!cfg.cross_auditor.enabled);
         assert_eq!(cfg.cross_auditor.timeout_secs, 30);
+        assert!(!cfg.cross_auditor.include_task_prompt);
+        assert!(!cfg.cross_auditor.include_untracked_content);
+    }
+
+    #[test]
+    fn cross_auditor_data_scope_defaults_minimal_and_roundtrips() {
+        let minimal = Config::from_toml_str(
+            r#"
+            [cross_auditor]
+            enabled = true
+            provider = "openai_compatible"
+            endpoint_override = "http://127.0.0.1:1234/v1/chat/completions"
+            "#,
+        )
+        .expect("parse minimal config");
+        assert!(!minimal.cross_auditor.include_task_prompt);
+        assert!(!minimal.cross_auditor.include_untracked_content);
+
+        let expanded = Config::from_toml_str(
+            r#"
+            [cross_auditor]
+            enabled = true
+            include_task_prompt = true
+            include_untracked_content = true
+            "#,
+        )
+        .expect("parse explicit scope config");
+        assert!(expanded.cross_auditor.include_task_prompt);
+        assert!(expanded.cross_auditor.include_untracked_content);
+        let rendered = toml::to_string(&expanded).expect("serialize config");
+        assert!(rendered.contains("include_task_prompt = true"));
+        assert!(rendered.contains("include_untracked_content = true"));
     }
 
     #[test]

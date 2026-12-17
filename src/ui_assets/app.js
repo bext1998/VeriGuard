@@ -514,6 +514,32 @@
     return checked ? checked.value : 'google';
   }
 
+  function updateAuditorDestination() {
+    const target = $('auditor-destination');
+    if (!target) return;
+    const endpoint = $('auditor-endpoint').value.trim();
+    const model = $('auditor-model').value.trim() || '<model>';
+    if (endpoint) {
+      target.textContent = endpoint;
+      return;
+    }
+    switch (selectedProvider()) {
+      case 'openai':
+        target.textContent = 'https://api.openai.com/v1/chat/completions';
+        break;
+      case 'anthropic':
+        target.textContent = 'https://api.anthropic.com/v1/messages';
+        break;
+      case 'openai_compatible':
+        target.textContent = '（尚未設定 endpoint_override）';
+        break;
+      case 'google':
+      default:
+        target.textContent = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+        break;
+    }
+  }
+
   function updateEndpointRequirement() {
     const enabled = $('auditor-enabled').checked;
     for (const id of [
@@ -532,6 +558,7 @@
     const isCompat = selectedProvider() === 'openai_compatible' && enabled;
     endpoint.required = isCompat;
     syncAria(endpoint);
+    updateAuditorDestination();
   }
 
   function collectConfigFromForm() {
@@ -616,6 +643,8 @@
         api_key_file: keyFileRaw === '' ? null : keyFileRaw,
         endpoint_override: endpointRaw === '' ? null : endpointRaw,
         timeout_secs: timeoutParsed,
+        include_task_prompt: $('auditor-include-task-prompt').checked,
+        include_untracked_content: $('auditor-include-untracked-content').checked,
       },
     };
   }
@@ -664,6 +693,12 @@
     $('auditor-contract-file').value = cfg.cross_auditor.contract_file || 'RESEARCH_CONTRACT.md';
     $('auditor-key-file').value = cfg.cross_auditor.api_key_file || '';
     $('auditor-key-env').value = cfg.cross_auditor.api_key_env || 'VERIGUARD_JUDGE_KEY';
+    $('auditor-include-task-prompt').checked = Boolean(
+      cfg.cross_auditor.include_task_prompt
+    );
+    $('auditor-include-untracked-content').checked = Boolean(
+      cfg.cross_auditor.include_untracked_content
+    );
 
     const protection = cfg.protection || {};
     $('protection-locked-grant-mode').value = protection.locked_grant_mode || 'allowed';
@@ -1175,10 +1210,15 @@
 
   // Form dirty tracking & provider change
   const configForm = $('config-form');
-  configForm.addEventListener('input', () => setDirty(true));
+  configForm.addEventListener('input', () => {
+    updateAuditorDestination();
+    setDirty(true);
+  });
   configForm.addEventListener('change', (e) => {
     if (e.target.name === 'provider' || e.target.id === 'auditor-enabled') {
       updateEndpointRequirement();
+    } else {
+      updateAuditorDestination();
     }
     setDirty(true);
   });

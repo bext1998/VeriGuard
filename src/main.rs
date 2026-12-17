@@ -2211,6 +2211,9 @@ fn run_status(
                 "cross_auditor": {
                     "enabled": config.cross_auditor.enabled,
                     "timeout_secs": config.cross_auditor.timeout_secs,
+                    "destination": auditor::effective_endpoint(config),
+                    "include_task_prompt": config.cross_auditor.include_task_prompt,
+                    "include_untracked_content": config.cross_auditor.include_untracked_content,
                 },
                 "protection": entries,
                 "grants": grants_list,
@@ -2243,6 +2246,20 @@ fn run_status(
             "未啟用"
         },
         config.cross_auditor.timeout_secs,
+    );
+    println!("外送目的地：{}", auditor::effective_endpoint(config));
+    println!(
+        "外送範圍：任務指示={}；未追蹤檔案內容={}（金鑰檔/Vault 狀態/敏感未追蹤檔一律排除）",
+        if config.cross_auditor.include_task_prompt {
+            "包含"
+        } else {
+            "排除"
+        },
+        if config.cross_auditor.include_untracked_content {
+            "包含"
+        } else {
+            "排除（僅檔名/類型/大小）"
+        }
     );
     println!("\n保護規則（優先序由上至下）：");
     for entry in matcher.entries() {
