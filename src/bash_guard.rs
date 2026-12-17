@@ -526,6 +526,101 @@ fn check_command_node(
     )
 }
 
+/// Whether a shell command is *provably* read-only at the top level: every
+/// resolved command must be on the read-only allowlist with non-mutating
+/// flags, with no output redirection, heredoc, or unknown/dynamic command.
+/// Used only to avoid recording audit activity for read-only shell turns; an
+/// unparseable/unknown command conservatively returns false (auditable).
+pub fn command_is_provably_read_only(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(trimmed, None) else {
+        return false;
+    };
+    if tree.root_node().has_error() {
+        return false;
+    }
+    let mut env: HashMap<String, String> = HashMap::new();
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            env.insert("HOME".to_string(), home);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            env.insert("USERPROFILE".to_string(), profile);
+        }
+    }
+    node_is_provably_read_only(tree.root_node(), trimmed.as_bytes(), &mut env)
+}
+
+fn node_is_provably_read_only(node: Node, src: &[u8], env: &mut HashMap<String, String>) -> bool {
+    match node.kind() {
+        "heredoc_redirect" => return false,
+        "file_redirect" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                let text = child.utf8_text(src).unwrap_or("");
+                if matches!(text, ">" | ">>" | "&>" | ">|" | "&>>" | "<>") {
+                    return false;
+                }
+            }
+        }
+        "command" => {
+            let mut words: Vec<String> = Vec::new();
+            let mut dynamic: Vec<bool> = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                match child.kind() {
+                    "variable_assignment" => record_variable_assignment(child, src, env),
+                    "file_redirect" | "heredoc_redirect" => {}
+                    _ => {
+                        if child.is_named() {
+                            words.push(resolve_node_text(child, src, env));
+                            dynamic.push(node_has_dynamic_semantics(child, src, env));
+                        }
+                    }
+                }
+            }
+            if !words.is_empty() {
+                let wrapped = find_wrapped_command(&words);
+                if wrapped.error.is_some() || wrapped.env_split_string {
+                    return false;
+                }
+                if !wrapped.query_only && wrapped.index < words.len() {
+                    if dynamic.get(wrapped.index).copied().unwrap_or(false) {
+                        return false;
+                    }
+                    let cmd = command_basename(&words[wrapped.index]);
+                    let args = &words[wrapped.index + 1..];
+                    if !is_read_only_command(&cmd, args) {
+                        return false;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !node_is_provably_read_only(child, src, env) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A resolved command's tokens plus source spans and dynamic-expansion flags.
 struct CommandTokens<'a> {
     words: &'a [String],

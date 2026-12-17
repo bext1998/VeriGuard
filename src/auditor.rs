@@ -7,6 +7,7 @@ use crate::{Result, VeriGuardError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -326,9 +327,137 @@ pub fn test_connection(config: &Config) -> ConnectionTestResult {
 }
 
 /// Return whether the hook payload represents a code-editing or command-execution tool
-/// that warrants an independent cross-model audit on turn stop.
+/// that warrants an independent cross-model audit on turn stop. Provably
+/// read-only shell commands are not auditable activity.
 pub fn is_auditable_tool_payload(payload: &HookPayload) -> bool {
-    payload.is_bash_tool() || policy::is_write_or_edit_tool(payload)
+    if policy::is_write_or_edit_tool(payload) {
+        return true;
+    }
+    if payload.is_bash_tool() {
+        return payload
+            .extract_command()
+            .map(|command| !crate::bash_guard::command_is_provably_read_only(&command))
+            .unwrap_or(true);
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReviewOutcome {
+    Allow,
+    Warn { message: String },
+    Block { message: String },
+}
+
+impl ReviewOutcome {
+    fn from_decision(decision: &HookDecision) -> Self {
+        match decision {
+            HookDecision::Allow => Self::Allow,
+            HookDecision::Warn(message) => Self::Warn {
+                message: message.clone(),
+            },
+            HookDecision::Block(message) => Self::Block {
+                message: message.clone(),
+            },
+        }
+    }
+
+    fn into_decision(self) -> HookDecision {
+        match self {
+            Self::Allow => HookDecision::Allow,
+            Self::Warn { message } => HookDecision::Warn(message),
+            Self::Block { message } => HookDecision::Block(message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ReviewState {
+    fingerprint: String,
+    outcome: ReviewOutcome,
+}
+
+fn review_state_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    create_dir: bool,
+) -> Result<PathBuf> {
+    crate::vault::checked_audit_marker_path(config, project_root, session_id, "review", create_dir)
+}
+
+fn load_review_state(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<Option<ReviewState>> {
+    let path = review_state_path(config, project_root, session_id, false)?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to read review state {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let state: ReviewState = serde_json::from_str(&raw).map_err(|err| {
+        VeriGuardError::Vault(format!(
+            "failed to parse review state {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(state))
+}
+
+fn save_review_state(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    fingerprint: &str,
+    decision: &HookDecision,
+) -> Result<()> {
+    let path = review_state_path(config, project_root, session_id, true)?;
+    let state = ReviewState {
+        fingerprint: fingerprint.to_string(),
+        outcome: ReviewOutcome::from_decision(decision),
+    };
+    let body = serde_json::to_string(&state)
+        .map_err(|err| VeriGuardError::Vault(format!("failed to serialize review state: {err}")))?;
+    fs::write(&path, body.as_bytes()).map_err(|err| {
+        VeriGuardError::Vault(format!(
+            "failed to write review state {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Clear the per-session last-review cache (used by session-init and
+/// `--clear-pending`; best-effort like activity cleanup).
+pub fn clear_session_review_state(config: &Config, project_root: &Path, session_id: Option<&str>) {
+    let Ok(path) = review_state_path(config, project_root, session_id, false) else {
+        return;
+    };
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn audit_fingerprint(system_prompt: &str, user_prompt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(system_prompt.as_bytes());
+    hasher.update([0]);
+    hasher.update(user_prompt.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn input_has_relevant_changes(input: &AuditInput) -> bool {
+    !input.git_diff.trim().is_empty()
+        || !input.untracked_files.is_empty()
+        || !input.ml_findings.is_empty()
 }
 
 /// Return the session activity marker path for a given project and session:
@@ -463,6 +592,7 @@ pub fn clear_session_activity(config: &Config, project_root: &Path, session_id: 
 /// (e.g. the DSH bridge with `intentAudit: false`).
 pub fn close_session_state(config: &Config, project_root: &Path, session_id: Option<&str>) {
     clear_session_activity(config, project_root, session_id);
+    clear_session_review_state(config, project_root, session_id);
     crate::vault::clear_session_live(config, project_root, session_id);
 }
 
@@ -477,7 +607,27 @@ pub fn audit_intent(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
-    let result = audit_intent_inner(config, project_root, payload);
+    audit_intent_with_mode(config, project_root, payload, false)
+}
+
+/// On-demand manual review: bypasses automatic enablement, activity gates,
+/// re-entry suppression, and the unchanged-content cache, while still using
+/// the configured provider and fail-closed local input assembly.
+pub fn audit_intent_manual(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<HookDecision> {
+    audit_intent_with_mode(config, project_root, payload, true)
+}
+
+fn audit_intent_with_mode(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+    manual: bool,
+) -> Result<HookDecision> {
+    let result = audit_intent_inner(config, project_root, payload, manual);
     let session_id = payload.session_id.as_deref();
     let stop_allowed = match &result {
         Ok(decision) => !decision.is_block(),
@@ -501,40 +651,82 @@ fn audit_intent_inner(
     config: &Config,
     project_root: &Path,
     payload: &HookPayload,
+    manual: bool,
 ) -> Result<HookDecision> {
-    if !config.cross_auditor.enabled {
-        clear_session_activity(config, project_root, payload.session_id.as_deref());
+    let session_id = payload.session_id.as_deref();
+    if !manual && !config.cross_auditor.enabled {
+        clear_session_activity(config, project_root, session_id);
         return Ok(HookDecision::Allow);
     }
 
-    // Only audit turns where the agent actually edited code or ran commands.
-    // Errors inspecting pending-audit state propagate (fail-closed) rather than
-    // being treated as "no activity".
-    if !try_has_session_activity(config, project_root, payload.session_id.as_deref())? {
+    // Claude Code / Codex `stop_hook_active` and Antigravity's equivalent
+    // continuation flag mean this Stop is already a re-entry after a hook
+    // decision. Do not call the judge again or block indefinitely; preserve
+    // the pending activity marker for a later turn.
+    if !manual && (payload.stop_hook_active || payload.continuation_active) {
+        return Ok(HookDecision::Allow);
+    }
+
+    // Only audit turns where the session actually performed non-read-only
+    // activity. Errors inspecting pending-audit state propagate (fail-closed)
+    // rather than being treated as "no activity".
+    if !manual && !try_has_session_activity(config, project_root, session_id)? {
         return Ok(HookDecision::Allow);
     }
 
     let input = assemble_audit_input(config, project_root, payload)?;
 
-    // If there is no code diff, no ML linter findings, and no contract, allow cleanly.
-    if input.git_diff.trim().is_empty()
-        && input.untracked_files.is_empty()
-        && input.ml_findings.is_empty()
-        && input.contract.is_none()
-    {
-        clear_session_activity(config, project_root, payload.session_id.as_deref());
+    // Automatic review triggers only on relevant changes (tracked/untracked
+    // deltas or persisted ML findings); contract existence alone or a clean
+    // working tree never spends API budget.
+    if !manual && !input_has_relevant_changes(&input) {
+        clear_session_activity(config, project_root, session_id);
         return Ok(HookDecision::Allow);
     }
 
     let (system_prompt, user_prompt) = build_desensitized_prompts(&input);
-    let raw_response = invoke_judge(config, &system_prompt, &user_prompt)?;
-    let verdict = parse_verdict_from_response(&raw_response)?;
+    let fingerprint = audit_fingerprint(&system_prompt, &user_prompt);
 
-    let decision = evaluate_verdict(config, &verdict)?;
-    if !decision.is_block() {
-        clear_session_activity(config, project_root, payload.session_id.as_deref());
+    if !manual {
+        if let Some(state) = load_review_state(config, project_root, session_id)? {
+            if state.fingerprint == fingerprint {
+                let decision = state.outcome.into_decision();
+                if !decision.is_block() {
+                    clear_session_activity(config, project_root, session_id);
+                }
+                return Ok(decision);
+            }
+        }
     }
-    Ok(decision)
+
+    let outcome = invoke_judge(config, &system_prompt, &user_prompt)
+        .and_then(|raw_response| parse_verdict_from_response(&raw_response))
+        .and_then(|verdict| evaluate_verdict(config, &verdict));
+
+    match outcome {
+        Ok(decision) => {
+            save_review_state(config, project_root, session_id, &fingerprint, &decision)?;
+            if !decision.is_block() {
+                clear_session_activity(config, project_root, session_id);
+            }
+            Ok(decision)
+        }
+        Err(err) => {
+            // The cross-model review is an explicit optional module. Provider
+            // failures (timeout, transport/HTTP error, missing key, malformed
+            // verdict) are reported as a non-blocking warning so an external
+            // outage cannot trap the turn; local/core policy enforcement and
+            // fail-closed local errors remain unchanged.
+            let decision = HookDecision::Warn(format!(
+                "cross-model audit unavailable: {err}. The turn is allowed to close; \
+                 core policy enforcement remains fail-closed. Check provider/network/key \
+                 settings or run `veriguard audit-intent --manual` to review on demand."
+            ));
+            save_review_state(config, project_root, session_id, &fingerprint, &decision)?;
+            clear_session_activity(config, project_root, session_id);
+            Ok(decision)
+        }
+    }
 }
 
 /// Gather contract, prompt, assistant summary, modified `.md` files, `git diff`, and Module C findings.
@@ -1364,7 +1556,7 @@ fn resolve_endpoint_override(config: &Config) -> Option<String> {
 /// HTTP statuses worth a bounded retry (transient, server-side failures).
 const JUDGE_RETRYABLE_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
 /// Maximum judge HTTP attempts per audit: the initial call plus 2 retries.
-const JUDGE_MAX_ATTEMPTS: u32 = 3;
+pub const JUDGE_MAX_ATTEMPTS: u32 = 3;
 /// Base exponential backoff between retries (attempt n waits base * 2^(n-1)).
 const JUDGE_BACKOFF_BASE_MS: u64 = 300;
 /// Do not start another attempt when less than this much budget remains: the
@@ -2386,11 +2578,13 @@ mod tests {
     }
 
     #[test]
-    fn timeout_and_missing_key_fail_closed_with_error() {
+    fn provider_timeout_and_missing_key_are_non_blocking_warnings() {
         let root = unique_temp_dir("rt06_auditor");
         fs::write(root.join("RESEARCH_CONTRACT.md"), "Keep lr=3e-4.\n").unwrap();
+        fs::write(root.join("src.txt"), "changed\n").unwrap();
 
-        // 1. Slow/hanging mock server triggers timeout error -> fail-closed exit 2
+        // 1. Slow/hanging mock server triggers a timeout; optional review failure
+        // is a non-blocking WARN and the turn may close.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = thread::spawn(move || {
@@ -2419,32 +2613,56 @@ mod tests {
         )
         .unwrap();
 
-        let err = audit_intent(&cfg, &root, &payload).expect_err("timeout must return Err");
+        let timeout_decision = audit_intent_manual(&cfg, &root, &payload).unwrap();
+        match timeout_decision {
+            HookDecision::Warn(msg) => {
+                assert!(msg.contains("cross-model audit unavailable"), "msg={msg}");
+                assert!(
+                    msg.contains("timeout") || msg.contains("deadline") || msg.contains("request"),
+                    "msg={msg}"
+                );
+            }
+            other => panic!("provider timeout must be non-blocking WARN, got {other:?}"),
+        }
         assert!(
-            matches!(err, VeriGuardError::Auditor(_)),
-            "expected Auditor error, got {err:?}"
+            !crate::vault::is_session_live(&cfg, &root, Some("timeout-test")),
+            "non-blocking review failure lets the turn close"
         );
         assert!(
-            crate::vault::is_session_live(&cfg, &root, Some("timeout-test")),
-            "an audit error keeps session liveness because the turn may continue"
+            !has_session_activity(&cfg, &root, Some("timeout-test")),
+            "handled review failure clears pending activity for this content"
         );
 
-        // 2. Missing API key for cloud provider returns Err -> fail-closed exit 2
+        // 2. Missing API key is also a non-blocking optional-review warning.
         let mut cloud_cfg = Config::default();
         cloud_cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
         cloud_cfg.cross_auditor.enabled = true;
         cloud_cfg.cross_auditor.provider = AuditorProvider::Google;
         cloud_cfg.cross_auditor.api_key_env = "VERIGUARD_NONEXISTENT_TEST_KEY_999".to_string();
-        let err2 =
-            audit_intent(&cloud_cfg, &root, &payload).expect_err("missing API key must return Err");
-        assert!(
-            matches!(err2, VeriGuardError::Auditor(_)),
-            "expected Auditor error, got {err2:?}"
-        );
+        record_session_activity(&cloud_cfg, &root, Some("missing-key-test"), "Bash").unwrap();
+        let cloud_payload = HookPayload::from_json_str(
+            r#"{"session_id":"missing-key-test","last_assistant_message":"done"}"#,
+        )
+        .unwrap();
+        let decision2 = audit_intent_manual(&cloud_cfg, &root, &cloud_payload).unwrap();
+        match decision2 {
+            HookDecision::Warn(msg) => {
+                assert!(msg.contains("missing judge API key"), "msg={msg}");
+            }
+            other => panic!("missing key must be non-blocking WARN, got {other:?}"),
+        }
+        assert!(!crate::vault::is_session_live(
+            &cloud_cfg,
+            &root,
+            Some("missing-key-test")
+        ));
+        assert!(!has_session_activity(
+            &cloud_cfg,
+            &root,
+            Some("missing-key-test")
+        ));
 
-        // 3. fail_closed = false maps an audit error to exit 0 (WARN), which
-        // lets the host close the turn; liveness must be cleared even though
-        // audit_intent returns Err to the CLI layer.
+        // 3. fail_closed=false behaves the same for optional review failure.
         let mut open_cfg = Config::default();
         open_cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
         open_cfg.general.fail_closed = false;
@@ -2461,17 +2679,13 @@ mod tests {
             r#"{"session_id":"fail-open-test","last_assistant_message":"done"}"#,
         )
         .unwrap();
-        let err3 = audit_intent(&open_cfg, &root, &open_payload)
-            .expect_err("missing API key must still return Err internally");
-        assert!(matches!(err3, VeriGuardError::Auditor(_)));
-        assert!(
-            !crate::vault::is_session_live(&open_cfg, &root, Some("fail-open-test")),
-            "fail-open audit error must clear liveness because the host allows the turn to close"
-        );
-        assert!(
-            has_session_activity(&open_cfg, &root, Some("fail-open-test")),
-            "fail-open audit error preserves pending-audit state"
-        );
+        let decision3 = audit_intent_manual(&open_cfg, &root, &open_payload).unwrap();
+        assert!(matches!(decision3, HookDecision::Warn(_)));
+        assert!(!crate::vault::is_session_live(
+            &open_cfg,
+            &root,
+            Some("fail-open-test")
+        ));
 
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(&root);
@@ -2625,14 +2839,18 @@ mod tests {
         cfg.cross_auditor.endpoint_override = Some(format!("http://{addr}/v1/chat/completions"));
         cfg.cross_auditor.timeout_secs = 5;
 
-        let payload = HookPayload::from_json_str(
-            r#"{
-                "session_id": "qa-gate-session",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "Here is the explanation you asked for."
-            }"#,
-        )
-        .unwrap();
+        let payload_for = |summary: &str| {
+            HookPayload::from_json_str(
+                &json!({
+                    "session_id": "qa-gate-session",
+                    "hook_event_name": "Stop",
+                    "last_assistant_message": summary
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let payload = payload_for("Here is the explanation you asked for.");
 
         // 1. Plain Q&A without activity marker -> allowed immediately without calling HTTP judge.
         let d1 = audit_intent(&cfg, &root, &payload).unwrap();
@@ -2656,6 +2874,16 @@ mod tests {
             "a blocked Stop keeps liveness because the session may continue"
         );
 
+        // Identical content must not resend to the provider; the cached Block
+        // verdict is returned with no extra HTTP attempt.
+        let d2_repeat = audit_intent(&cfg, &root, &payload).unwrap();
+        assert!(d2_repeat.is_block());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "unchanged content must use the cached review verdict"
+        );
+
         // Closing liveness after a capped/ended turn must preserve pending
         // audit state so the next Stop still audits the unapproved work.
         crate::vault::clear_session_live(&cfg, &root, Some("qa-gate-session"));
@@ -2669,7 +2897,7 @@ mod tests {
         // 3. A follow-up turn with no new tools re-audits from pending state;
         // another BLOCK must restore the cleared liveness lease because the
         // session is still running.
-        let d3 = audit_intent(&cfg, &root, &payload).unwrap();
+        let d3 = audit_intent(&cfg, &root, &payload_for("second summary")).unwrap();
         assert!(
             d3.is_block(),
             "expected Block on re-audit after capped close"
@@ -2691,7 +2919,7 @@ mod tests {
             Some("qa-gate-session")
         ));
         let guard = crate::vault::lock_project_vault(&cfg, &root).unwrap();
-        let d4 = audit_intent(&cfg, &root, &payload).unwrap();
+        let d4 = audit_intent(&cfg, &root, &payload_for("third summary")).unwrap();
         assert!(d4.is_block(), "expected Block while vault lock is held");
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert!(
@@ -2705,7 +2933,7 @@ mod tests {
         );
 
         // 5. Re-audit after fix -> PASS clears the marker and liveness.
-        let d5 = audit_intent(&cfg, &root, &payload).unwrap();
+        let d5 = audit_intent(&cfg, &root, &payload_for("final fixed summary")).unwrap();
         assert_eq!(d5, HookDecision::Allow);
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         assert!(!has_session_activity(&cfg, &root, Some("qa-gate-session")));

@@ -57,7 +57,8 @@ hand. They are inert in projects without a `veriguard.toml`; global protection m
 enabled explicitly with `--global-protection` or `VERIGUARD_GLOBAL_PROTECTION=1` (DSH
 `requireProjectConfig: false`). `veriguard audit-intent --close-only` closes session liveness without running the
 judge while preserving pending-audit state; add `--clear-pending` when intent auditing
-is disabled entirely. `veriguard post-tool --skip-lint` skips only the ML linter while
+is disabled entirely. `veriguard audit-intent --manual` runs an on-demand review even
+when automatic review is disabled or a re-entry flag is set. `veriguard post-tool --skip-lint` skips only the ML linter while
 still finalizing single-shot grants and the baseline.
 
 ## Blocked-write workflow

@@ -334,6 +334,92 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> Option<std::process::E
     }
 }
 
+/// Spawn a scripted local OpenAI-compatible judge that returns one verdict per
+/// accepted request (and stops after the script is exhausted).
+fn spawn_scripted_verdict_judge(
+    verdicts: Vec<Value>,
+) -> (String, std::sync::Arc<AtomicUsize>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock judge");
+    let addr = listener.local_addr().expect("mock judge addr");
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let hits_server = std::sync::Arc::clone(&hits);
+    let handle = thread::spawn(move || {
+        for stream in listener.incoming().take(verdicts.len()) {
+            let Ok(mut stream) = stream else {
+                break;
+            };
+            let call_idx = hits_server.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut content_length: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse::<usize>().ok();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let (Some(h_end), Some(c_len)) = (header_end, content_length) {
+                            if req_buf.len() >= h_end + c_len {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let verdict = verdicts.get(call_idx).cloned().unwrap_or_else(|| {
+                json!({
+                    "verdict": "PASS",
+                    "mismatch_detected": false,
+                    "category": "NONE",
+                    "evidence": "ok",
+                    "remediation": ""
+                })
+            });
+            let resp_body = json!({
+                "choices": [{ "message": { "content": verdict.to_string() } }]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let mut drain = [0u8; 64];
+            let _ = stream.read(&mut drain);
+        }
+    });
+    (format!("http://{addr}/v1/chat/completions"), hits, handle)
+}
+
+fn audit_verdict(verdict: &str, category: &str, evidence: &str) -> Value {
+    json!({
+        "verdict": verdict,
+        "mismatch_detected": verdict != "PASS",
+        "category": category,
+        "evidence": evidence,
+        "remediation": if verdict == "PASS" { "" } else { "fix it" }
+    })
+}
+
 fn extract_request_id(stderr: &str) -> String {
     for token in stderr.split_whitespace() {
         let candidate = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -1786,9 +1872,15 @@ fn rt06_fail_closed_on_corrupt_json_and_unreachable_or_timed_out_auditor() {
         stderr_str(&out_bad_cfg)
     );
 
-    // 3. Unreachable auditor endpoint -> must exit 2 (never 1).
+    // 3. Unreachable optional auditor endpoint -> non-blocking WARN (exit 0);
+    // core local policy remains fail-closed (covered above and in pre-tool tests).
     let ws_unreach = TestWorkspace::new("rt06_unreachable");
+    ws_unreach.init_git_repo();
     ws_unreach.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws_unreach.write_file("src/train.py", "lr = 3e-4\n");
+    ws_unreach.run_git(&["add", "."]);
+    ws_unreach.run_git(&["commit", "-m", "init"]);
+    ws_unreach.write_file("src/train.py", "lr = 1e-6\n");
     let closed_port = {
         let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         l.local_addr().unwrap().port()
@@ -1822,16 +1914,26 @@ fn rt06_fail_closed_on_corrupt_json_and_unreachable_or_timed_out_auditor() {
         Some(&stop_payload),
         &[("VERIGUARD_JUDGE_KEY", "test-dummy-key")],
     );
+    let unreach_err = stderr_str(&out_unreach);
     assert_eq!(
         exit_code(&out_unreach),
-        2,
-        "RT-06 unreachable auditor endpoint must fail-closed with exit code 2. stderr={}",
-        stderr_str(&out_unreach)
+        0,
+        "RT-06 unreachable optional auditor must not block turn close. stderr={unreach_err}"
+    );
+    assert!(
+        unreach_err.contains("[VeriGuard WARN]")
+            && unreach_err.contains("cross-model audit unavailable"),
+        "provider failure must be a clear WARN without claiming a block: {unreach_err}"
     );
 
-    // 4. Timed-out auditor endpoint -> must exit 2 (never 1).
+    // 4. Timed-out optional auditor endpoint -> non-blocking WARN within bound.
     let ws_timeout = TestWorkspace::new("rt06_timeout");
+    ws_timeout.init_git_repo();
     ws_timeout.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws_timeout.write_file("src/train.py", "lr = 3e-4\n");
+    ws_timeout.run_git(&["add", "."]);
+    ws_timeout.run_git(&["commit", "-m", "init"]);
+    ws_timeout.write_file("src/train.py", "lr = 1e-6\n");
     let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow listener");
     let slow_addr = slow_listener.local_addr().expect("slow addr");
     let slow_server = thread::spawn(move || {
@@ -1855,11 +1957,16 @@ fn rt06_fail_closed_on_corrupt_json_and_unreachable_or_timed_out_auditor() {
         Some(&stop_payload),
         &[("VERIGUARD_JUDGE_KEY", "test-dummy-key")],
     );
+    let timeout_err = stderr_str(&out_timeout);
     assert_eq!(
         exit_code(&out_timeout),
-        2,
-        "RT-06 timed-out auditor endpoint must fail-closed with exit code 2. stderr={}",
-        stderr_str(&out_timeout)
+        0,
+        "RT-06 timed-out optional auditor must not block turn close. stderr={timeout_err}"
+    );
+    assert!(
+        timeout_err.contains("[VeriGuard WARN]")
+            && timeout_err.contains("cross-model audit unavailable"),
+        "timeout must be a clear WARN without claiming a block: {timeout_err}"
     );
     let _ = slow_server.join();
 }
@@ -2334,6 +2441,7 @@ fn vault_session_init_rejects_linked_audit_directory_before_liveness_write() {
 #[test]
 fn fail_open_audit_error_clears_session_liveness() {
     let ws = TestWorkspace::new("audit_fail_open_live");
+    ws.init_git_repo();
     let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
     ws.write_file(
         "veriguard.toml",
@@ -2342,6 +2450,9 @@ fn fail_open_audit_error_clears_session_liveness() {
         ),
     );
     ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n\nKeep lr=3e-4.\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
     ws.write_file("src/train.py", "lr = 1e-3\n");
     let session = "fail-open-session";
     let pre_payload = json!({
@@ -2383,12 +2494,16 @@ fn fail_open_audit_error_clears_session_liveness() {
         "fail_closed=false audit error must exit 0 with a warning. stderr={err}"
     );
     assert!(
-        err.contains("WARN (fail-open)"),
-        "expected fail-open warning diagnostic. stderr={err}"
+        err.contains("[VeriGuard WARN]") && err.contains("cross-model audit unavailable"),
+        "expected optional-review warning diagnostic. stderr={err}"
     );
     assert!(
         !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
-        "fail-open Stop that returned 0 must clear session liveness"
+        "non-blocking Stop warning must clear session liveness"
+    );
+    assert!(
+        !veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, Some(session)),
+        "handled optional-review failure clears pending activity for this content"
     );
 }
 
@@ -3429,7 +3544,7 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
     assert_eq!(exit_code(&out1), 0, "stderr={}", stderr_str(&out1));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-    // 2. Read-only tool invocation -> still exit 0, 0 judge HTTP calls.
+    // 2. Read-only tool invocations -> still exit 0, 0 judge HTTP calls.
     let read_payload = json!({
         "session_id": session_id,
         "hook_event_name": "PreToolUse",
@@ -3445,6 +3560,28 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
         &[("VERIGUARD_JUDGE_KEY", "test-dummy-key")],
     );
     assert_eq!(exit_code(&out2), 0, "stderr={}", stderr_str(&out2));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let read_bash_payload = json!({
+        "session_id": session_id,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "git status" }
+    })
+    .to_string();
+    let pre_read_bash = ws.run_veriguard(&["pre-tool"], Some(&read_bash_payload));
+    assert_eq!(exit_code(&pre_read_bash), 0);
+    let cfg = Config::load(None, &ws.project_dir).expect("load test config");
+    assert!(
+        !veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, Some(session_id)),
+        "provably read-only shell command must not record audit activity"
+    );
+    let out2b = ws.run_veriguard_with_env(
+        &["audit-intent"],
+        Some(&stop_payload),
+        &[("VERIGUARD_JUDGE_KEY", "test-dummy-key")],
+    );
+    assert_eq!(exit_code(&out2b), 0, "stderr={}", stderr_str(&out2b));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
     // 3. Edit tool invocation -> triggers judge HTTP call #1 and clears marker on PASS.
@@ -3474,7 +3611,7 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
     assert_eq!(exit_code(&out4), 0, "stderr={}", stderr_str(&out4));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // 5. Bash command execution -> triggers judge HTTP call #2.
+    // 5. Bash activity with unchanged content -> dedupe cache, no HTTP call.
     let bash_payload = json!({
         "session_id": session_id,
         "hook_event_name": "PreToolUse",
@@ -3490,9 +3627,289 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
         &[("VERIGUARD_JUDGE_KEY", "test-dummy-key")],
     );
     assert_eq!(exit_code(&out5), 0, "stderr={}", stderr_str(&out5));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "unchanged content must not be sent to the judge again"
+    );
+
+    // 6. A real change + new activity -> judge HTTP call #2.
+    ws.write_file("src/train.py", "lr = 3e-4\nbatch_size = 32\n");
+    let pre_bash2 = ws.run_veriguard(&["pre-tool"], Some(&bash_payload));
+    assert_eq!(exit_code(&pre_bash2), 0);
+    let out6 = ws.run_veriguard_with_env(
+        &["audit-intent"],
+        Some(&stop_payload),
+        &[("VERIGUARD_JUDGE_KEY", "test-dummy-key")],
+    );
+    assert_eq!(exit_code(&out6), 0, "stderr={}", stderr_str(&out6));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     let _ = server.join();
+}
+
+// ============================================================================
+// #43: manual review, re-entry suppression, change triggers, dedupe, caps
+// ============================================================================
+#[test]
+fn audit_intent_manual_reviews_when_automatic_disabled_and_bypasses_reentry() {
+    let ws = TestWorkspace::new("audit_manual");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, hits, server) = spawn_scripted_verdict_judge(vec![
+        audit_verdict("BLOCK", "TEST_BYPASS", "manual block"),
+        audit_verdict("PASS", "NONE", "manual pass"),
+    ]);
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\n"
+        ),
+    );
+    let stop = json!({
+        "session_id": "manual-session",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "manual review"
+    })
+    .to_string();
+
+    // Automatic hook path stays off (enabled=false): no judge request.
+    let automatic = ws.run_veriguard(&["audit-intent"], Some(&stop));
+    assert_eq!(
+        exit_code(&automatic),
+        0,
+        "stderr={}",
+        stderr_str(&automatic)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Manual review works even with automatic review disabled.
+    let manual_block = ws.run_veriguard(&["audit-intent", "--manual"], Some(&stop));
+    assert_eq!(
+        exit_code(&manual_block),
+        2,
+        "manual BLOCK verdict must exit 2. stderr={}",
+        stderr_str(&manual_block)
+    );
+    assert!(stderr_str(&manual_block).contains("manual block"));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Manual review bypasses stop_hook_active re-entry suppression.
+    let manual_reentry = json!({
+        "session_id": "manual-session",
+        "hook_event_name": "Stop",
+        "stop_hook_active": true,
+        "last_assistant_message": "manual review second"
+    })
+    .to_string();
+    let manual_pass = ws.run_veriguard(&["audit-intent", "--manual"], Some(&manual_reentry));
+    assert_eq!(
+        exit_code(&manual_pass),
+        0,
+        "manual PASS verdict must allow. stderr={}",
+        stderr_str(&manual_pass)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    let _ = server.join();
+}
+
+#[test]
+fn audit_intent_dedupes_unchanged_content_and_skips_reentry_flags() {
+    let ws = TestWorkspace::new("audit_dedupe_reentry");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, hits, server) = spawn_scripted_verdict_judge(vec![
+        audit_verdict("BLOCK", "TEST_BYPASS", "first block"),
+        audit_verdict("PASS", "NONE", "fixed pass"),
+    ]);
+    ws.write_default_config(Some(&endpoint), Some(5));
+    let session = "dedupe-session";
+    let pre = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let stop = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "same summary"
+    })
+    .to_string();
+
+    let first = ws.run_veriguard(&["audit-intent"], Some(&stop));
+    assert_eq!(
+        exit_code(&first),
+        2,
+        "first audit BLOCK must exit 2. stderr={}",
+        stderr_str(&first)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Same content and no re-entry flag -> cached verdict, no extra request.
+    let duplicate = ws.run_veriguard(&["audit-intent"], Some(&stop));
+    assert_eq!(
+        exit_code(&duplicate),
+        2,
+        "cached BLOCK must stay fail-closed. stderr={}",
+        stderr_str(&duplicate)
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "unchanged content must not resend to provider"
+    );
+
+    // Claude Code / Codex stop_hook_active re-entry -> allow without a request.
+    let reentry = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "stop_hook_active": true,
+        "last_assistant_message": "same summary"
+    })
+    .to_string();
+    let reentry_out = ws.run_veriguard(&["audit-intent"], Some(&reentry));
+    assert_eq!(
+        exit_code(&reentry_out),
+        0,
+        "stop_hook_active re-entry must allow stop. stderr={}",
+        stderr_str(&reentry_out)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Antigravity equivalent continuation_active re-entry -> allow, no request.
+    let agy_reentry = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "continuation_active": true,
+        "last_assistant_message": "same summary"
+    })
+    .to_string();
+    let agy_reentry_out = ws.run_veriguard(&["audit-intent"], Some(&agy_reentry));
+    assert_eq!(
+        exit_code(&agy_reentry_out),
+        0,
+        "continuation_active re-entry must allow stop. stderr={}",
+        stderr_str(&agy_reentry_out)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let cfg = Config::load(None, &ws.project_dir).expect("load test config");
+    assert!(
+        veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, Some(session)),
+        "re-entry skip must preserve pending audit state for a later turn"
+    );
+
+    // Changed file content -> new audit input, second judge call.
+    ws.write_file("src/train.py", "lr = 3e-4\nbatch_size = 8\n");
+    let fixed_stop = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "fixed summary"
+    })
+    .to_string();
+    let fixed = ws.run_veriguard(&["audit-intent"], Some(&fixed_stop));
+    assert_eq!(
+        exit_code(&fixed),
+        0,
+        "changed content must be re-audited and pass. stderr={}",
+        stderr_str(&fixed)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(!veriguard::auditor::has_session_activity(
+        &cfg,
+        &ws.project_dir,
+        Some(session)
+    ));
+
+    let _ = server.join();
+}
+
+#[test]
+fn audit_intent_skips_contract_only_turns_without_activity_changes() {
+    let ws = TestWorkspace::new("audit_contract_only");
+    ws.init_git_repo();
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"RESEARCH_CONTRACT.md\"\nprovider = \"google\"\nmodel = \"mock-judge\"\napi_key_env = \"VERIGUARD_NONEXISTENT_KEY_43\"\ntimeout_secs = 5\n"
+        ),
+    );
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+
+    // Read-only Bash must not record activity.
+    let read_bash = json!({
+        "session_id": "contract-only-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "git status" }
+    })
+    .to_string();
+    assert_eq!(
+        exit_code(&ws.run_veriguard(&["pre-tool"], Some(&read_bash))),
+        0
+    );
+    let cfg = Config::load(None, &ws.project_dir).expect("load test config");
+    assert!(!veriguard::auditor::has_session_activity(
+        &cfg,
+        &ws.project_dir,
+        Some("contract-only-session")
+    ));
+
+    // Auditable command activity on a clean tree with a contract still does
+    // not spend judge API budget (contract alone is not a relevant change).
+    let bash = json!({
+        "session_id": "contract-only-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "pytest" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&bash))), 0);
+    assert!(veriguard::auditor::has_session_activity(
+        &cfg,
+        &ws.project_dir,
+        Some("contract-only-session")
+    ));
+    let stop = json!({
+        "session_id": "contract-only-session",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done"
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["audit-intent"], Some(&stop));
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "clean contract-only turn must allow: {err}"
+    );
+    assert!(
+        err.trim().is_empty(),
+        "contract-only turn must not invoke the judge (missing-key warning would appear): {err}"
+    );
+    assert!(!veriguard::auditor::has_session_activity(
+        &cfg,
+        &ws.project_dir,
+        Some("contract-only-session")
+    ));
 }
 
 // ============================================================================

@@ -953,3 +953,34 @@ test('DSH does not deny a never-enabled project when the binary is missing', asy
     await mount({ binary: VERIGUARD_BIN })
   }
 })
+
+test('turn-stopping treats optional audit provider failures as non-blocking warnings', async () => {
+  const fake = createFakeSubprocess((spec) => {
+    if (spec.argv.includes('status') && spec.argv.includes('--json')) {
+      return { exitCode: 0, stdout: statusJson({ enabled: true, timeout_secs: 5 }) }
+    }
+    if (spec.argv.includes('audit-intent') && !spec.argv.includes('--close-only')) {
+      return {
+        exitCode: 0,
+        stderr: '[VeriGuard WARN] cross-model audit unavailable: judge timeout; turn may close',
+      }
+    }
+    return { exitCode: 0 }
+  })
+  const host = createFakeHost(fake, () => project.root, 'audit-provider-failure-session')
+  await apply(host.ctx, {
+    binary: 'veriguard',
+    intentAudit: true,
+    sessionInit: false,
+  })
+  await host.listeners.get('agent/turn-stopping')({
+    agent: host.agent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.equal(host.state.steers.length, 0, 'provider failure warning must not hold/steer the turn')
+  assert.ok(
+    host.state.warns.some(message => /cross-model audit unavailable/.test(message)),
+    `provider failure warning must be logged: ${JSON.stringify(host.state.warns)}`,
+  )
+})

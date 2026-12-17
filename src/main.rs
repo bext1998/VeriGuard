@@ -29,8 +29,9 @@ enum OutputFormat {
 const AFTER_HELP: &str = "\
 EXIT CODES:
   0  allow / warn (warnings are printed to stderr)
-  2  deterministic block (policy violation, fail-closed infrastructure error,
-     malformed config, corrupt hook JSON, or auditor timeout)
+  2  deterministic block (policy violation, fail-closed core/infrastructure error,
+     malformed config, corrupt hook JSON, or local audit-input failure; optional
+     cross-model provider failures are non-blocking WARN exit 0)
 
 AGENT NOTES:
   * Hook subcommands (session-init, pre-tool, post-ml-lint, post-tool,
@@ -203,6 +204,9 @@ enum Commands {
         /// With --close-only, also clear pending-audit state (preserved by default)
         #[arg(long, requires = "close_only")]
         clear_pending: bool,
+        /// Run an on-demand manual review (bypasses automatic triggers/dedupe/reentry)
+        #[arg(long, conflicts_with = "close_only")]
+        manual: bool,
     },
 
     /// Human: inspect, prune, or restore pre-edit vault snapshots
@@ -588,6 +592,7 @@ fn help_schema() -> Value {
         },
         "notes": [
             "Hook subcommands read one Hook JSON object from stdin and are inert unless a project veriguard.toml is discovered (or an explicit --config is supplied); enable global protection explicitly with --global-protection or VERIGUARD_GLOBAL_PROTECTION=1. Corrupt or unexpectedly missing explicit configs still fail closed.",
+            "Cross-model review is explicit opt-in; automatic review triggers only on relevant changes, dedupes unchanged input, skips stop_hook_active/continuation_active re-entries, and reports provider failures as non-blocking warnings. Use `veriguard audit-intent --manual` for on-demand review.",
             "--format antigravity only changes hook subcommands; other commands ignore it with a warning.",
             "On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line; if present give that id to a human (never self-approve). A sealed path (完全封死) has no approve line and no request id: ask the user to change veriguard.toml. delegated/audit tiers do not block.",
             "`approve` and `grants revoke` require an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN; bash_guard blocks shell execution of both. The token file is a mandatory-floor secret; its path is not exposed by status (status reports approve_token_configured only) and it is never included in block stderr. Same-user local file tokens are a boundary, not a strong isolation boundary; use a TTY or the in-memory Web UI token for strong isolation.",
@@ -600,7 +605,7 @@ fn help_schema() -> Value {
             hook("pre-tool", "Enforce tiered protection, bash AST guard, and pre-edit vault snapshots.", vec!["veriguard pre-tool < tool-call.json"]),
             hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
             hook("post-tool", "Run ML lint (unless --skip-lint), finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json", "veriguard post-tool --skip-lint < tool-result.json"]),
-            hook("audit-intent", "Run the cross-model contract audit on Stop, or --close-only to close session liveness without a judge call (--clear-pending also clears pending audit state).", vec!["veriguard audit-intent < stop.json", "veriguard audit-intent --close-only < stop.json", "veriguard audit-intent --close-only --clear-pending < stop.json"]),
+            hook("audit-intent", "Run the cross-model contract audit on Stop, --manual for an on-demand review, or --close-only to close session liveness without a judge call (--clear-pending also clears pending audit state).", vec!["veriguard audit-intent < stop.json", "veriguard audit-intent --manual < stop.json", "veriguard audit-intent --close-only < stop.json", "veriguard audit-intent --close-only --clear-pending < stop.json"]),
             command_codes("approve", true, vec![0, 2, 3], "Human-only single-shot approval (TTY/token gate; content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\"", "veriguard approve --last --dry-run --json", "veriguard approve --index 1 --yes --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command("grants list", false, true, "List grant records (--pending/--limit/--json).", vec!["veriguard grants list --pending --json", "veriguard grants list --limit 10"]),
             command_codes("grants request", true, vec![0, 2, 3], "Ask for a temporary release; self-approves only when agent_self_grant=capped and the rule opts in.", vec!["veriguard grants request --path eval/metrics.py --ttl 300 --uses 1 --reason \"fix metric\" --session-id abc --json"]),
@@ -746,6 +751,11 @@ fn run_antigravity(cli: Cli) -> i32 {
     let result: Result<HookDecision> = match &cli.command {
         Commands::SessionInit => {
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
+            auditor::clear_session_review_state(
+                &config,
+                &project_root,
+                payload.session_id.as_deref(),
+            );
             let d = vault::init_session(&config, &project_root, &payload);
             if let Ok(ref dec) = d {
                 maybe_alert(&config, "Session Init Blocked", dec);
@@ -778,6 +788,7 @@ fn run_antigravity(cli: Cli) -> i32 {
         Commands::AuditIntent {
             close_only,
             clear_pending,
+            manual,
         } => {
             if *close_only {
                 if *clear_pending {
@@ -795,7 +806,11 @@ fn run_antigravity(cli: Cli) -> i32 {
                 }
                 Ok(HookDecision::Allow)
             } else {
-                let d = auditor::audit_intent(&config, &project_root, &payload);
+                let d = if *manual {
+                    auditor::audit_intent_manual(&config, &project_root, &payload)
+                } else {
+                    auditor::audit_intent(&config, &project_root, &payload)
+                };
                 if let Ok(ref dec) = d {
                     maybe_alert(&config, "Cross-Auditor Blocked", dec);
                 }
@@ -1178,6 +1193,11 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         Commands::SessionInit => {
             let payload = take_hook_payload(&mut hook_payload)?;
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
+            auditor::clear_session_review_state(
+                &config,
+                &project_root,
+                payload.session_id.as_deref(),
+            );
             let decision = vault::init_session(&config, &project_root, &payload)?;
             maybe_alert(&config, "Session Init Blocked", &decision);
             Ok(decision)
@@ -1275,6 +1295,7 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         Commands::AuditIntent {
             close_only,
             clear_pending,
+            manual,
         } => {
             let payload = take_hook_payload(&mut hook_payload)?;
             if close_only {
@@ -1293,7 +1314,11 @@ fn execute(cli: Cli) -> Result<HookDecision> {
                 }
                 return Ok(HookDecision::Allow);
             }
-            let decision = auditor::audit_intent(&config, &project_root, &payload)?;
+            let decision = if manual {
+                auditor::audit_intent_manual(&config, &project_root, &payload)?
+            } else {
+                auditor::audit_intent(&config, &project_root, &payload)?
+            };
             maybe_alert(&config, "Cross-Auditor Blocked", &decision);
             Ok(decision)
         }

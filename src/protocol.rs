@@ -55,6 +55,10 @@ pub struct HookPayload {
     pub tool_call: Option<Value>,
     #[serde(alias = "continuationActive")]
     pub continuation_active: bool,
+    /// Claude Code / Codex CLI Stop re-entry flag: this Stop is already a
+    /// continuation caused by a previous Stop hook decision.
+    #[serde(alias = "stopHookActive")]
+    pub stop_hook_active: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
