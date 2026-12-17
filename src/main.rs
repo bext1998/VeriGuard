@@ -848,7 +848,7 @@ fn run_pre_tool(
         }
     }
 
-    match policy::evaluate_pre_tool(config, project_root, payload)? {
+    match policy::evaluate_pre_tool_deferred(config, project_root, payload)? {
         HookDecision::Block(reason) => {
             notify::send_desktop_alert(
                 config.general.desktop_alert,
@@ -862,7 +862,7 @@ fn run_pre_tool(
     }
 
     let liveness_refreshed =
-        vault::snapshot_before_edit_with_liveness(config, project_root, payload)?;
+        vault::snapshot_before_edit_for_pre_tool(config, project_root, payload)?;
 
     if auditor::is_auditable_tool_payload(payload) {
         auditor::record_session_activity_pre_tool(

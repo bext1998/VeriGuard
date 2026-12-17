@@ -2653,16 +2653,16 @@ fn stop_liveness_cleanup_is_bounded_under_vault_lock() {
         stderr.trim().is_empty(),
         "allow decision diagnostic must remain unchanged: {stderr}"
     );
-    let pending_close = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir)
-        .join("audit")
-        .join(format!("{session}.live.pending"));
+    let live_path =
+        veriguard::vault::session_live_marker_path(&cfg, &ws.project_dir, Some(session));
+    let state = fs::read_to_string(&live_path).expect("closed liveness state must exist");
     assert!(
-        pending_close.exists(),
-        "Stop lock timeout must queue pending close state"
+        state.contains("closed"),
+        "Stop under lock contention must write closed state directly: {state}"
     );
     assert!(
-        veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
-        "lock timeout leaves existing marker intact until pending close is applied"
+        !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
+        "closed state must take effect immediately without waiting for unlock"
     );
     drop(guard);
     let prune = ws.run_veriguard(&["vault", "prune", "--dry-run", "--json"], None);
@@ -2672,13 +2672,10 @@ fn stop_liveness_cleanup_is_bounded_under_vault_lock() {
         "next vault operation must succeed. stderr={}",
         stderr_str(&prune)
     );
-    assert!(
-        !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
-        "pending close state must be applied by the next lock holder after unlock"
-    );
-    assert!(
-        !pending_close.exists(),
-        "applied pending close marker must be removed"
+    assert_eq!(
+        fs::read_to_string(&live_path).expect("read liveness state after dry-run"),
+        state,
+        "prune --dry-run must be read-only for liveness state"
     );
 }
 
@@ -2730,6 +2727,176 @@ fn edit_pre_tool_snapshot_lock_is_bounded_and_fail_closed() {
             .len(),
         0,
         "no pre-edit snapshot may be published when the lock wait times out"
+    );
+}
+
+#[test]
+fn vault_prune_dry_run_is_read_only_for_liveness_and_pending_files() {
+    let ws = TestWorkspace::new("prune_dry_readonly_cli");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nvault_retention_days = 0\nvault_max_snapshots = 1\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    ws.write_file("src/train.py", "v1\n");
+    let pre_payload = json!({
+        "session_id": "dry-cli-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let pre = ws.run_veriguard(&["pre-tool"], Some(&pre_payload));
+    assert_eq!(exit_code(&pre), 0, "pre-tool failed: {}", stderr_str(&pre));
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let vault_root = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir);
+    let live_path =
+        veriguard::vault::session_live_marker_path(&cfg, &ws.project_dir, Some("dry-cli-session"));
+    let live_before = fs::read(&live_path).expect("read live state");
+    let legacy_pending = vault_root
+        .join("audit")
+        .join("dry-cli-session.live.pending");
+    fs::write(&legacy_pending, "close\n").expect("write legacy pending marker");
+    let snapshots_before = veriguard::vault::list_snapshots(&cfg, &ws.project_dir)
+        .expect("list snapshots")
+        .len();
+
+    let dry = ws.run_veriguard(&["vault", "prune", "--dry-run", "--json"], None);
+    assert_eq!(exit_code(&dry), 0, "dry-run failed: {}", stderr_str(&dry));
+    assert_eq!(
+        fs::read(&live_path).expect("read live state after dry-run"),
+        live_before,
+        "prune --dry-run must not modify liveness state"
+    );
+    assert_eq!(
+        fs::read_to_string(&legacy_pending).expect("read pending marker after dry-run"),
+        "close\n",
+        "prune --dry-run must not apply/delete pending markers"
+    );
+    assert_eq!(
+        veriguard::vault::list_snapshots(&cfg, &ws.project_dir)
+            .expect("list snapshots after dry-run")
+            .len(),
+        snapshots_before,
+        "prune --dry-run must not delete snapshots"
+    );
+}
+
+#[test]
+fn protected_edit_snapshot_lock_timeout_preserves_single_grant_for_retry() {
+    let ws = TestWorkspace::new("grant_lock_preserve");
+    ws.write_file("tests/golden.json", "acc = 0.9\n");
+    let edit_payload = json!({
+        "session_id": "grant-lock-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/golden.json",
+            "old_string": "acc = 0.9",
+            "new_string": "acc = 1.0"
+        }
+    })
+    .to_string();
+
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    let err = stderr_str(&blocked);
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "initial block expected. stderr={err}"
+    );
+    let request_id = extract_request_id(&err);
+
+    let token = ws.write_approve_token();
+    let approved = ws.run_veriguard_with_env(
+        &[
+            "approve",
+            &request_id,
+            "--reason",
+            "reviewed protected edit",
+        ],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
+    assert_eq!(
+        exit_code(&approved),
+        0,
+        "approve failed: {}",
+        stderr_str(&approved)
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    assert_eq!(
+        veriguard::grants::get(&cfg, &ws.project_dir, &request_id)
+            .expect("approved grant record")
+            .state,
+        veriguard::grants::GrantState::Approved
+    );
+
+    let guard = veriguard::vault::lock_project_vault(&cfg, &ws.project_dir)
+        .expect("hold project vault lock");
+    let started = Instant::now();
+    let timed_out = ws
+        .run_veriguard_with_timeout(&["pre-tool"], Some(&edit_payload), Duration::from_secs(3))
+        .expect("protected edit pre-tool lock wait must be bounded");
+    let elapsed = started.elapsed();
+    let timeout_err = stderr_str(&timed_out);
+    assert_eq!(
+        exit_code(&timed_out),
+        2,
+        "snapshot lock timeout must fail closed. stderr={timeout_err}"
+    );
+    assert!(
+        timeout_err.contains("FAIL-CLOSED"),
+        "expected FAIL-CLOSED diagnostic. stderr={timeout_err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "policy + snapshot lock waits must be bounded (took {elapsed:?})"
+    );
+    assert_eq!(
+        veriguard::grants::get(&cfg, &ws.project_dir, &request_id)
+            .expect("grant record after timeout")
+            .state,
+        veriguard::grants::GrantState::Approved,
+        "snapshot lock timeout must not consume the single-shot approval"
+    );
+    assert_eq!(
+        veriguard::vault::list_snapshots(&cfg, &ws.project_dir)
+            .expect("list snapshots")
+            .len(),
+        0
+    );
+    drop(guard);
+
+    let retry = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    assert_eq!(
+        exit_code(&retry),
+        0,
+        "the same approval must still work after the lock is released. stderr={}",
+        stderr_str(&retry)
+    );
+    assert_eq!(
+        veriguard::grants::get(&cfg, &ws.project_dir, &request_id)
+            .expect("grant record after retry")
+            .state,
+        veriguard::grants::GrantState::Consumed,
+        "successful snapshot transaction must consume the grant"
+    );
+    assert_eq!(
+        veriguard::vault::list_snapshots(&cfg, &ws.project_dir)
+            .expect("list snapshots after retry")
+            .len(),
+        1
     );
 }
 

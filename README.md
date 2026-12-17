@@ -191,18 +191,21 @@ veriguard vault restore <snapshot-id>
 Retention is also applied automatically by `session-init`; configure it with
 `[general].vault_retention_days` and `vault_max_snapshots` (`0` disables either dimension).
 The newest session-init baseline and snapshots belonging to a live session
-(with a fresh `audit/<session>.live` heartbeat written under the vault lock by
-`session-init`/pre-edit snapshots/activity, cleared only when `Stop` is allowed to end
-the turn — Allow/Warn or `audit-intent --close-only` — and expiring after 24h)
-are protected from retention; blocked/errored Stops keep liveness for continuing
-sessions (pre-tool snapshot/liveness waits are bounded and honor `fail_closed`, with
-snapshot and liveness refreshed in one lock; post-tool liveness refresh is non-blocking;
-Stop waits are bounded and timed-out transitions are queued in `.live.pending` for the
-next lock holder, without changing the audit decision), pending-audit `.activity`
-markers never protect snapshots, and ended/expired sessions become candidates. The whole prune is validated against every
-snapshot, baseline entry, and grant before deleting anything, runs under a per-project
-vault lock, and only then collects unreferenced CAS objects older than one hour.
-`vault restore` uses the same lock and atomic file publication.
+(with a fresh single `audit/<session>.live` state file carrying the originating event
+timestamp, written under the vault lock by `session-init`/pre-edit snapshots and
+updated atomically with the event timestamp by Stop — `closed` when the turn may end,
+`live` when a blocked/errored turn continues — and expiring after 24h from that event
+timestamp) are protected from retention. Pre-tool snapshot/liveness waits are bounded
+and honor `fail_closed`, snapshot+liveness+single-shot-grant consumption happen in one
+lock (a lock timeout leaves approvals unconsumed/retryable; policy evaluation takes no
+vault lock), and post-tool liveness refresh is non-blocking. Prune re-reads the latest
+liveness state inside the vault lock before deleting and conservatively skips deletion
+if a session became active; `vault prune --dry-run` is strictly read-only. Pending-audit
+`.activity` markers never protect snapshots, and ended/expired sessions become
+candidates. The whole prune is validated against every snapshot, baseline entry, and
+grant before deleting anything, runs under a per-project vault lock, and only then
+collects unreferenced CAS objects older than one hour. `vault restore` uses the same
+lock and atomic file publication.
 
 You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
 

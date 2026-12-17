@@ -830,6 +830,15 @@ pub enum EnforceOutcome {
     Block(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantDisposition {
+    /// Consume an active single-shot grant during policy evaluation (shell/legacy paths).
+    Consume,
+    /// Only verify an active grant here; the pre-tool snapshot lock consumes it
+    /// after the snapshot succeeds.
+    Defer,
+}
+
 /// One attempted write against the protection index (internal grouping).
 pub(crate) struct ProtectionAttempt<'a> {
     pub tool: &'a str,
@@ -879,6 +888,22 @@ pub(crate) fn enforce_protection_path_with_attempt(
     project_root: &Path,
     matcher: &ImmutableMatcher,
     attempt: &ProtectionAttempt<'_>,
+) -> Result<EnforceOutcome> {
+    enforce_protection_path_with_attempt_mode(
+        config,
+        project_root,
+        matcher,
+        attempt,
+        GrantDisposition::Consume,
+    )
+}
+
+fn enforce_protection_path_with_attempt_mode(
+    config: &Config,
+    project_root: &Path,
+    matcher: &ImmutableMatcher,
+    attempt: &ProtectionAttempt<'_>,
+    grant_disposition: GrantDisposition,
 ) -> Result<EnforceOutcome> {
     let raw_path = attempt.raw_path;
     let tool = attempt.tool;
@@ -944,29 +969,48 @@ pub(crate) fn enforce_protection_path_with_attempt(
             let current_sha = grants::current_file_sha(&resolved_str);
 
             if entry.allow_single_grant {
-                if let Some(grant) = grants::consume_if_active(
-                    config,
-                    project_root,
-                    &resolved_str,
-                    &rel,
-                    current_sha.as_deref(),
-                ) {
-                    // A human-approved single-shot release: allow exactly this write.
-                    auditlog::try_append_event(
-                        config,
-                        project_root,
-                        auditlog::make_event(
-                            "grant_released",
-                            json!({
-                                "request_id": grant.request_id,
-                                "path": resolved_str,
-                                "tool": tool,
-                                "approver": grant.approver,
-                                "reason": grant.reason,
-                            }),
-                        ),
-                    );
-                    return Ok(EnforceOutcome::Allow);
+                match grant_disposition {
+                    GrantDisposition::Defer => {
+                        if grants::find_active_grant(
+                            config,
+                            project_root,
+                            &resolved_str,
+                            &rel,
+                            current_sha.as_deref(),
+                        )
+                        .is_some()
+                        {
+                            // Allowed provisionally; the snapshot transaction
+                            // consumes the grant under the vault lock.
+                            return Ok(EnforceOutcome::Allow);
+                        }
+                    }
+                    GrantDisposition::Consume => {
+                        if let Some(grant) = grants::consume_if_active(
+                            config,
+                            project_root,
+                            &resolved_str,
+                            &rel,
+                            current_sha.as_deref(),
+                        ) {
+                            // A human-approved single-shot release: allow exactly this write.
+                            auditlog::try_append_event(
+                                config,
+                                project_root,
+                                auditlog::make_event(
+                                    "grant_released",
+                                    json!({
+                                        "request_id": grant.request_id,
+                                        "path": resolved_str,
+                                        "tool": tool,
+                                        "approver": grant.approver,
+                                        "reason": grant.reason,
+                                    }),
+                                ),
+                            );
+                            return Ok(EnforceOutcome::Allow);
+                        }
+                    }
                 }
             }
 
@@ -985,6 +1029,68 @@ pub(crate) fn enforce_protection_path_with_attempt(
             Ok(EnforceOutcome::Block(reason))
         }
     }
+}
+
+/// Consume single-shot grants for protected targets while the caller holds the
+/// project vault lock. Runs after the pre-edit snapshot is written and before
+/// the pre-tool hook returns, so a lock timeout leaves approvals unconsumed.
+pub fn consume_deferred_grants_locked(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<()> {
+    if !is_write_or_edit_tool(payload) {
+        return Ok(());
+    }
+    let target_paths = extract_write_target_paths(payload);
+    if target_paths.is_empty() {
+        return Ok(());
+    }
+    let matcher = ImmutableMatcher::new(config, project_root)?;
+    let tool = payload.tool_name.as_deref().unwrap_or("unknown");
+    for path in &target_paths {
+        let resolved = resolve_payload_target_path(path, payload, project_root);
+        let resolved_str = to_forward_slash(&resolved);
+        let Some((_, entry)) = matcher.match_protection(&resolved_str) else {
+            continue;
+        };
+        if !matches!(entry.tier, ResolvedTier::Locked | ResolvedTier::Confirm) {
+            continue;
+        }
+        let rel = project_relative_path(project_root, &resolved).unwrap_or_default();
+        let current_sha = grants::current_file_sha(&resolved_str);
+        if !entry.allow_single_grant {
+            return Err(crate::VeriGuardError::Vault(format!(
+                "protected target {resolved_str} is not eligible for a single-shot grant"
+            )));
+        }
+        let Some(grant) = grants::consume_if_active_locked(
+            config,
+            project_root,
+            &resolved_str,
+            &rel,
+            current_sha.as_deref(),
+        ) else {
+            return Err(crate::VeriGuardError::Vault(format!(
+                "approved single-shot grant is no longer valid for {resolved_str}; retry after the vault lock is released"
+            )));
+        };
+        auditlog::try_append_event(
+            config,
+            project_root,
+            auditlog::make_event(
+                "grant_released",
+                json!({
+                    "request_id": grant.request_id,
+                    "path": resolved_str,
+                    "tool": tool,
+                    "approver": grant.approver,
+                    "reason": grant.reason,
+                }),
+            ),
+        );
+    }
+    Ok(())
 }
 
 /// Build the structured block diagnostic and record the pending release request.
@@ -1140,6 +1246,26 @@ pub fn evaluate_pre_tool(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
+    evaluate_pre_tool_impl(config, project_root, payload, GrantDisposition::Consume)
+}
+
+/// Pre-tool policy evaluation for the hook pipeline: an active single-shot
+/// grant allows provisionally, and is consumed only inside the bounded pre-edit
+/// snapshot lock so lock timeouts never burn the human's approval.
+pub fn evaluate_pre_tool_deferred(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<HookDecision> {
+    evaluate_pre_tool_impl(config, project_root, payload, GrantDisposition::Defer)
+}
+
+fn evaluate_pre_tool_impl(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+    grant_disposition: GrantDisposition,
+) -> Result<HookDecision> {
     payload.validate_apply_patch_change_data()?;
     // Read/search tools are normally exempt from write policies, but the human
     // approval token is never readable by an agent-facing tool.
@@ -1176,9 +1302,13 @@ pub fn evaluate_pre_tool(
             header: &header,
             advice: Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）"),
         };
-        if let EnforceOutcome::Block(reason) =
-            enforce_protection_path_with_attempt(config, project_root, &matcher, &attempt)?
-        {
+        if let EnforceOutcome::Block(reason) = enforce_protection_path_with_attempt_mode(
+            config,
+            project_root,
+            &matcher,
+            &attempt,
+            grant_disposition,
+        )? {
             return Ok(HookDecision::Block(reason));
         }
     }

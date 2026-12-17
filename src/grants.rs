@@ -159,6 +159,20 @@ fn write_grant(
     write_grant_locked(config, project_root, record)
 }
 
+fn write_grant_with_wait(
+    config: &Config,
+    project_root: &Path,
+    record: &GrantRecord,
+    max_wait: std::time::Duration,
+) -> std::result::Result<(), String> {
+    let Some(_lock) = vault::try_lock_project_vault_until(config, project_root, max_wait)
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("project vault lock is busy".to_string());
+    };
+    write_grant_locked(config, project_root, record)
+}
+
 fn load_grant(config: &Config, project_root: &Path, request_id: &str) -> Option<GrantRecord> {
     if !valid_request_id(request_id) {
         return None;
@@ -293,10 +307,12 @@ fn record_pending_with_ttl_impl(
         },
     };
 
+    // Best-effort pending recording must never block a guard hook behind a
+    // possibly long restore/prune: use a non-blocking lock attempt.
     let write_result = if lock_held {
         write_grant_locked(config, project_root, &record)
     } else {
-        write_grant(config, project_root, &record)
+        write_grant_with_wait(config, project_root, &record, std::time::Duration::ZERO)
     };
     if write_result.is_err() {
         return None;
@@ -474,7 +490,7 @@ fn grantor_source_label(grantor: Option<&str>) -> &'static str {
 /// Matching criteria: same target path, same tool-agnostic content hash
 /// (`old_sha256`), state `approved`, and not expired. The consume is persisted
 /// atomically before returning `Some`, so a concurrent retry cannot double-use it.
-pub fn consume_if_active(
+fn find_active_grant_candidate(
     config: &Config,
     project_root: &Path,
     resolved_path: &str,
@@ -512,17 +528,39 @@ pub fn consume_if_active(
         }
         candidates.push(record);
     }
-
     candidates.sort_by_key(|a| a.approved_at);
-    let record = candidates.first()?.clone();
+    candidates.into_iter().next()
+}
 
-    let mut consumed = record.clone();
+/// Read-only match used by policy evaluation before the bounded snapshot lock.
+pub fn find_active_grant(
+    config: &Config,
+    project_root: &Path,
+    resolved_path: &str,
+    rel_path: &str,
+    current_sha: Option<&str>,
+) -> Option<GrantRecord> {
+    find_active_grant_candidate(config, project_root, resolved_path, rel_path, current_sha)
+}
+
+/// Consume a matching active grant while the caller already holds the project
+/// vault lock (used by the pre-tool snapshot transaction).
+pub fn consume_if_active_locked(
+    config: &Config,
+    project_root: &Path,
+    resolved_path: &str,
+    rel_path: &str,
+    current_sha: Option<&str>,
+) -> Option<GrantRecord> {
+    let now = Utc::now();
+    let record =
+        find_active_grant_candidate(config, project_root, resolved_path, rel_path, current_sha)?;
+    let mut consumed = record;
     consumed.state = GrantState::Consumed;
     consumed.consumed_at = Some(now);
-    if write_grant(config, project_root, &consumed).is_err() {
+    if write_grant_locked(config, project_root, &consumed).is_err() {
         return None;
     }
-
     crate::auditlog::try_append_event(
         config,
         project_root,
@@ -542,6 +580,26 @@ pub fn consume_if_active(
         ),
     );
     Some(consumed)
+}
+
+/// Consume an approved grant when the exact blocked write is retried. Uses a
+/// bounded lock wait so hook policy evaluation cannot hang behind a long
+/// restore/prune; a failed lock leaves the approval intact for retry.
+pub fn consume_if_active(
+    config: &Config,
+    project_root: &Path,
+    resolved_path: &str,
+    rel_path: &str,
+    current_sha: Option<&str>,
+) -> Option<GrantRecord> {
+    let _lock = vault::try_lock_project_vault_until(
+        config,
+        project_root,
+        vault::PRETOOL_LIVENESS_LOCK_WAIT,
+    )
+    .ok()
+    .flatten()?;
+    consume_if_active_locked(config, project_root, resolved_path, rel_path, current_sha)
 }
 
 /// Mark a consumed grant as finalized (baseline updated) or as having no effect.

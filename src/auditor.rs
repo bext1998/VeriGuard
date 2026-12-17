@@ -490,19 +490,9 @@ pub fn audit_intent(
     } else {
         // A held/blocked Stop means the session may keep running (e.g. DSH
         // steers after a capped-close released the lease, then re-audits a
-        // follow-up turn). Restore/refresh liveness without disturbing the
-        // already-decided audit result; queue durable recovery if the lock is
-        // busy right now.
-        let restored = crate::vault::record_session_live_wait(
-            config,
-            project_root,
-            session_id,
-            crate::vault::LIVENESS_LOCK_WAIT,
-        )
-        .unwrap_or(false);
-        if !restored {
-            let _ = crate::vault::queue_liveness_state(config, project_root, session_id, true);
-        }
+        // follow-up turn). The single state file records the originating event
+        // timestamp immediately and never waits for the vault lock.
+        let _ = crate::vault::record_session_live_state(config, project_root, session_id, true);
     }
     result
 }
@@ -2692,37 +2682,27 @@ mod tests {
         );
 
         // 4. Clear the lease again and re-block while another process holds
-        // the vault lock: the timeout must leave durable pending-live state,
-        // which the next lock holder applies after unlock.
+        // the vault lock: the single state file is written directly with the
+        // event timestamp and protects the running session immediately.
         crate::vault::clear_session_live(&cfg, &root, Some("qa-gate-session"));
         assert!(!crate::vault::is_session_live(
             &cfg,
             &root,
             Some("qa-gate-session")
         ));
-        let pending = crate::vault::project_vault_dir(&cfg, &root)
-            .join("audit")
-            .join("qa-gate-session.live.pending");
         let guard = crate::vault::lock_project_vault(&cfg, &root).unwrap();
         let d4 = audit_intent(&cfg, &root, &payload).unwrap();
         assert!(d4.is_block(), "expected Block while vault lock is held");
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert!(
-            pending.exists(),
-            "Stop lock timeout must queue durable pending liveness state"
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "re-blocking Stop must restore liveness even while the vault lock is held"
         );
-        assert!(!crate::vault::is_session_live(
-            &cfg,
-            &root,
-            Some("qa-gate-session")
-        ));
         drop(guard);
-        drop(crate::vault::lock_project_vault(&cfg, &root).unwrap());
         assert!(
             crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
-            "pending live state must be restored after the lock is released"
+            "restored liveness must persist after unlock"
         );
-        assert!(!pending.exists(), "applied pending marker must be removed");
 
         // 5. Re-audit after fix -> PASS clears the marker and liveness.
         let d5 = audit_intent(&cfg, &root, &payload).unwrap();
