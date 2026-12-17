@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -408,6 +408,113 @@ fn spawn_scripted_verdict_judge(
         }
     });
     (format!("http://{addr}/v1/chat/completions"), hits, handle)
+}
+
+/// Stoppable local OpenAI-compatible judge used by tests that expect a
+/// variable number of requests (including zero/one when dedupe prevents calls).
+fn spawn_stoppable_verdict_judge(
+    verdicts: Vec<Value>,
+    delay: Duration,
+) -> (
+    String,
+    std::sync::Arc<AtomicUsize>,
+    std::sync::Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stoppable judge");
+    listener.set_nonblocking(true).expect("nonblocking judge");
+    let addr = listener.local_addr().expect("stoppable judge addr");
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let hits_server = std::sync::Arc::clone(&hits);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_server = std::sync::Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let call_idx = hits_server.fetch_add(1, Ordering::SeqCst);
+                    let verdict = verdicts
+                        .get(call_idx)
+                        .cloned()
+                        .unwrap_or_else(|| audit_verdict("PASS", "NONE", "default pass"));
+                    workers.push(thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut req_buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut content_length: Option<usize> = None;
+                        let mut header_end: Option<usize> = None;
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    req_buf.extend_from_slice(&chunk[..n]);
+                                    if header_end.is_none() {
+                                        if let Some(pos) =
+                                            req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            header_end = Some(pos + 4);
+                                            let headers =
+                                                String::from_utf8_lossy(&req_buf[..pos]);
+                                            for line in headers.lines() {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.trim()
+                                                        .eq_ignore_ascii_case("content-length")
+                                                    {
+                                                        content_length =
+                                                            v.trim().parse::<usize>().ok();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let (Some(h_end), Some(c_len)) =
+                                        (header_end, content_length)
+                                    {
+                                        if req_buf.len() >= h_end + c_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
+                        }
+                        let resp_body = json!({
+                            "choices": [{ "message": { "content": verdict.to_string() } }]
+                        })
+                        .to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
+                    }));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop_server.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+    });
+    (
+        format!("http://{addr}/v1/chat/completions"),
+        hits,
+        stop,
+        handle,
+    )
 }
 
 fn audit_verdict(verdict: &str, category: &str, evidence: &str) -> Value {
@@ -3645,6 +3752,194 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
     assert_eq!(exit_code(&out6), 0, "stderr={}", stderr_str(&out6));
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
+    let _ = server.join();
+}
+
+// ============================================================================
+// #43 review follow-up: concurrent claim, managed-state exclusion, sort flags
+// ============================================================================
+#[test]
+fn audit_intent_concurrent_stops_share_one_inflight_review() {
+    let ws = TestWorkspace::new("audit_concurrent_claim");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, hits, stop, server) = spawn_stoppable_verdict_judge(
+        vec![audit_verdict("PASS", "NONE", "one review")],
+        Duration::from_millis(900),
+    );
+    ws.write_default_config(Some(&endpoint), Some(5));
+    let session = "concurrent-session";
+    let pre = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let stop_payload = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "same concurrent summary"
+    })
+    .to_string();
+
+    let spawn_stop = || {
+        let mut cmd = Command::new(veriguard_bin());
+        cmd.arg("--project-root")
+            .arg(&ws.project_dir)
+            .arg("audit-intent")
+            .current_dir(&ws.project_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn concurrent stop");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stop_payload.as_bytes())
+                .expect("write concurrent stop stdin");
+        }
+        child
+    };
+
+    let child_a = spawn_stop();
+    let child_b = spawn_stop();
+    let out_a = child_a.wait_with_output().expect("wait stop A");
+    let out_b = child_b.wait_with_output().expect("wait stop B");
+    assert_eq!(
+        exit_code(&out_a),
+        0,
+        "first concurrent Stop must allow after PASS: {}",
+        stderr_str(&out_a)
+    );
+    assert_eq!(
+        exit_code(&out_b),
+        0,
+        "second concurrent Stop must reuse the cached PASS: {}",
+        stderr_str(&out_b)
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "concurrent identical Stops must share one in-flight review (no duplicate provider request)"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+}
+
+#[test]
+fn audit_intent_project_local_vault_state_does_not_self_invalidate_cache() {
+    let ws = TestWorkspace::new("audit_local_vault_cache");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, hits, stop, server) = spawn_stoppable_verdict_judge(
+        vec![audit_verdict("BLOCK", "TEST_BYPASS", "blocked once")],
+        Duration::ZERO,
+    );
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \".vault\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"RESEARCH_CONTRACT.md\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\n"
+        ),
+    );
+    let session = "local-vault-session";
+    let pre = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let stop_payload = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "same unchanged summary"
+    })
+    .to_string();
+
+    for attempt in 1..=3 {
+        let out = ws.run_veriguard(&["audit-intent"], Some(&stop_payload));
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "Stop #{attempt} must reuse the cached BLOCK (no self-invalidating .vault input): {}",
+            stderr_str(&out)
+        );
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "project-local .vault files must not change audit input across identical Stops"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+}
+
+#[test]
+fn sort_attached_output_flag_records_audit_activity_and_blocks() {
+    let ws = TestWorkspace::new("audit_sort_write_flag");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.write_file("src/input.txt", "b\na\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, hits, stop, server) = spawn_stoppable_verdict_judge(
+        vec![audit_verdict("BLOCK", "TEST_BYPASS", "sort wrote output")],
+        Duration::ZERO,
+    );
+    ws.write_default_config(Some(&endpoint), Some(5));
+    let session = "sort-output-session";
+    let pre = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "sort -osrc/output.txt src/input.txt" }
+    })
+    .to_string();
+    let pre_out = ws.run_veriguard(&["pre-tool"], Some(&pre));
+    assert_eq!(
+        exit_code(&pre_out),
+        0,
+        "writing a mutable output path must be allowed: {}",
+        stderr_str(&pre_out)
+    );
+    let cfg = Config::load(None, &ws.project_dir).expect("load test config");
+    assert!(
+        veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, Some(session)),
+        "sort with attached -oOUTPUT write flag must retain audit activity"
+    );
+    let stop_payload = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "sorted data"
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["audit-intent"], Some(&stop_payload));
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "Stop must run the auditor for the sort write command: {}",
+        stderr_str(&out)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::SeqCst);
     let _ = server.join();
 }
 

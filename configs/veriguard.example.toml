@@ -236,10 +236,14 @@ detect_benchmark_gaming = true
 # Automatic review triggers only on relevant changes (tracked/untracked deltas or
 # persisted ML findings); plain Q&A, read-only shell turns, clean trees, and
 # contract-only turns do not call the judge. Unchanged prompt content is cached
-# per session (`audit/<session>.review`) and is not resent.
-# Claude/Codex `stop_hook_active` and Antigravity `continuation_active` re-entries
-# allow Stop without another judge call. Each audit makes at most 3 HTTP attempts
-# within timeout_secs (1..=600).
+# per session (`audit/<session>.review`) and is not resent. Concurrent identical
+# Stops share one atomic `.review-lock` in-flight claim with a bounded wait
+# (timeout_secs + 2 s; wait timeout is fail-closed per general.fail_closed).
+# VeriGuard-managed state (`vault_dir`, project-local `.vault`, configured
+# `session_log_dir`) is excluded from audit input so marker/cache writes do not
+# change the fingerprint. Claude/Codex `stop_hook_active` and Antigravity
+# `continuation_active` re-entries allow Stop without another judge call. Each
+# audit makes at most 3 HTTP attempts within timeout_secs (1..=600).
 # The audit input includes tracked working-tree changes, untracked new files (names plus
 # bounded content), the contract, ML findings, and the final summary. A configured
 # `api_key_file` inside the project is excluded from untracked input; keep key files

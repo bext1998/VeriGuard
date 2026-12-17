@@ -441,13 +441,24 @@ fn check_file_redirect(
 
 /// Whether the command is provably read-only, so protected path references in
 /// its arguments are allowed (e.g. `cat eval/metrics.py`, `grep AGENTS.md`).
+/// Tools with output-file flags/operands must prove no write flag is present,
+/// including attached short arguments such as GNU `sort -oOUTPUT`.
 fn is_read_only_command(cmd: &str, args: &[String]) -> bool {
     if READ_ONLY_COMMANDS.contains(&cmd) {
-        // `sort -o <file>` writes; require no output-file flags.
-        if cmd == "sort"
-            && args
-                .iter()
-                .any(|a| a == "-o" || a == "--output" || a.starts_with("--output="))
+        if cmd == "sort" && !sort_args_are_read_only(args) {
+            return false;
+        }
+        if cmd == "tree" && tree_args_write_output(args) {
+            return false;
+        }
+        if cmd == "uniq" && !uniq_args_are_read_only(args) {
+            return false;
+        }
+        if cmd == "diff" && args.iter().any(|a| is_output_option(a)) {
+            return false;
+        }
+        if matches!(cmd, "rg" | "ripgrep" | "ag" | "ack")
+            && args.iter().any(|a| a == "--pre" || a.starts_with("--pre="))
         {
             return false;
         }
@@ -467,6 +478,109 @@ fn is_read_only_command(cmd: &str, args: &[String]) -> bool {
             .unwrap_or(false);
     }
     false
+}
+
+fn is_output_option(arg: &str) -> bool {
+    arg == "--output"
+        || arg.starts_with("--output=")
+        // GNU getopt_long accepts unambiguous abbreviations such as `--out=`.
+        || arg.starts_with("--out=")
+}
+
+/// GNU sort writes to a file with `-o FILE`, attached `-oFILE`, bundled short
+/// flags containing `o`, or `--output[=FILE]`. Anything that looks like an
+/// output flag or an option that executes a program is not provably read-only.
+fn sort_args_are_read_only(args: &[String]) -> bool {
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if !options || !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if arg.starts_with("--") {
+            let name = arg.split('=').next().unwrap_or(arg);
+            if is_output_option(arg) || name.starts_with("--out") || name == "--compress-program" {
+                return false;
+            }
+            continue;
+        }
+        // Short-option cluster, e.g. `-uoFILE` can carry output attached to o.
+        if arg[1..].contains('o') {
+            return false;
+        }
+    }
+    true
+}
+
+fn tree_args_write_output(args: &[String]) -> bool {
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if !options || !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if arg.starts_with("--") {
+            if arg == "--output" || arg.starts_with("--output=") || arg.starts_with("--out=") {
+                return true;
+            }
+            continue;
+        }
+        if arg[1..].contains('o') {
+            return true;
+        }
+    }
+    false
+}
+
+/// GNU uniq accepts `[INPUT [OUTPUT]]`; more than one positional operand writes
+/// the second one. Options taking a value (`-f/-s/-w` and long equivalents) are
+/// skipped so their values are not miscounted as operands.
+fn uniq_args_are_read_only(args: &[String]) -> bool {
+    let mut positional = 0usize;
+    let mut options = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if options && arg == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            if arg.starts_with("--") {
+                let name = arg.split('=').next().unwrap_or(arg);
+                if matches!(name, "--skip-fields" | "--skip-chars" | "--check-chars")
+                    && !arg.contains('=')
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let cluster = &arg[1..];
+            // Short options f/s/w consume an argument (attached or next token).
+            let takes_next = cluster
+                .chars()
+                .last()
+                .map(|c| matches!(c, 'f' | 's' | 'w'))
+                .unwrap_or(false);
+            i += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        positional += 1;
+        if positional > 1 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn check_command_node(
@@ -2848,5 +2962,34 @@ mod tests {
             }
             other => panic!("expected nested custom-rule block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn read_only_classifier_rejects_attached_output_flags() {
+        assert!(!command_is_provably_read_only(
+            "sort -osrc/output.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort -o src/output.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort -uoout.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort --output=out.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort --out=out.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only("tree -oout.txt"));
+        assert!(!command_is_provably_read_only("tree --output=out.txt"));
+        assert!(!command_is_provably_read_only("uniq in.txt out.txt"));
+        assert!(!command_is_provably_read_only("uniq -f1 in.txt out.txt"));
+        assert!(command_is_provably_read_only("sort -rn src/input.txt"));
+        assert!(command_is_provably_read_only(
+            "sort --numeric-sort src/input.txt"
+        ));
+        assert!(command_is_provably_read_only("uniq in.txt"));
+        assert!(command_is_provably_read_only("uniq -f 1 -s 2 in.txt"));
     }
 }

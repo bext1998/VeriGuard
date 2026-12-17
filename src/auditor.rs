@@ -26,6 +26,11 @@ const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
 /// Safety cap on how many untracked files are listed (and inlined) in one audit input.
 const MAX_UNTRACKED_FILES: usize = 200;
 
+/// Extra grace added to the configured judge timeout for the in-flight review
+/// claim TTL and concurrent-Stop wait bound.
+const REVIEW_INFLIGHT_GRACE_SECS: u64 = 2;
+const REVIEW_WAIT_POLL: Duration = Duration::from_millis(20);
+
 #[cfg(all(unix, target_os = "linux"))]
 const O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -426,23 +431,131 @@ fn save_review_state(
     };
     let body = serde_json::to_string(&state)
         .map_err(|err| VeriGuardError::Vault(format!("failed to serialize review state: {err}")))?;
-    fs::write(&path, body.as_bytes()).map_err(|err| {
-        VeriGuardError::Vault(format!(
-            "failed to write review state {}: {err}",
-            path.display()
-        ))
-    })?;
+    crate::vault::write_file_atomic(&path, body.as_bytes())?;
     Ok(())
+}
+
+#[derive(Debug)]
+enum ReviewClaim {
+    Owner(ReviewInflightGuard),
+    Cached(HookDecision),
+}
+
+#[derive(Debug)]
+struct ReviewInflightGuard {
+    path: PathBuf,
+}
+
+impl Drop for ReviewInflightGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn review_inflight_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    create_dir: bool,
+) -> Result<PathBuf> {
+    crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "review-lock",
+        create_dir,
+    )
+}
+
+fn review_inflight_ttl(config: &Config) -> Duration {
+    let timeout = config
+        .cross_auditor
+        .timeout_secs
+        .clamp(1, crate::config::AUDITOR_TIMEOUT_SECS_MAX);
+    Duration::from_secs(timeout.saturating_add(REVIEW_INFLIGHT_GRACE_SECS))
+}
+
+/// Atomically claim the single-reviewer slot for a session/fingerprint without
+/// holding the project Vault lock. The marker is created with `create_new`
+/// (cross-process atomic on Windows/Unix) and carries a bounded TTL derived
+/// from the configured judge timeout plus grace. A concurrent Stop that sees
+/// the marker polls for the cache result; its wait is bounded and a timeout
+/// propagates as a fail-closed error (CLI maps it per `[general].fail_closed`).
+fn acquire_review_claim(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    fingerprint: &str,
+) -> Result<ReviewClaim> {
+    let marker_path = review_inflight_path(config, project_root, session_id, true)?;
+    let ttl = review_inflight_ttl(config);
+    let deadline = Instant::now() + ttl;
+
+    loop {
+        if let Some(state) = load_review_state(config, project_root, session_id)? {
+            if state.fingerprint == fingerprint {
+                return Ok(ReviewClaim::Cached(state.outcome.into_decision()));
+            }
+        }
+
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)
+        {
+            Ok(mut file) => {
+                let body = format!("{} pid={}\n", Utc::now().to_rfc3339(), std::process::id());
+                let _ = std::io::Write::write_all(&mut file, body.as_bytes());
+                let _ = std::io::Write::flush(&mut file);
+                drop(file);
+                return Ok(ReviewClaim::Owner(ReviewInflightGuard {
+                    path: marker_path,
+                }));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(VeriGuardError::Vault(format!(
+                        "timed out waiting for concurrent cross-model review ({})",
+                        marker_path.display()
+                    )));
+                }
+                let stale = fs::metadata(&marker_path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|modified| modified.elapsed().ok())
+                    .map(|age| age > ttl)
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&marker_path);
+                    continue;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(REVIEW_WAIT_POLL));
+            }
+            Err(err) => {
+                return Err(VeriGuardError::Vault(format!(
+                    "failed to create review in-flight marker {}: {err}",
+                    marker_path.display()
+                )));
+            }
+        }
+    }
 }
 
 /// Clear the per-session last-review cache (used by session-init and
 /// `--clear-pending`; best-effort like activity cleanup).
 pub fn clear_session_review_state(config: &Config, project_root: &Path, session_id: Option<&str>) {
-    let Ok(path) = review_state_path(config, project_root, session_id, false) else {
-        return;
-    };
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    for path in [
+        review_state_path(config, project_root, session_id, false),
+        review_inflight_path(config, project_root, session_id, false),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -687,17 +800,19 @@ fn audit_intent_inner(
     let (system_prompt, user_prompt) = build_desensitized_prompts(&input);
     let fingerprint = audit_fingerprint(&system_prompt, &user_prompt);
 
-    if !manual {
-        if let Some(state) = load_review_state(config, project_root, session_id)? {
-            if state.fingerprint == fingerprint {
-                let decision = state.outcome.into_decision();
+    let _claim = if manual {
+        None
+    } else {
+        match acquire_review_claim(config, project_root, session_id, &fingerprint)? {
+            ReviewClaim::Owner(guard) => Some(guard),
+            ReviewClaim::Cached(decision) => {
                 if !decision.is_block() {
                     clear_session_activity(config, project_root, session_id);
                 }
                 return Ok(decision);
             }
         }
-    }
+    };
 
     let outcome = invoke_judge(config, &system_prompt, &user_prompt)
         .and_then(|raw_response| parse_verdict_from_response(&raw_response))
@@ -758,6 +873,7 @@ pub fn assemble_audit_input(
     let repo_state = git_repo_state(project_root)?;
     let collected = collect_git_diff(config, project_root, repo_state)?;
     let modified_markdown_files = collect_modified_markdown_files(
+        config,
         project_root,
         repo_state,
         &config.cross_auditor.contract_file,
@@ -843,13 +959,111 @@ fn git_repo_state(project_root: &Path) -> Result<RepoState> {
     }
 }
 
-fn collect_tracked_diff(project_root: &Path, state: RepoState) -> Result<String> {
+fn managed_state_prefixes(config: &Config, project_root: &Path) -> Result<Vec<String>> {
+    let root_canonical = canonical_project_root(project_root)?;
+    let root_key = normalized_path_key(&root_canonical);
+    let mut prefixes = Vec::new();
+    push_managed_prefix(
+        project_root,
+        &root_canonical,
+        &root_key,
+        config.resolved_vault_dir(),
+        &mut prefixes,
+    );
+    // The conventional project-local vault directory is always VeriGuard state.
+    push_managed_prefix(
+        project_root,
+        &root_canonical,
+        &root_key,
+        project_root.join(".vault"),
+        &mut prefixes,
+    );
+    if let Some(raw) = config
+        .general
+        .session_log_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = expand_tilde(raw);
+        let dir = if expanded.is_absolute() {
+            expanded
+        } else {
+            project_root.join(expanded)
+        };
+        push_managed_prefix(project_root, &root_canonical, &root_key, dir, &mut prefixes);
+    }
+    prefixes.sort();
+    prefixes.dedup();
+    Ok(prefixes)
+}
+
+fn push_managed_prefix(
+    project_root: &Path,
+    root_canonical: &Path,
+    root_key: &str,
+    dir: PathBuf,
+    out: &mut Vec<String>,
+) {
+    let absolute = if dir.is_absolute() {
+        dir
+    } else {
+        project_root.join(dir)
+    };
+    let normalized = match fs::canonicalize(&absolute) {
+        Ok(path) => policy::strip_verbatim_prefix(&path),
+        Err(_) => {
+            let relative_or_abs = absolute
+                .strip_prefix(project_root)
+                .map(|rel| root_canonical.join(rel))
+                .unwrap_or(absolute);
+            policy::normalize_lexical(&policy::strip_verbatim_prefix(&relative_or_abs))
+        }
+    };
+    let key = normalized_path_key(&normalized);
+    if let Some(rest) = key.strip_prefix(&format!("{root_key}/")) {
+        let rest = rest.trim_end_matches('/');
+        if !rest.is_empty() {
+            out.push(rest.to_string());
+        }
+    }
+}
+
+fn is_managed_relative_path(rel: &Path, prefixes: &[String]) -> bool {
+    let norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
+    let key = if cfg!(windows) {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    };
+    prefixes
+        .iter()
+        .any(|prefix| key == *prefix || key.starts_with(&format!("{prefix}/")))
+}
+
+fn collect_tracked_diff(
+    project_root: &Path,
+    state: RepoState,
+    managed_prefixes: &[String],
+) -> Result<String> {
+    let run_diff = |base: &[&str]| -> Result<String> {
+        let mut args: Vec<String> = base.iter().map(|arg| (*arg).to_string()).collect();
+        if !managed_prefixes.is_empty() {
+            args.push("--".to_string());
+            args.push(".".to_string());
+            for prefix in managed_prefixes {
+                args.push(format!(":(exclude){prefix}"));
+            }
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_git_stdout(project_root, &refs)
+    };
     match state {
         RepoState::NotGit => Ok(String::new()),
-        RepoState::Head => run_git_stdout(project_root, &["diff", "HEAD"]),
+        RepoState::Head => run_diff(&["diff", "HEAD"]),
         RepoState::NoHead => {
-            let cached = run_git_stdout(project_root, &["diff", "--cached"])?;
-            let unstaged = run_git_stdout(project_root, &["diff"])?;
+            let cached = run_diff(&["diff", "--cached"])?;
+            let unstaged = run_diff(&["diff"])?;
             Ok(join_non_empty(&[cached, unstaged]))
         }
     }
@@ -1076,11 +1290,13 @@ fn collect_git_diff(
     project_root: &Path,
     state: RepoState,
 ) -> Result<CollectedDiff> {
-    let untracked_paths = if state == RepoState::NotGit {
+    let managed_prefixes = managed_state_prefixes(config, project_root)?;
+    let mut untracked_paths = if state == RepoState::NotGit {
         Vec::new()
     } else {
         list_untracked_paths(project_root)?
     };
+    untracked_paths.retain(|rel| !is_managed_relative_path(rel, &managed_prefixes));
     let mut notes = Vec::new();
 
     let tracked_budget = if untracked_paths.is_empty() {
@@ -1088,7 +1304,7 @@ fn collect_git_diff(
     } else {
         MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
     };
-    let tracked_raw = collect_tracked_diff(project_root, state)?;
+    let tracked_raw = collect_tracked_diff(project_root, state, &managed_prefixes)?;
     let (tracked, tracked_truncated, tracked_total) =
         truncate_with_stats(&tracked_raw, tracked_budget);
     if tracked_truncated {
@@ -1313,6 +1529,7 @@ fn display_path(raw_path: &Path) -> String {
 /// Paths are validated against the project root and read through the same
 /// bounded/no-follow helper as untracked files; unexpected IO errors fail closed.
 fn collect_modified_markdown_files(
+    config: &Config,
     project_root: &Path,
     state: RepoState,
     contract_file: &str,
@@ -1320,6 +1537,7 @@ fn collect_modified_markdown_files(
     if state == RepoState::NotGit {
         return Ok(Vec::new());
     }
+    let managed_prefixes = managed_state_prefixes(config, project_root)?;
     let out = run_git(project_root, &["status", "--porcelain", "-z"])?;
     if !out.status.success() {
         return Err(VeriGuardError::Auditor(format!(
@@ -1345,6 +1563,9 @@ fn collect_modified_markdown_files(
             let _ = entries.next();
         }
         let rel = path_from_git_bytes(&entry[3..]);
+        if is_managed_relative_path(&rel, &managed_prefixes) {
+            continue;
+        }
         let rel_norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(&rel));
         if rel_norm == contract_norm {
             continue;
@@ -2578,6 +2799,34 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_review_wait_timeout_fails_closed() {
+        let root = unique_temp_dir("review_wait_timeout");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.cross_auditor.timeout_secs = 1;
+        let marker = review_inflight_path(&cfg, &root, Some("wait-timeout"), true).unwrap();
+        fs::write(&marker, "in-flight\n").unwrap();
+        let started = Instant::now();
+        let err = acquire_review_claim(&cfg, &root, Some("wait-timeout"), "fp")
+            .expect_err("waiting past the bounded claim TTL must fail closed");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, VeriGuardError::Vault(ref msg) if msg.contains("timed out waiting for concurrent cross-model review")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_secs(6),
+            "wait must be bounded near timeout+grace (elapsed {elapsed:?})"
+        );
+        assert!(
+            marker.exists(),
+            "a timed-out waiter must not delete the live owner's marker"
+        );
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn provider_timeout_and_missing_key_are_non_blocking_warnings() {
         let root = unique_temp_dir("rt06_auditor");
         fs::write(root.join("RESEARCH_CONTRACT.md"), "Keep lr=3e-4.\n").unwrap();
@@ -3366,8 +3615,13 @@ mod tests {
             .untracked_files
             .iter()
             .any(|f| f.path == "linked.md" && f.kind == "symlink"));
-        let markdown =
-            collect_modified_markdown_files(&root, state, "RESEARCH_CONTRACT.md").unwrap();
+        let markdown = collect_modified_markdown_files(
+            &Config::default(),
+            &root,
+            state,
+            "RESEARCH_CONTRACT.md",
+        )
+        .unwrap();
         assert!(
             !markdown
                 .iter()
