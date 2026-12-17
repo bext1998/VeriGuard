@@ -2438,6 +2438,184 @@ fn post_tool_ml_lint_does_not_block_on_vault_lock() {
     drop(guard);
 }
 
+#[test]
+fn pre_tool_liveness_refresh_wait_is_bounded_and_honors_fail_closed() {
+    // fail_closed = true: lock timeout denies the shell pre-tool call.
+    let ws = TestWorkspace::new("pre_tool_liveness_lock_closed");
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let guard = veriguard::vault::lock_project_vault(&cfg, &ws.project_dir)
+        .expect("hold the project vault lock");
+    let payload = json!({
+        "session_id": "pre-lock-closed",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "python3 train.py" }
+    })
+    .to_string();
+    let started = Instant::now();
+    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    let elapsed = started.elapsed();
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "pre-tool must fail closed when liveness refresh cannot obtain the vault lock. stderr={err}"
+    );
+    assert!(
+        err.contains("FAIL-CLOSED"),
+        "expected FAIL-CLOSED diagnostic. stderr={err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "pre-tool liveness wait must be bounded (took {elapsed:?})"
+    );
+    drop(guard);
+    assert!(
+        !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some("pre-lock-closed")),
+        "timed-out pre-tool refresh must not claim the session is live"
+    );
+
+    // fail_closed = false: the same timeout degrades to exit 0 WARN(fail-open).
+    let ws_open = TestWorkspace::new("pre_tool_liveness_lock_open");
+    let vault_dir = ws_open.vault_dir.to_string_lossy().replace('\\', "/");
+    ws_open.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = false\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    let cfg_open = Config::load(
+        Some(&ws_open.project_dir.join("veriguard.toml")),
+        &ws_open.project_dir,
+    )
+    .expect("load fail-open config");
+    let guard_open = veriguard::vault::lock_project_vault(&cfg_open, &ws_open.project_dir)
+        .expect("hold vault lock for fail-open workspace");
+    let open_payload = json!({
+        "session_id": "pre-lock-open",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "python3 train.py" }
+    })
+    .to_string();
+    let open_started = Instant::now();
+    let open_out = ws_open.run_veriguard(&["pre-tool"], Some(&open_payload));
+    let open_elapsed = open_started.elapsed();
+    let open_err = stderr_str(&open_out);
+    assert_eq!(
+        exit_code(&open_out),
+        0,
+        "fail_closed=false pre-tool lock timeout must exit 0 with warning. stderr={open_err}"
+    );
+    assert!(
+        open_err.contains("WARN (fail-open)"),
+        "expected fail-open warning. stderr={open_err}"
+    );
+    assert!(
+        open_elapsed < Duration::from_secs(5),
+        "fail-open pre-tool wait must be bounded (took {open_elapsed:?})"
+    );
+    drop(guard_open);
+}
+
+#[test]
+fn stop_liveness_cleanup_is_bounded_under_vault_lock() {
+    let ws = TestWorkspace::new("stop_liveness_lock");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    ws.write_file("src/train.py", "v1\n");
+    let session = "stop-lock-session";
+    let pre_payload = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let pre_out = ws.run_veriguard(&["pre-tool"], Some(&pre_payload));
+    assert_eq!(
+        exit_code(&pre_out),
+        0,
+        "pre-tool must succeed before Stop lock test. stderr={}",
+        stderr_str(&pre_out)
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    assert!(veriguard::vault::is_session_live(
+        &cfg,
+        &ws.project_dir,
+        Some(session)
+    ));
+    let guard = veriguard::vault::lock_project_vault(&cfg, &ws.project_dir)
+        .expect("hold the project vault lock");
+    let stop_payload = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done"
+    })
+    .to_string();
+    let started = Instant::now();
+    let mut child = Command::new(veriguard_bin())
+        .arg("--project-root")
+        .arg(&ws.project_dir)
+        .arg("audit-intent")
+        .current_dir(&ws.project_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn audit-intent");
+    child
+        .stdin
+        .take()
+        .expect("audit-intent stdin")
+        .write_all(stop_payload.as_bytes())
+        .expect("write audit-intent stdin");
+    let status = wait_for_exit(&mut child, Duration::from_secs(3));
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let status =
+        status.expect("Stop liveness cleanup must be bounded while the vault lock is held");
+    let elapsed = started.elapsed();
+    assert!(
+        status.success(),
+        "allow decision must be preserved under lock contention; status={status:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "Stop must return within the bounded lock wait (took {elapsed:?})"
+    );
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("audit-intent stderr")
+        .read_to_string(&mut stderr)
+        .expect("read audit-intent stderr");
+    assert!(
+        stderr.trim().is_empty(),
+        "allow decision diagnostic must remain unchanged: {stderr}"
+    );
+    assert!(
+        veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
+        "lock timeout skips cleanup without corrupting the decision or marker"
+    );
+    drop(guard);
+}
+
 // ============================================================================
 // Packaging & Config template smoke validation
 // ============================================================================

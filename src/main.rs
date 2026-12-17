@@ -864,12 +864,12 @@ fn run_pre_tool(
     vault::snapshot_before_edit(config, project_root, payload)?;
 
     if auditor::is_auditable_tool_payload(payload) {
-        let _ = auditor::record_session_activity(
+        auditor::record_session_activity_pre_tool(
             config,
             project_root,
             payload.session_id.as_deref(),
             payload.tool_name.as_deref().unwrap_or("tool"),
-        );
+        )?;
     }
 
     if warnings.is_empty() {

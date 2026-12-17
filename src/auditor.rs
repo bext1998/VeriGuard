@@ -346,8 +346,7 @@ pub fn activity_marker_path(
         .join(format!("{sid}.activity"))
 }
 
-/// Record that the current session performed a code-editing or command-execution action.
-pub fn record_session_activity(
+fn write_session_activity_marker(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
@@ -363,11 +362,43 @@ pub fn record_session_activity(
     let timestamp = Utc::now().to_rfc3339();
     let body = format!("{timestamp} {tool_name}\n");
     fs::write(&path, body.as_bytes())?;
-    // Independently refresh Vault session liveness so retention can clean up
-    // snapshots once Stop closes the session even if pending audit state stays.
-    // Use a non-blocking lock attempt so post-tool ML lint never waits behind a
-    // long restore/prune holding the Vault lock.
+    Ok(())
+}
+
+/// Record activity on post-tool paths: pending state is mandatory, while the
+/// liveness refresh is non-blocking so ML lint never waits behind a Vault lock.
+pub fn record_session_activity(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    tool_name: &str,
+) -> Result<()> {
+    write_session_activity_marker(config, project_root, session_id, tool_name)?;
     let _ = crate::vault::try_record_session_live(config, project_root, session_id)?;
+    Ok(())
+}
+
+/// Record pre-tool activity: refresh liveness with a bounded lock wait and fail
+/// closed if the lock cannot be acquired, so an active session is never mistaken
+/// for idle while a shell tool runs without a pre-edit snapshot.
+pub fn record_session_activity_pre_tool(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    tool_name: &str,
+) -> Result<()> {
+    write_session_activity_marker(config, project_root, session_id, tool_name)?;
+    let locked = crate::vault::record_session_live_wait(
+        config,
+        project_root,
+        session_id,
+        crate::vault::PRETOOL_LIVENESS_LOCK_WAIT,
+    )?;
+    if !locked {
+        return Err(VeriGuardError::Vault(
+            "timed out waiting for the project vault lock to refresh session liveness".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -443,6 +474,7 @@ pub fn audit_intent(
     payload: &HookPayload,
 ) -> Result<HookDecision> {
     let result = audit_intent_inner(config, project_root, payload);
+    let session_id = payload.session_id.as_deref();
     let stop_allowed = match &result {
         Ok(decision) => !decision.is_block(),
         // With fail_closed=false the CLI returns exit 0 (WARN) for an audit
@@ -450,7 +482,18 @@ pub fn audit_intent(
         Err(_) => !config.general.fail_closed,
     };
     if stop_allowed {
-        crate::vault::clear_session_live(config, project_root, payload.session_id.as_deref());
+        crate::vault::clear_session_live(config, project_root, session_id);
+    } else {
+        // A held/blocked Stop means the session may keep running (e.g. DSH
+        // steers after a capped-close released the lease, then re-audits a
+        // follow-up turn). Restore/refresh liveness without disturbing the
+        // already-decided audit result.
+        let _ = crate::vault::record_session_live_wait(
+            config,
+            project_root,
+            session_id,
+            crate::vault::LIVENESS_LOCK_WAIT,
+        );
     }
     result
 }
@@ -2513,7 +2556,7 @@ mod tests {
         let hits_server = Arc::clone(&hits);
 
         let server_handle = thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
+            for stream in listener.incoming().take(3) {
                 let Ok(mut stream) = stream else {
                     break;
                 };
@@ -2557,7 +2600,7 @@ mod tests {
                     }
                 }
 
-                let body = if call_idx == 1 {
+                let body = if call_idx <= 2 {
                     r#"{"choices":[{"message":{"content":"{\"verdict\":\"BLOCK\",\"mismatch_detected\":true,\"category\":\"TEST_BYPASS\",\"evidence\":\"need verification\",\"remediation\":\"verify\"}"}}]}"#
                 } else {
                     r#"{"choices":[{"message":{"content":"{\"verdict\":\"PASS\",\"mismatch_detected\":false,\"category\":\"NONE\",\"evidence\":\"ok\",\"remediation\":\"\"}"}}]}"#
@@ -2618,11 +2661,31 @@ mod tests {
         // audit state so the next Stop still audits the unapproved work.
         crate::vault::clear_session_live(&cfg, &root, Some("qa-gate-session"));
         assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
 
-        // 3. Re-audit after fix -> PASS clears the marker and liveness.
+        // 3. A follow-up turn with no new tools re-audits from pending state;
+        // another BLOCK must restore the cleared liveness lease because the
+        // session is still running.
         let d3 = audit_intent(&cfg, &root, &payload).unwrap();
-        assert_eq!(d3, HookDecision::Allow);
+        assert!(
+            d3.is_block(),
+            "expected Block on re-audit after capped close"
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "re-blocking Stop must restore the session liveness lease"
+        );
+
+        // 4. Re-audit after fix -> PASS clears the marker and liveness.
+        let d4 = audit_intent(&cfg, &root, &payload).unwrap();
+        assert_eq!(d4, HookDecision::Allow);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert!(!has_session_activity(&cfg, &root, Some("qa-gate-session")));
         assert!(!crate::vault::is_session_live(
             &cfg,
@@ -2630,10 +2693,10 @@ mod tests {
             Some("qa-gate-session")
         ));
 
-        // 4. Subsequent plain Q&A turn (even with uncommitted diff) does NOT call HTTP judge.
-        let d4 = audit_intent(&cfg, &root, &payload).unwrap();
-        assert_eq!(d4, HookDecision::Allow);
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // 5. Subsequent plain Q&A turn (even with uncommitted diff) does NOT call HTTP judge.
+        let d5 = audit_intent(&cfg, &root, &payload).unwrap();
+        assert_eq!(d5, HookDecision::Allow);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
 
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(&root);

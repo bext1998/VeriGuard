@@ -116,6 +116,11 @@ const CAS_GC_GRACE: Duration = Duration::from_secs(60 * 60);
 /// interruption, so its snapshots become eligible for retention again.
 pub const SESSION_LIVENESS_TTL_SECS: u64 = 24 * 60 * 60;
 pub const SESSION_LIVENESS_TTL: Duration = Duration::from_secs(SESSION_LIVENESS_TTL_SECS);
+/// Bounded wait for Stop/close liveness cleanup so a long restore/prune can
+/// never turn a finished audit decision into a hook timeout.
+pub const LIVENESS_LOCK_WAIT: Duration = Duration::from_millis(250);
+/// Bounded wait for pre-tool liveness refresh before failing closed.
+pub const PRETOOL_LIVENESS_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// A single file entry recorded in a vault snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -237,39 +242,79 @@ pub fn record_session_live(
     write_session_live_marker_locked(config, project_root, session_id)
 }
 
-/// Non-blocking best-effort liveness refresh: returns `Ok(false)` when another
-/// holder owns the vault lock (e.g. a long restore/prune). This keeps post-tool
-/// ML lint and other hooks from waiting behind the Vault lock.
-pub fn try_record_session_live(
+/// Wait up to `max_wait` for the exclusive vault lock.
+pub fn try_lock_project_vault_until(
+    config: &Config,
+    project_root: &Path,
+    max_wait: Duration,
+) -> Result<Option<ProjectVaultLock>> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if let Some(lock) = try_lock_project_vault(config, project_root)? {
+            return Ok(Some(lock));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Refresh liveness with a bounded lock wait (`max_wait = 0` is non-blocking).
+pub fn record_session_live_wait(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
+    max_wait: Duration,
 ) -> Result<bool> {
-    let Some(_lock) = try_lock_project_vault(config, project_root)? else {
+    let Some(_lock) = try_lock_project_vault_until(config, project_root, max_wait)? else {
         return Ok(false);
     };
     write_session_live_marker_locked(config, project_root, session_id)?;
     Ok(true)
 }
 
-/// Clear a session liveness marker when the turn/session stops. Refuses unsafe
-/// symlink/junction paths before deleting anything.
-pub fn clear_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) {
+/// Non-blocking best-effort liveness refresh used by post-tool paths: returns
+/// `Ok(false)` when another holder owns the vault lock (e.g. long restore/prune).
+pub fn try_record_session_live(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<bool> {
+    record_session_live_wait(config, project_root, session_id, Duration::ZERO)
+}
+
+fn clear_session_live_with_wait(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    max_wait: Duration,
+) -> bool {
     let vault_root = project_vault_dir(config, project_root);
     if !vault_root.exists() {
-        return;
+        return true;
     }
-    let Ok(_lock) = lock_project_vault(config, project_root) else {
-        return;
+    let Ok(Some(_lock)) = try_lock_project_vault_until(config, project_root, max_wait) else {
+        return false;
     };
     if ensure_vault_layout_safe(&vault_root).is_err() {
-        return;
+        return false;
     }
     let Ok(path) = checked_audit_marker_path(config, project_root, session_id, "live", false)
     else {
-        return;
+        return false;
     };
-    let _ = fs::remove_file(path);
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// Clear a session liveness marker when the turn/session stops. Uses a bounded
+/// lock wait and refuses unsafe symlink/junction paths before deleting anything.
+pub fn clear_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) {
+    let _ = clear_session_live_with_wait(config, project_root, session_id, LIVENESS_LOCK_WAIT);
 }
 
 fn live_marker_is_fresh(path: &Path, meta: &fs::Metadata, now: SystemTime) -> bool {
