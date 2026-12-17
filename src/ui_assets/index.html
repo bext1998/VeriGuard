@@ -148,7 +148,7 @@
               <p><strong>目前目的地：</strong><code id="auditor-destination">—</code></p>
               <p class="muted-text">官方目的地：Google <code>generativelanguage.googleapis.com</code>、OpenAI <code>api.openai.com</code>、Anthropic <code>api.anthropic.com</code>；OpenAI 相容必填 <code>endpoint_override</code>。執行環境變數 <code>VERIGUARD_AUDITOR_ENDPOINT</code> 若設定，會在執行期覆寫目的地。</p>
               <p><strong>啟用後會傳送：</strong>設定的契約檔（<code>contract_file</code>）、最終變更摘要、已追蹤工作樹 diff、ML linter 靜態發現、已修改的已追蹤 Markdown（皆受長度上限限制）。</p>
-              <p><strong>預設排除：</strong>人類任務指示（<code>include_task_prompt = false</code>）、未追蹤檔案內容（<code>include_untracked_content = false</code>；僅傳檔名／類型／大小）。一律排除 <code>api_key_file</code>、VeriGuard 的 vault/session 狀態，以及敏感未追蹤檔（<code>.env*</code>、<code>*.key</code>、<code>*.pem</code>、<code>id_rsa*</code>、<code>credentials*</code> 等，連檔名也不傳）。</p>
+              <p><strong>預設排除：</strong>人類任務指示（<code>include_task_prompt = false</code>）、未追蹤檔案內容（<code>include_untracked_content = false</code>；僅傳檔名／類型／大小）。一律排除 <code>api_key_file</code>、VeriGuard 的 vault/session 狀態，以及敏感路徑（已追蹤／已暫存／未追蹤皆同：<code>.env*</code>、<code>credentials*</code>、<code>secret*</code>／<code>secrets*</code>、<code>*.key</code>、<code>*.pem</code>、<code>id_rsa*</code>，與 <code>secrets/</code>、<code>.ssh/</code> 等目錄，連檔名也不傳）；契約檔不跟隨符號連結且限制在專案內。</p>
               <div class="switch-list">
                 <div class="switch-row">
                   <div class="switch-copy">

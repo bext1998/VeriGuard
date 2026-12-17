@@ -649,7 +649,7 @@
     };
   }
 
-  function applyConfigToForm(cfg) {
+  function applyConfigToForm(cfg, backendDestination = null) {
     $('general-fail-closed').checked = Boolean(cfg.general.fail_closed);
     $('general-desktop-alert').checked = Boolean(cfg.general.desktop_alert);
     $('general-vault-dir').value = cfg.general.vault_dir || '';
@@ -708,6 +708,10 @@
     $('protection-delegated-json').value = JSON.stringify(protection.delegated || [], null, 2);
 
     updateEndpointRequirement();
+    if (backendDestination) {
+      const target = $('auditor-destination');
+      if (target) target.textContent = backendDestination;
+    }
   }
 
   function parseProtectionJson(id, label) {
@@ -1087,7 +1091,7 @@
         pill.textContent = '尚未建立 veriguard.toml（使用預設值）';
       }
 
-      applyConfigToForm(data.config);
+      applyConfigToForm(data.config, data.auditor_destination);
       renderKeyStatus(data.key_status);
       renderSnippets(data);
       renderVault(

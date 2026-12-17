@@ -849,18 +849,82 @@ fn audit_intent_inner(
     }
 }
 
+fn read_contract_text(
+    config: &Config,
+    project_root: &Path,
+    root_canonical: &Path,
+    scope_notes: &mut Vec<String>,
+) -> Result<Option<String>> {
+    let raw = config.cross_auditor.contract_file.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let rel = Path::new(raw);
+    if is_sensitive_audit_path(rel) {
+        scope_notes.push(
+            "The configured contract file was excluded by the sensitive-path rule.".to_string(),
+        );
+        return Ok(None);
+    }
+    if !is_safe_relative_path(rel) {
+        return Err(VeriGuardError::Auditor(format!(
+            "cross_auditor.contract_file `{raw}` must be a relative path inside the project root"
+        )));
+    }
+    let candidate = project_root.join(rel);
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            scope_notes.push(
+                "The configured contract file was excluded because it is a symlink.".to_string(),
+            );
+            return Ok(None);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VeriGuardError::Auditor(format!(
+                "failed to inspect contract file {}: {err}",
+                candidate.display()
+            )));
+        }
+    }
+    match inspect_project_file(
+        project_root,
+        root_canonical,
+        rel,
+        MAX_UNTRACKED_FILE_BYTES,
+        MAX_UNTRACKED_FILE_BYTES,
+    )? {
+        ProjectFile::Text { text, .. } => Ok(Some(text)),
+        ProjectFile::Symlink { .. } => {
+            scope_notes.push(
+                "The configured contract file was excluded because it resolves through a symlink."
+                    .to_string(),
+            );
+            Ok(None)
+        }
+        ProjectFile::Binary { .. }
+        | ProjectFile::Oversized { .. }
+        | ProjectFile::Regular { .. }
+        | ProjectFile::Other => {
+            scope_notes.push(
+                "The configured contract file was excluded because it is not a readable regular text file within the size limit."
+                    .to_string(),
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// Gather contract, prompt, assistant summary, modified `.md` files, `git diff`, and Module C findings.
 pub fn assemble_audit_input(
     config: &Config,
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<AuditInput> {
-    let contract_path = project_root.join(&config.cross_auditor.contract_file);
-    let contract = if contract_path.is_file() {
-        Some(fs::read_to_string(&contract_path)?)
-    } else {
-        None
-    };
+    let root_canonical = canonical_project_root(project_root)?;
+    let mut scope_notes = Vec::new();
+    let contract = read_contract_text(config, project_root, &root_canonical, &mut scope_notes)?;
 
     let raw_task_prompt = payload
         .prompt
@@ -868,7 +932,6 @@ pub fn assemble_audit_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let mut scope_notes = Vec::new();
     let task_prompt = if config.cross_auditor.include_task_prompt {
         raw_task_prompt
     } else {
@@ -1089,35 +1152,30 @@ fn configured_key_relative_prefix(
         .filter(|rest| !rest.is_empty())
 }
 
-/// Secret-looking untracked paths are never sent (not even their names). This
-/// is intentionally conservative; users can still inspect them locally.
-fn is_sensitive_untracked_path(rel: &Path) -> bool {
+/// Secret-looking paths are never sent to the external judge (not even their
+/// names). This applies to tracked, staged, and untracked files uniformly.
+fn is_sensitive_audit_path(rel: &Path) -> bool {
     let normalized = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
     let lower = normalized.to_ascii_lowercase();
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
-    if basename == ".env"
-        || basename.starts_with(".env.")
-        || basename.starts_with(".env-")
-        || basename == ".netrc"
-        || basename == ".npmrc"
-        || basename == ".pypirc"
-        || basename == ".git-credentials"
-        || basename == ".htpasswd"
-        || lower.ends_with("/.aws/credentials")
-        || lower == ".aws/credentials"
+    let components: Vec<&str> = lower.split('/').filter(|c| !c.is_empty()).collect();
+    let basename = components.last().copied().unwrap_or("");
+    if components
+        .iter()
+        .any(|component| is_sensitive_dir_component(component))
     {
         return true;
     }
-    if basename.starts_with("id_rsa")
+    if basename.starts_with(".env")
+        || matches!(
+            basename,
+            ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | ".htpasswd" | ".pgpass"
+        )
+        || basename.starts_with("id_rsa")
         || basename.starts_with("id_ed25519")
         || basename.starts_with("id_ecdsa")
         || basename.starts_with("id_dsa")
-        || basename == "credentials"
-        || basename.starts_with("credentials.")
-        || basename == "secret"
-        || basename.starts_with("secret.")
-        || basename == "secrets"
-        || basename.starts_with("secrets.")
+        || basename.starts_with("credentials")
+        || basename.starts_with("secret")
     {
         return true;
     }
@@ -1127,6 +1185,46 @@ fn is_sensitive_untracked_path(rel: &Path) -> bool {
     )
 }
 
+fn is_sensitive_dir_component(component: &str) -> bool {
+    matches!(
+        component,
+        "secrets" | "secret" | ".secrets" | ".secret" | ".ssh" | ".aws" | ".gnupg" | ".kube"
+    )
+}
+
+/// Git pathspec globs mirroring `is_sensitive_audit_path` for tracked/staged
+/// diffs, so tracked secrets cannot bypass the exclusion rule.
+const SENSITIVE_TRACKED_GLOBS: &[&str] = &[
+    "**/.env*",
+    "**/.netrc",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.git-credentials",
+    "**/.htpasswd",
+    "**/.pgpass",
+    "**/credentials*",
+    "**/secret*",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/id_ecdsa*",
+    "**/id_dsa*",
+    "**/*.key",
+    "**/*.pem",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.kdbx",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/secrets/**",
+    "**/secret/**",
+    "**/.secrets/**",
+    "**/.secret/**",
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/.gnupg/**",
+    "**/.kube/**",
+];
+
 fn collect_tracked_diff(
     project_root: &Path,
     state: RepoState,
@@ -1134,12 +1232,13 @@ fn collect_tracked_diff(
 ) -> Result<String> {
     let run_diff = |base: &[&str]| -> Result<String> {
         let mut args: Vec<String> = base.iter().map(|arg| (*arg).to_string()).collect();
-        if !managed_prefixes.is_empty() {
-            args.push("--".to_string());
-            args.push(".".to_string());
-            for prefix in managed_prefixes {
-                args.push(format!(":(exclude){prefix}"));
-            }
+        args.push("--".to_string());
+        args.push(".".to_string());
+        for prefix in managed_prefixes {
+            args.push(format!(":(exclude){prefix}"));
+        }
+        for glob in SENSITIVE_TRACKED_GLOBS {
+            args.push(format!(":(glob,icase,exclude){glob}"));
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run_git_stdout(project_root, &refs)
@@ -1471,7 +1570,7 @@ fn render_untracked_files(
             key_redacted = true;
             continue;
         }
-        if is_sensitive_untracked_path(rel) {
+        if is_sensitive_audit_path(rel) {
             sensitive_redacted += 1;
             continue;
         }
@@ -1687,11 +1786,10 @@ fn collect_modified_markdown_files(
         if is_configured_key_path(configured_key.as_deref(), &project_root.join(&rel)) {
             continue;
         }
-        let is_untracked = status == b"??";
-        if is_untracked
-            && (!config.cross_auditor.include_untracked_content
-                || is_sensitive_untracked_path(&rel))
-        {
+        if is_sensitive_audit_path(&rel) {
+            continue;
+        }
+        if status == b"??" && !config.cross_auditor.include_untracked_content {
             continue;
         }
         let rel_norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(&rel));
@@ -3943,5 +4041,35 @@ mod tests {
             effective_endpoint(&cfg),
             "https://judge.example.invalid/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn sensitive_audit_path_matches_prefixes_and_directory_components() {
+        for path in [
+            ".env",
+            ".envrc",
+            "config/.env.prod",
+            "credentials-prod.json",
+            "secrets/token.txt",
+            "src/secrets/util.py",
+            ".ssh/config",
+            "home/.aws/credentials",
+            "keys/private.pem",
+            "tls/server.key",
+            "id_rsa_backup",
+            "credentials",
+            "secret.json",
+        ] {
+            assert!(
+                is_sensitive_audit_path(Path::new(path)),
+                "expected sensitive path: {path}"
+            );
+        }
+        for path in ["src/train.py", "docs/notes.md", "README.md", "notes.txt"] {
+            assert!(
+                !is_sensitive_audit_path(Path::new(path)),
+                "unexpected sensitive path: {path}"
+            );
+        }
     }
 }

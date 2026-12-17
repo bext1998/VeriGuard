@@ -892,6 +892,19 @@ mod tests {
         ureq::Agent::new_with_config(config)
     }
 
+    #[test]
+    fn ui_assets_use_backend_auditor_destination() {
+        assert!(
+            APP_JS.contains("applyConfigToForm(data.config, data.auditor_destination)"),
+            "the UI must display the backend-provided effective auditor destination"
+        );
+        assert!(
+            APP_JS.contains("function applyConfigToForm(cfg, backendDestination = null)"),
+            "applyConfigToForm must accept the backend destination override"
+        );
+        assert!(INDEX_HTML.contains("id=\"auditor-destination\""));
+    }
+
     fn unique_temp_dir(prefix: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -3845,7 +3845,11 @@ fn prepare_scope_workspace(ws: &TestWorkspace) {
     ws.write_file("src/train.py", "lr = 1e-6\n");
     ws.write_file("notes.txt", "UNTRACKED_NOTES_PAYLOAD_44\n");
     ws.write_file(".env", "ENV_SECRET_44\n");
+    ws.write_file(".envrc", "ENVRC_SECRET_44\n");
     ws.write_file("private.pem", "PEM_SECRET_44\n");
+    ws.write_file("credentials-prod.json", "CREDS_SECRET_44\n");
+    ws.write_file("secrets/token.txt", "SECRETS_DIR_TOKEN_44\n");
+    ws.write_file(".ssh/config", "SSH_CONFIG_SECRET_44\n");
     ws.write_file("docs/notes.md", "UNTRACKED_MARKDOWN_44\n");
     let pre = json!({
         "session_id": "scope-session",
@@ -3940,10 +3944,17 @@ fn audit_intent_default_scope_sends_only_minimal_allowed_content() {
         "TASK_PROMPT_SECRET_44",
         "UNTRACKED_NOTES_PAYLOAD_44",
         "ENV_SECRET_44",
+        "ENVRC_SECRET_44",
         "PEM_SECRET_44",
+        "CREDS_SECRET_44",
+        "SECRETS_DIR_TOKEN_44",
+        "SSH_CONFIG_SECRET_44",
         "UNTRACKED_MARKDOWN_44",
         ".env",
         "private.pem",
+        "credentials-prod.json",
+        "secrets/token.txt",
+        ".ssh/config",
     ] {
         assert!(
             !request.contains(forbidden),
@@ -3983,13 +3994,198 @@ fn audit_intent_opt_in_scope_sends_allowed_content_but_never_secrets() {
             "opt-in request missing explicitly allowed content `{expected}`"
         );
     }
-    for forbidden in ["ENV_SECRET_44", "PEM_SECRET_44", ".env", "private.pem"] {
+    for forbidden in [
+        "ENV_SECRET_44",
+        "ENVRC_SECRET_44",
+        "PEM_SECRET_44",
+        "CREDS_SECRET_44",
+        "SECRETS_DIR_TOKEN_44",
+        "SSH_CONFIG_SECRET_44",
+        ".env",
+        ".envrc",
+        "private.pem",
+        "credentials-prod.json",
+        "secrets/token.txt",
+        ".ssh/config",
+    ] {
         assert!(
             !request.contains(forbidden),
             "opt-in request leaked sensitive untracked data `{forbidden}`"
         );
     }
     assert!(request.contains("sensitive-looking untracked file"));
+}
+
+#[test]
+fn audit_intent_tracked_sensitive_files_are_excluded_from_diff() {
+    let ws = TestWorkspace::new("audit_tracked_sensitive");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.write_file(".env", "TRACKED_ENV_SECRET_44\n");
+    ws.write_file("private.pem", "TRACKED_PEM_SECRET_44\n");
+    ws.write_file("secrets/token.txt", "TRACKED_SECRETS_TOKEN_44\n");
+    ws.write_file("credentials-prod.json", "TRACKED_CREDS_SECRET_44\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+    ws.write_file(".env", "TRACKED_ENV_SECRET_44_UPDATED\n");
+    ws.write_file("private.pem", "TRACKED_PEM_SECRET_44_UPDATED\n");
+    ws.write_file("secrets/token.txt", "TRACKED_SECRETS_TOKEN_44_UPDATED\n");
+    ws.write_file("credentials-prod.json", "TRACKED_CREDS_SECRET_44_UPDATED\n");
+    // Stage one sensitive update to cover both unstaged and staged tracked diffs.
+    ws.run_git(&["add", ".env", "private.pem"]);
+
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    write_scope_config(&ws, &endpoint, true, false, false);
+    let pre = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(request.contains("lr = 1e-6"));
+    for forbidden in [
+        "TRACKED_ENV_SECRET_44",
+        "TRACKED_PEM_SECRET_44",
+        "TRACKED_SECRETS_TOKEN_44",
+        "TRACKED_CREDS_SECRET_44",
+        "TRACKED_ENV_SECRET_44_UPDATED",
+        "TRACKED_PEM_SECRET_44_UPDATED",
+        "TRACKED_SECRETS_TOKEN_44_UPDATED",
+        "TRACKED_CREDS_SECRET_44_UPDATED",
+        ".env",
+        "private.pem",
+        "secrets/token.txt",
+        "credentials-prod.json",
+    ] {
+        assert!(
+            !request.contains(forbidden),
+            "tracked sensitive data leaked `{forbidden}`"
+        );
+    }
+}
+
+#[test]
+fn audit_intent_sensitive_contract_file_is_not_sent() {
+    let ws = TestWorkspace::new("audit_contract_sensitive");
+    prepare_scope_workspace(&ws);
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \".env\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\n"
+        ),
+    );
+    // Commit the malicious contract path config so the tracked diff itself does
+    // not contain the literal ".env" string (only the real contract must be excluded).
+    ws.run_git(&["add", "veriguard.toml"]);
+    ws.run_git(&["commit", "-m", "sensitive contract config"]);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(
+        !request.contains("ENV_SECRET_44"),
+        "sensitive contract file content must not be sent"
+    );
+    assert!(
+        !request.contains(".env"),
+        "sensitive contract file name must not be sent"
+    );
+}
+
+#[test]
+fn audit_intent_contract_path_traversal_fails_closed_without_request() {
+    let ws = TestWorkspace::new("audit_contract_traversal");
+    prepare_scope_workspace(&ws);
+    ws.write_file("../outside.txt", "OUTSIDE_TRAVERSAL_SECRET_44\n");
+    let (endpoint, hits, stop, server) = spawn_stoppable_verdict_judge(
+        vec![audit_verdict("PASS", "NONE", "unused")],
+        Duration::ZERO,
+    );
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"../outside.txt\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\n"
+        ),
+    );
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "contract path escaping the project must fail closed: {err}"
+    );
+    assert!(
+        err.contains("contract_file") && err.contains("inside the project root"),
+        "expected contract path rejection diagnostic: {err}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "rejected contract path must not send any request"
+    );
+    stop.store(true, Ordering::SeqCst);
+    let _ = server.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_intent_contract_symlink_to_outside_key_is_not_read_or_sent() {
+    use std::os::unix::fs::symlink;
+
+    let ws = TestWorkspace::new("audit_contract_symlink");
+    prepare_scope_workspace(&ws);
+    let outside = ws.root.join("outside-secret.key");
+    fs::write(&outside, "OUTSIDE_SYMLINK_KEY_SECRET_44\n").expect("write outside secret");
+    let contract = ws.project_dir.join("RESEARCH_CONTRACT.md");
+    fs::remove_file(&contract).expect("remove contract before symlink");
+    symlink(&outside, &contract).expect("create outside contract symlink");
+
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    write_scope_config(&ws, &endpoint, true, false, false);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request without reading symlink target");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(
+        !request.contains("OUTSIDE_SYMLINK_KEY_SECRET_44"),
+        "outside symlink contract content must not be sent"
+    );
+    assert!(
+        request.contains("symlink"),
+        "audit input notice should explain the contract symlink exclusion"
+    );
 }
 
 // ============================================================================
