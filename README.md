@@ -190,9 +190,10 @@ veriguard vault restore <snapshot-id>
 
 Retention is also applied automatically by `session-init`; configure it with
 `[general].vault_retention_days` and `vault_max_snapshots` (`0` disables either dimension).
-The newest session-init baseline and snapshots belonging to an in-progress session
-(with an `audit/<session>.activity` marker) are protected from retention; older baselines
-and finished sessions become candidates. The whole prune is validated against every
+The newest session-init baseline and snapshots belonging to a live session
+(with a fresh `audit/<session>.live` heartbeat, set by `session-init`/activity, cleared at
+`Stop`, and expiring after 24h) are protected from retention; pending-audit `.activity`
+markers do not protect snapshots, and ended/expired sessions become candidates. The whole prune is validated against every
 snapshot, baseline entry, and grant before deleting anything, runs under a per-project
 vault lock, and only then collects unreferenced CAS objects older than one hour.
 `vault restore` uses the same lock and atomic file publication.

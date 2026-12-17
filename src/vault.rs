@@ -111,6 +111,12 @@ const MAX_BASELINE_DURATION: Duration = Duration::from_secs(5);
 /// concurrent edit that has not yet been snapshotted cannot be raced.
 const CAS_GC_GRACE: Duration = Duration::from_secs(60 * 60);
 
+/// Session liveness lease. A `.live` marker older than this (by file mtime or
+/// embedded RFC 3339 timestamp) is treated as expired after an abnormal
+/// interruption, so its snapshots become eligible for retention again.
+pub const SESSION_LIVENESS_TTL_SECS: u64 = 24 * 60 * 60;
+pub const SESSION_LIVENESS_TTL: Duration = Duration::from_secs(SESSION_LIVENESS_TTL_SECS);
+
 /// A single file entry recorded in a vault snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotFileEntry {
@@ -148,6 +154,74 @@ pub fn project_hash(project_root: &Path) -> String {
 /// `<vault_dir>/<project-sha256>/`.
 pub fn project_vault_dir(config: &Config, project_root: &Path) -> PathBuf {
     config.resolved_vault_dir().join(project_hash(project_root))
+}
+
+/// Session liveness marker path: `<vault>/<project-hash>/audit/<session>.live`.
+/// This is separate from the cross-auditor's pending-audit `.activity` marker.
+pub fn session_live_marker_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> PathBuf {
+    let sid = crate::ml_linter::sanitize_session_id(session_id);
+    project_vault_dir(config, project_root)
+        .join("audit")
+        .join(format!("{sid}.live"))
+}
+
+/// Mark a session live or refresh its heartbeat timestamp.
+pub fn record_session_live(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<()> {
+    let path = session_live_marker_path(config, project_root, session_id);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let timestamp = Utc::now().to_rfc3339();
+    fs::write(&path, format!("{timestamp}\n").as_bytes())?;
+    Ok(())
+}
+
+/// Clear a session liveness marker when the turn/session stops.
+pub fn clear_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) {
+    let path = session_live_marker_path(config, project_root, session_id);
+    let _ = fs::remove_file(path);
+}
+
+fn live_marker_is_fresh(path: &Path, meta: &fs::Metadata, now: SystemTime) -> bool {
+    let mtime_fresh = meta
+        .modified()
+        .ok()
+        .map(|mtime| {
+            now.duration_since(mtime)
+                .map_or(true, |age| age <= SESSION_LIVENESS_TTL)
+        })
+        .unwrap_or(false);
+    if !mtime_fresh {
+        return false;
+    }
+    if let Ok(content) = fs::read_to_string(path) {
+        if let Some(token) = content.split_whitespace().next() {
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(token) {
+                let age = Utc::now().signed_duration_since(parsed.with_timezone(&Utc));
+                if age > chrono::Duration::seconds(SESSION_LIVENESS_TTL_SECS as i64) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the session currently has a fresh liveness heartbeat.
+pub fn is_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) -> bool {
+    let path = session_live_marker_path(config, project_root, session_id);
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    live_marker_is_fresh(&path, &meta, SystemTime::now())
 }
 
 /// Automatic snapshot pruning must not stall the session-start hook.
@@ -615,7 +689,8 @@ fn check_prune_deadline(deadline: Option<Instant>, phase: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sanitized session ids that currently have an `.activity` marker.
+/// Sanitized session ids that currently have a fresh `.live` liveness marker.
+/// Pending-audit `.activity` markers are deliberately ignored here.
 fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
     let audit_dir = vault_root.join("audit");
     let entries = match fs::read_dir(&audit_dir) {
@@ -628,6 +703,7 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
             )));
         }
     };
+    let now = SystemTime::now();
     let mut ids = HashSet::new();
     for entry in entries {
         let entry = entry.map_err(|err| {
@@ -637,7 +713,20 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
             ))
         })?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("activity") {
+        if path.extension().and_then(|e| e.to_str()) != Some("live") {
+            continue;
+        }
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(VeriGuardError::Vault(format!(
+                    "failed to inspect session liveness marker {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        if !live_marker_is_fresh(&path, &meta, now) {
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1824,14 +1913,9 @@ mod tests {
         init_session(&cfg, &project, &init_payload).unwrap();
         let session_init_id = list_snapshots(&cfg, &project).unwrap()[0].id.clone();
 
-        // Mark "active" as an in-progress session.
-        let audit_dir = project_vault_dir(&cfg, &project).join("audit");
-        fs::create_dir_all(&audit_dir).unwrap();
-        fs::write(
-            audit_dir.join("active.activity"),
-            "2026-01-01T00:00:00Z Edit\n",
-        )
-        .unwrap();
+        // Mark "active" with a fresh session liveness heartbeat.
+        record_session_live(&cfg, &project, Some("active")).unwrap();
+        assert!(is_session_live(&cfg, &project, Some("active")));
 
         let mut snap_ids = Vec::new();
         for (session, content) in [("active", "v2\n"), ("idle", "v3\n"), ("idle", "v4\n")] {
@@ -1879,6 +1963,246 @@ mod tests {
         assert!(
             !remaining.contains(idle_old_id),
             "oldest candidate should be pruned"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_ignores_pending_audit_marker_without_live_session() {
+        let project = make_temp_dir("prune_pending_only_proj");
+        let vault_base = make_temp_dir("prune_pending_only_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let snap = |content: &str| {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("pending-only".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+            list_snapshots(&cfg, &project).unwrap()[0].id.clone()
+        };
+        let old_id = snap("v1\n");
+        let new_id = snap("v2\n");
+
+        // Pending audit state only: record activity (which also touches
+        // liveness), then clear liveness to simulate Stop closing the session.
+        crate::auditor::record_session_activity(&cfg, &project, Some("pending-only"), "Edit")
+            .unwrap();
+        clear_session_live(&cfg, &project, Some("pending-only"));
+        assert!(crate::auditor::has_session_activity(
+            &cfg,
+            &project,
+            Some("pending-only")
+        ));
+        assert!(!is_session_live(&cfg, &project, Some("pending-only")));
+
+        let old_path = project_vault_dir(&cfg, &project)
+            .join("snapshots")
+            .join(format!("{old_id}.json"));
+        let mut old_meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&old_path).unwrap()).unwrap();
+        old_meta["timestamp"] = serde_json::Value::String("2000-01-01T00:00:00Z".to_string());
+        fs::write(&old_path, serde_json::to_string_pretty(&old_meta).unwrap()).unwrap();
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 0, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+        let remaining: HashSet<String> = list_snapshots(&cfg, &project)
+            .unwrap()
+            .into_iter()
+            .map(|snap| snap.id)
+            .collect();
+        assert!(remaining.contains(&new_id));
+        assert!(!remaining.contains(&old_id));
+        assert!(
+            crate::auditor::has_session_activity(&cfg, &project, Some("pending-only")),
+            "pending audit marker must remain independent from liveness retention"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_ignores_live_marker_with_expired_timestamp() {
+        let project = make_temp_dir("prune_expired_ts_proj");
+        let vault_base = make_temp_dir("prune_expired_ts_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("crashed-ts".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        record_session_live(&cfg, &project, Some("crashed-ts")).unwrap();
+        let live_path = session_live_marker_path(&cfg, &project, Some("crashed-ts"));
+        fs::write(&live_path, "2000-01-01T00:00:00Z\n").unwrap();
+        assert!(
+            !is_session_live(&cfg, &project, Some("crashed-ts")),
+            "expired embedded timestamp must invalidate liveness despite fresh mtime"
+        );
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 0, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_ignores_live_marker_with_expired_mtime() {
+        let project = make_temp_dir("prune_expired_mtime_proj");
+        let vault_base = make_temp_dir("prune_expired_mtime_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("crashed-mtime".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        record_session_live(&cfg, &project, Some("crashed-mtime")).unwrap();
+        let live_path = session_live_marker_path(&cfg, &project, Some("crashed-mtime"));
+        age_file(&live_path, SESSION_LIVENESS_TTL + Duration::from_secs(60));
+        assert!(
+            !is_session_live(&cfg, &project, Some("crashed-mtime")),
+            "stale marker mtime must expire after the liveness lease"
+        );
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 0, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_releases_ended_session_and_keeps_parallel_live_session() {
+        let project = make_temp_dir("prune_parallel_proj");
+        let vault_base = make_temp_dir("prune_parallel_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let snap = |session: &str, content: &str| {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some(session.to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+            list_snapshots(&cfg, &project).unwrap()[0].id.clone()
+        };
+        let ended_old = snap("ended-a", "v1\n");
+        let ended_new = snap("ended-a", "v2\n");
+        let live_b = snap("live-b", "v3\n");
+
+        // ended-a has an expired/cleared liveness lease but pending audit state;
+        // live-b still has a fresh liveness heartbeat.
+        crate::auditor::record_session_activity(&cfg, &project, Some("ended-a"), "Edit").unwrap();
+        clear_session_live(&cfg, &project, Some("ended-a"));
+        record_session_live(&cfg, &project, Some("live-b")).unwrap();
+        assert!(is_session_live(&cfg, &project, Some("live-b")));
+
+        let old_path = project_vault_dir(&cfg, &project)
+            .join("snapshots")
+            .join(format!("{ended_old}.json"));
+        let mut old_meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&old_path).unwrap()).unwrap();
+        old_meta["timestamp"] = serde_json::Value::String("2000-01-01T00:00:00Z".to_string());
+        fs::write(&old_path, serde_json::to_string_pretty(&old_meta).unwrap()).unwrap();
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 1, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+        let remaining: HashSet<String> = list_snapshots(&cfg, &project)
+            .unwrap()
+            .into_iter()
+            .map(|snap| snap.id)
+            .collect();
+        assert!(
+            remaining.contains(&live_b),
+            "parallel live session snapshot must stay protected"
+        );
+        assert!(
+            remaining.contains(&ended_new),
+            "newest ended-session candidate should remain"
+        );
+        assert!(
+            !remaining.contains(&ended_old),
+            "oldest ended-session snapshot should be pruned"
         );
 
         let _ = fs::remove_dir_all(&project);

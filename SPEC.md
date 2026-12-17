@@ -270,6 +270,7 @@ Fail-closed principle: when a construct cannot be proven safe, it is blocked (lo
 - Event catalog: `blocked`, `grant_requested`, `grant_approved`, `grant_consumed`, `grant_released`, `grant_consumed_no_effect`, `grant_finalized`, `grant_revoked`, `baseline_updated`, `write_logged`, `delegated_skip`, `protection_updated`.
 - Every event includes enough identity to answer *who / when / what / why / source* for approvals (approver, reason, request id, rule, tier, tool, hashes).
 - Write failures are best-effort and never change a guard decision.
+- Pending-audit state lives at `audit/<session>.activity`: it marks unaudited code/command activity for the cross-model auditor and is cleared after a clean audit, on `session-init`, or when `Stop` runs with the auditor disabled. It is independent from Vault session liveness and never protects snapshots from retention.
 
 ---
 
@@ -341,15 +342,17 @@ Web API (token-gated): `GET /api/state` (config, grants, audit tail, protection 
 ├── baseline.json             # approved content hashes per path
 └── audit/
     ├── audit.jsonl           # structured VeriGuard events
-    └── <session>.jsonl       # ML-linter findings
+    ├── <session>.jsonl       # ML-linter findings
+    ├── <session>.activity    # pending-audit state (never retention liveness)
+    └── <session>.live        # session liveness heartbeat (24h lease)
 ```
 
-`project_hash` = `sha256` of the canonical project path (forward slashes, lowercased on Windows). All modules (vault, grants, baseline, audit log, session activity markers) share this one hash so a project has exactly one vault directory.
+`project_hash` = `sha256` of the canonical project path (forward slashes, lowercased on Windows). All modules (vault, grants, baseline, audit log, pending-audit and session liveness markers) share this one hash so a project has exactly one vault directory.
 
 **Retention & GC.** `session-init` applies `[general].vault_retention_days` / `vault_max_snapshots` after writing its baseline snapshot (best-effort: a prune failure is a warning and never blocks the session; automatic planning has a bounded time budget). `veriguard vault prune` exposes the same operation with overrides and `--dry-run`; both use the same plan and effective-parameter validation (36500 days / 1,000,000 snapshots) with checked date arithmetic.
 
 Retention first protects snapshots, then applies age/count limits to the remaining candidates:
 - the **newest `session_init` baseline snapshot** is always kept; a newer baseline supersedes it;
-- snapshots whose session has an `audit/<session>.activity` marker (in-progress session) are kept; clearing the marker (turn finished) makes them candidates again.
+- snapshots whose session has a fresh `audit/<session>.live` liveness marker are kept. Liveness is set/refreshed by `session-init` and auditable tool activity, cleared at `Stop` (`audit-intent`) regardless of audit outcome or whether `[cross_auditor].enabled` is false, and treated as expired after 24 hours without a heartbeat (abnormal interruption); pending-audit `audit/<session>.activity` markers never protect snapshots.
 
 The whole prune runs under a per-project vault file lock, and all references (remaining snapshots, `baseline.json`, every grant record) are read and SHA-256-validated before any deletion. A corrupt/unreadable reference aborts the prune with no deletions. CAS GC only removes objects unreferenced by those references and older than one hour (anti-race grace). Snapshot metadata and CAS objects are published atomically; `snapshots/`/`objects/` symlinks or Windows junctions are rejected. `vault restore` also holds the lock and publishes restored files atomically. `vault log --limit` selects by snapshot timestamp (not filesystem mtime), reports logical bytes, and supports `--json`; the UI shows the same usage with an explicit incomplete-data error state.

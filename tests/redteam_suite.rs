@@ -1909,8 +1909,8 @@ fn vault_log_json_and_prune_retention() {
         );
     }
 
-    // These are finished sessions for this test: drop activity markers so the
-    // snapshots are retention candidates rather than protected in-progress ones.
+    // These are finished sessions for this test: drop session liveness markers
+    // (pending-audit `.activity` markers are intentionally left in place).
     let cfg = Config::load(
         Some(&ws.project_dir.join("veriguard.toml")),
         &ws.project_dir,
@@ -1920,7 +1920,7 @@ fn vault_log_json_and_prune_retention() {
     if let Ok(entries) = fs::read_dir(&audit_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("activity") {
+            if path.extension().and_then(|e| e.to_str()) == Some("live") {
                 let _ = fs::remove_file(path);
             }
         }
@@ -1987,6 +1987,155 @@ fn vault_log_json_and_prune_retention() {
     let final_log = ws.run_veriguard(&["vault", "log", "--json"], None);
     let final_json: Value = serde_json::from_str(&stdout_str(&final_log)).expect("log JSON");
     assert_eq!(final_json["snapshots"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn vault_retention_audit_disabled_stop_releases_ended_session_snapshots() {
+    let ws = TestWorkspace::new("vault_retention_audit_disabled");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nvault_retention_days = 30\nvault_max_snapshots = 1\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    );
+    ws.write_file("src/train.py", "v1\n");
+    let session = "ended-audit-disabled";
+    let init_payload = json!({
+        "session_id": session,
+        "hook_event_name": "SessionStart"
+    })
+    .to_string();
+    let init_out = ws.run_veriguard(&["session-init"], Some(&init_payload));
+    assert_eq!(
+        exit_code(&init_out),
+        0,
+        "session-init must succeed. stderr={}",
+        stderr_str(&init_out)
+    );
+    let edit_payload = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    for version in ["v1\n", "v2\n", "v3\n"] {
+        ws.write_file("src/train.py", version);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+        assert_eq!(
+            exit_code(&out),
+            0,
+            "pre-tool snapshot must succeed. stderr={}",
+            stderr_str(&out)
+        );
+    }
+
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    assert!(
+        veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
+        "session-init/pre-tool must create a fresh liveness marker"
+    );
+
+    // Age one Edit snapshot so day-based retention has an expired candidate.
+    let snapshots =
+        veriguard::vault::list_snapshots(&cfg, &ws.project_dir).expect("list snapshots");
+    let old_edit = snapshots
+        .iter()
+        .find(|snap| snap.tool_name == "Edit")
+        .expect("Edit snapshot exists");
+    let old_snap_path = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir)
+        .join("snapshots")
+        .join(format!("{}.json", old_edit.id));
+    let mut old_meta: Value =
+        serde_json::from_str(&fs::read_to_string(&old_snap_path).expect("read snapshot"))
+            .expect("snapshot JSON");
+    old_meta["timestamp"] = Value::String("2000-01-01T00:00:00Z".to_string());
+    fs::write(
+        &old_snap_path,
+        serde_json::to_string_pretty(&old_meta).expect("serialize snapshot"),
+    )
+    .expect("write snapshot");
+
+    // Stop with the cross-auditor disabled must close liveness/pending state.
+    let stop_payload = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done"
+    })
+    .to_string();
+    let stop_out = ws.run_veriguard(&["audit-intent"], Some(&stop_payload));
+    assert_eq!(
+        exit_code(&stop_out),
+        0,
+        "Stop with audit disabled must allow. stderr={}",
+        stderr_str(&stop_out)
+    );
+    assert!(
+        !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
+        "Stop must clear session liveness even when cross-auditor is disabled"
+    );
+    let audit_dir = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir).join("audit");
+    assert!(
+        !audit_dir.join(format!("{session}.activity")).exists(),
+        "disabled audit Stop must clear pending audit state"
+    );
+
+    let prune_days = ws.run_veriguard(
+        &[
+            "vault",
+            "prune",
+            "--keep-days",
+            "30",
+            "--keep-snapshots",
+            "0",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        exit_code(&prune_days),
+        0,
+        "vault prune by days must succeed. stderr={}",
+        stderr_str(&prune_days)
+    );
+    let report_days: Value =
+        serde_json::from_str(&stdout_str(&prune_days)).expect("prune by days JSON");
+    assert_eq!(
+        report_days["removed_snapshots"].as_u64(),
+        Some(1),
+        "expired ended-session snapshot must obey day retention after audit-disabled Stop: {report_days}"
+    );
+
+    let prune_count = ws.run_veriguard(
+        &[
+            "vault",
+            "prune",
+            "--keep-snapshots",
+            "1",
+            "--keep-days",
+            "0",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        exit_code(&prune_count),
+        0,
+        "vault prune by count must succeed. stderr={}",
+        stderr_str(&prune_count)
+    );
+    let report_count: Value =
+        serde_json::from_str(&stdout_str(&prune_count)).expect("prune by count JSON");
+    assert_eq!(
+        report_count["removed_snapshots"].as_u64(),
+        Some(1),
+        "ended-session snapshots must obey count retention after audit-disabled Stop: {report_count}"
+    );
 }
 
 // ============================================================================

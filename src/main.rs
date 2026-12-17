@@ -643,6 +643,8 @@ fn run_antigravity(cli: Cli) -> i32 {
     let result: Result<HookDecision> = match &cli.command {
         Commands::SessionInit => {
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
+            let _ =
+                vault::record_session_live(&config, &project_root, payload.session_id.as_deref());
             let d = vault::init_session(&config, &project_root, &payload);
             if let Ok(ref dec) = d {
                 maybe_alert(&config, "Session Init Blocked", dec);
@@ -671,15 +673,11 @@ fn run_antigravity(cli: Cli) -> i32 {
         }
         Commands::PostTool => run_post_tool(&config, &project_root, &payload),
         Commands::AuditIntent => {
-            if !config.cross_auditor.enabled {
-                Ok(HookDecision::Allow)
-            } else {
-                let d = auditor::audit_intent(&config, &project_root, &payload);
-                if let Ok(ref dec) = d {
-                    maybe_alert(&config, "Cross-Auditor Blocked", dec);
-                }
-                d
+            let d = auditor::audit_intent(&config, &project_root, &payload);
+            if let Ok(ref dec) = d {
+                maybe_alert(&config, "Cross-Auditor Blocked", dec);
             }
+            d
         }
         Commands::Vault { .. }
         | Commands::Ui { .. }
@@ -1011,6 +1009,8 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         Commands::SessionInit => {
             let payload = take_hook_payload(&mut hook_payload)?;
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
+            let _ =
+                vault::record_session_live(&config, &project_root, payload.session_id.as_deref());
             let decision = vault::init_session(&config, &project_root, &payload)?;
             maybe_alert(&config, "Session Init Blocked", &decision);
             Ok(decision)
@@ -1107,9 +1107,6 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         }
         Commands::AuditIntent => {
             let payload = take_hook_payload(&mut hook_payload)?;
-            if !config.cross_auditor.enabled {
-                return Ok(HookDecision::Allow);
-            }
             let decision = auditor::audit_intent(&config, &project_root, &payload)?;
             maybe_alert(&config, "Cross-Auditor Blocked", &decision);
             Ok(decision)

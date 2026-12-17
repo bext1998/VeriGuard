@@ -360,6 +360,9 @@ pub fn record_session_activity(
     let timestamp = Utc::now().to_rfc3339();
     let body = format!("{timestamp} {tool_name}\n");
     fs::write(&path, body.as_bytes())?;
+    // Independently refresh Vault session liveness so retention can clean up
+    // snapshots once Stop closes the session even if pending audit state stays.
+    crate::vault::record_session_live(config, project_root, session_id)?;
     Ok(())
 }
 
@@ -382,12 +385,27 @@ pub fn clear_session_activity(config: &Config, project_root: &Path, session_id: 
 }
 
 /// Run cross-model intent/contract audit on agent `Stop` events.
+///
+/// The Stop event always closes the session's Vault liveness lease (even when
+/// the cross-auditor is disabled, the audit is skipped, or it blocks/errors);
+/// pending-audit `.activity` state remains independent.
 pub fn audit_intent(
     config: &Config,
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
+    let result = audit_intent_inner(config, project_root, payload);
+    crate::vault::clear_session_live(config, project_root, payload.session_id.as_deref());
+    result
+}
+
+fn audit_intent_inner(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<HookDecision> {
     if !config.cross_auditor.enabled {
+        clear_session_activity(config, project_root, payload.session_id.as_deref());
         return Ok(HookDecision::Allow);
     }
 
@@ -2501,6 +2519,51 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         let _ = server_handle.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_audit_and_session_liveness_markers_are_independent() {
+        let root = unique_temp_dir("marker_separation");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        assert!(has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(crate::vault::is_session_live(&cfg, &root, Some("sess-sep")));
+
+        clear_session_activity(&cfg, &root, Some("sess-sep"));
+        assert!(!has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("sess-sep")),
+            "clearing pending-audit state must not clear session liveness"
+        );
+
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        crate::vault::clear_session_live(&cfg, &root, Some("sess-sep"));
+        assert!(has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("sess-sep")
+        ));
+
+        // Stop with the auditor disabled closes liveness and pending audit state
+        // without calling a judge.
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        cfg.cross_auditor.enabled = false;
+        let stop =
+            HookPayload::from_json_str(r#"{"session_id":"sess-sep","hook_event_name":"Stop"}"#)
+                .unwrap();
+        let decision = audit_intent(&cfg, &root, &stop).unwrap();
+        assert_eq!(decision, HookDecision::Allow);
+        assert!(!has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("sess-sep")
+        ));
+
         let _ = fs::remove_dir_all(&root);
     }
 
