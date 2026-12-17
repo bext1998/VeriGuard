@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -19,19 +20,21 @@ let calls = 0
  * @returns {object} test agent.
  */
 function makeAgent() {
-  return {
+  const agent = {
     id: 'audit-bridge-session',
+    summary: 'Training complete.',
     session: {
       deriveMessages() {
         return [
           { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'train the model' }] },
-          { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: 'Training complete.' }] },
+          { role: 'assistant', source: { kind: 'model' }, content: [{ type: 'text', text: agent.summary }] },
         ]
       },
     },
     inject() {},
     steer(message) { steers.push(message) },
   }
+  return agent
 }
 
 before(async () => {
@@ -85,6 +88,11 @@ before(async () => {
     tools: { register() { return () => {} } },
     systemPrompt: { section() { return () => {} }, getSectionOrder: () => 1_300 },
   }
+  execFileSync('git', ['init'], { cwd: project.root, stdio: 'pipe' })
+  execFileSync('git', ['config', 'user.email', 'audit@veriguard.local'], { cwd: project.root, stdio: 'pipe' })
+  execFileSync('git', ['config', 'user.name', 'VeriGuard Audit Test'], { cwd: project.root, stdio: 'pipe' })
+  execFileSync('git', ['add', '.'], { cwd: project.root, stdio: 'pipe' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: project.root, stdio: 'pipe' })
   await apply(ctx, { binary: VERIGUARD_BIN, sessionInit: false })
 })
 
@@ -103,6 +111,20 @@ test('audit-intent skips plain Q&A, uses judge response after code edits, steers
   assert.equal(calls, 0)
   assert.equal(steers.length, 0)
 
+  // A provably read-only shell command must not count as audit activity either.
+  await preExecute(
+    {
+      agent,
+      name: 'Bash',
+      arguments: { command: 'git status' },
+      signal: new AbortController().signal,
+    },
+    async () => ({ kind: 'accept' }),
+  )
+  await turnStopping({ agent, turn: 1, signal: new AbortController().signal })
+  assert.equal(calls, 0)
+  assert.equal(steers.length, 0)
+
   // Simulate an allowed code edit, then verify audit runs: first BLOCK steers, second PASS clears.
   const preDecision = await preExecute(
     {
@@ -114,12 +136,16 @@ test('audit-intent skips plain Q&A, uses judge response after code edits, steers
     async () => ({ kind: 'accept' }),
   )
   assert.equal(preDecision.kind, 'accept')
+  writeFileSync(join(project.root, 'src', 'train.py'), 'lr = 1e-6\n')
 
   await turnStopping({ agent, turn: 2, signal: new AbortController().signal })
   assert.equal(calls, 1)
   assert.equal(steers.length, 1)
   assert.match(steers[0].content[0].text, /Synthetic audit block/)
   assert.match(steers[0].content[0].text, /Correct the underlying work/)
+  // A changed summary changes the review input, so the second Stop is audited
+  // and passes without another steer.
+  agent.summary = 'Corrected summary after the audit block.'
   await turnStopping({ agent, turn: 2, signal: new AbortController().signal })
   assert.equal(calls, 2)
   assert.equal(steers.length, 1, 'a passing second audit must not steer again')

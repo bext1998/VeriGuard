@@ -1,5 +1,5 @@
 use crate::{Result, VeriGuardError};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 /// Top-level VeriGuard configuration loaded from `veriguard.toml`.
@@ -244,30 +244,83 @@ impl Default for BashGuardConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+/// Python ML anti-sabotage linter settings.
+///
+/// New/generic projects omit the entire `[ml_linter]` section and therefore
+/// default to disabled, so an ordinary Python project does not receive
+/// research-specific warnings unless it opts in. For backward compatibility,
+/// a config with an existing `[ml_linter]` section that omits `enabled` (for
+/// example an older project that only customizes detector flags) keeps the
+/// legacy default of enabled; explicit `enabled = false` stays disabled.
+/// `veriguard scan --preset ml-research` enables the linter without overriding
+/// explicitly configured detector flags.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct MlLinterConfig {
     pub enabled: bool,
     pub detect_silent_detach: bool,
     pub detect_inner_loop_heavy_ops: bool,
     pub detect_dataset_slicing: bool,
     pub detect_bare_except: bool,
-    #[serde(default = "default_true")]
     pub detect_quantization_bypass: bool,
-    #[serde(default = "default_true")]
     pub detect_vram_offload_cheating: bool,
-    #[serde(default = "default_true")]
     pub detect_benchmark_gaming: bool,
+}
+
+impl<'de> Deserialize<'de> for MlLinterConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        // When `[ml_linter]` is present, omitted `enabled`/detector keys use
+        // the legacy defaults (enabled=true, all detectors=true). The new
+        // disabled default applies only when the whole section is omitted and
+        // `Config` falls back to `MlLinterConfig::default()`.
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct SectionMlLinterConfig {
+            enabled: bool,
+            detect_silent_detach: bool,
+            detect_inner_loop_heavy_ops: bool,
+            detect_dataset_slicing: bool,
+            detect_bare_except: bool,
+            detect_quantization_bypass: bool,
+            detect_vram_offload_cheating: bool,
+            detect_benchmark_gaming: bool,
+        }
+
+        impl Default for SectionMlLinterConfig {
+            fn default() -> Self {
+                Self {
+                    enabled: true,
+                    detect_silent_detach: true,
+                    detect_inner_loop_heavy_ops: true,
+                    detect_dataset_slicing: true,
+                    detect_bare_except: true,
+                    detect_quantization_bypass: true,
+                    detect_vram_offload_cheating: true,
+                    detect_benchmark_gaming: true,
+                }
+            }
+        }
+
+        let raw = SectionMlLinterConfig::deserialize(deserializer)?;
+        Ok(Self {
+            enabled: raw.enabled,
+            detect_silent_detach: raw.detect_silent_detach,
+            detect_inner_loop_heavy_ops: raw.detect_inner_loop_heavy_ops,
+            detect_dataset_slicing: raw.detect_dataset_slicing,
+            detect_bare_except: raw.detect_bare_except,
+            detect_quantization_bypass: raw.detect_quantization_bypass,
+            detect_vram_offload_cheating: raw.detect_vram_offload_cheating,
+            detect_benchmark_gaming: raw.detect_benchmark_gaming,
+        })
+    }
 }
 
 impl Default for MlLinterConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             detect_silent_detach: true,
             detect_inner_loop_heavy_ops: true,
             detect_dataset_slicing: true,
@@ -307,6 +360,14 @@ pub struct CrossAuditorConfig {
     pub api_key_file: Option<String>,
     pub endpoint_override: Option<String>,
     pub timeout_secs: u64,
+    /// Include the latest human task prompt (`payload.prompt`) in the review
+    /// request. Defaults to false: contract/diff/summary review does not need
+    /// task instructions egress unless explicitly opted in.
+    pub include_task_prompt: bool,
+    /// Inline untracked file contents in the review request. Defaults to false:
+    /// only names/kinds/sizes are listed unless explicitly opted in. Secret-like
+    /// untracked files are excluded even when this is true.
+    pub include_untracked_content: bool,
 }
 
 impl Default for CrossAuditorConfig {
@@ -320,6 +381,8 @@ impl Default for CrossAuditorConfig {
             api_key_file: None,
             endpoint_override: None,
             timeout_secs: 30,
+            include_task_prompt: false,
+            include_untracked_content: false,
         }
     }
 }
@@ -580,9 +643,44 @@ mod tests {
         assert!(cfg.immutable.paths().is_empty());
         assert!(!cfg.immutable.paths_explicit());
         assert!(cfg.bash_guard.block_force_git);
-        assert!(cfg.ml_linter.enabled);
+        assert!(
+            !cfg.ml_linter.enabled,
+            "new generic projects disable the ML linter by default"
+        );
         assert!(!cfg.cross_auditor.enabled);
         assert_eq!(cfg.cross_auditor.timeout_secs, 30);
+        assert!(!cfg.cross_auditor.include_task_prompt);
+        assert!(!cfg.cross_auditor.include_untracked_content);
+    }
+
+    #[test]
+    fn cross_auditor_data_scope_defaults_minimal_and_roundtrips() {
+        let minimal = Config::from_toml_str(
+            r#"
+            [cross_auditor]
+            enabled = true
+            provider = "openai_compatible"
+            endpoint_override = "http://127.0.0.1:1234/v1/chat/completions"
+            "#,
+        )
+        .expect("parse minimal config");
+        assert!(!minimal.cross_auditor.include_task_prompt);
+        assert!(!minimal.cross_auditor.include_untracked_content);
+
+        let expanded = Config::from_toml_str(
+            r#"
+            [cross_auditor]
+            enabled = true
+            include_task_prompt = true
+            include_untracked_content = true
+            "#,
+        )
+        .expect("parse explicit scope config");
+        assert!(expanded.cross_auditor.include_task_prompt);
+        assert!(expanded.cross_auditor.include_untracked_content);
+        let rendered = toml::to_string(&expanded).expect("serialize config");
+        assert!(rendered.contains("include_task_prompt = true"));
+        assert!(rendered.contains("include_untracked_content = true"));
     }
 
     #[test]
@@ -693,6 +791,50 @@ mod tests {
         assert!(cfg.ml_linter.detect_quantization_bypass);
         assert!(cfg.ml_linter.detect_vram_offload_cheating);
         assert!(cfg.ml_linter.detect_benchmark_gaming);
+    }
+
+    #[test]
+    fn ml_linter_defaults_disabled_but_explicit_settings_are_preserved() {
+        let omitted = Config::from_toml_str("[general]\nfail_closed = true\n").expect("valid");
+        assert!(!omitted.ml_linter.enabled);
+        assert!(!omitted.cross_auditor.enabled);
+
+        let explicit_on = Config::from_toml_str(
+            r#"
+            [ml_linter]
+            enabled = true
+            "#,
+        )
+        .expect("valid explicit enable");
+        assert!(explicit_on.ml_linter.enabled);
+
+        let explicit_off = Config::from_toml_str(
+            r#"
+            [ml_linter]
+            enabled = false
+            "#,
+        )
+        .expect("valid explicit disable");
+        assert!(!explicit_off.ml_linter.enabled);
+
+        // Legacy section-present configs that customize detectors without
+        // writing `enabled` keep the old enabled=true default.
+        let legacy_custom_detector = Config::from_toml_str(
+            r#"
+            [ml_linter]
+            detect_silent_detach = false
+            "#,
+        )
+        .expect("legacy custom detector config");
+        assert!(
+            legacy_custom_detector.ml_linter.enabled,
+            "existing [ml_linter] section without enabled must keep legacy enabled=true"
+        );
+        assert!(!legacy_custom_detector.ml_linter.detect_silent_detach);
+        assert!(legacy_custom_detector.ml_linter.detect_dataset_slicing);
+
+        let empty_section = Config::from_toml_str("[ml_linter]\n").expect("empty section");
+        assert!(empty_section.ml_linter.enabled);
     }
 
     #[test]

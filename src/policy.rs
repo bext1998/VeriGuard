@@ -9,6 +9,45 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
+/// Whether path comparison should fold ASCII case for the platform's default
+/// filesystem semantics. Windows and macOS default to case-insensitive
+/// filesystems, so protection matching, directory-overlap checks, and
+/// exclusion path keys all fold case there (fail-closed on case-sensitive
+/// macOS volumes); Linux remains case-sensitive.
+pub(crate) fn path_comparison_is_case_insensitive() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+}
+
+pub(crate) fn fold_path_case(value: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_string()
+    }
+}
+
+pub(crate) fn fold_path_for_comparison(value: &str) -> String {
+    fold_path_case(value, path_comparison_is_case_insensitive())
+}
+
+/// Directory prefix vs blocking pattern intersection under an explicit case
+/// rule (separated for hermetic unit tests on every platform).
+fn directory_pattern_intersects(dir_fwd: &str, pattern_fwd: &str, case_insensitive: bool) -> bool {
+    let dir_cmp = fold_path_case(dir_fwd, case_insensitive);
+    let pattern_cmp = fold_path_case(pattern_fwd, case_insensitive);
+    let wildcard = pattern_cmp.find(['*', '?', '[', '{']);
+    match wildcard {
+        None => pattern_cmp == dir_cmp || pattern_cmp.starts_with(&format!("{dir_cmp}/")),
+        Some(index) => {
+            let prefix = pattern_cmp[..index].trim_end_matches('/');
+            prefix.is_empty()
+                || prefix == dir_cmp
+                || prefix.starts_with(&format!("{dir_cmp}/"))
+                || dir_cmp.starts_with(&format!("{prefix}/"))
+        }
+    }
+}
+
 /// Mandatory trust-boundary floor patterns that are ALWAYS protected at the
 /// `locked` tier regardless of user config. Covers global agent config trees
 /// (Claude Code, Codex CLI, Antigravity), every config/hook file that can
@@ -536,8 +575,7 @@ impl ImmutableMatcher {
         if self.allow_abs_set.is_match(&resolved_fwd) {
             return true;
         }
-        #[cfg(windows)]
-        {
+        if path_comparison_is_case_insensitive() {
             let lower_abs = resolved_fwd.to_ascii_lowercase();
             if self.allow_abs_set.is_match(&lower_abs) {
                 return true;
@@ -633,8 +671,7 @@ impl ImmutableMatcher {
             let owner = self.abs_owner[idx];
             return Some((self.abs_patterns[idx].clone(), self.entries[owner].clone()));
         }
-        #[cfg(windows)]
-        {
+        if path_comparison_is_case_insensitive() {
             let lower_abs = resolved_fwd.to_ascii_lowercase();
             if let Some(idx) = self.abs_set.matches(&lower_abs).into_iter().next() {
                 let owner = self.abs_owner[idx];
@@ -683,6 +720,73 @@ impl ImmutableMatcher {
     /// Link-aware: `allow_paths` exemptions and rule matching are re-checked
     /// against the PHYSICAL path (symlinks, junctions, `..`), so an alias can
     /// neither dodge a protected target nor exempt a write into it.
+    /// Whether a directory target may contain any path protected by a
+    /// blocking rule (used for PowerShell directory writes/removals/copies).
+    /// Conservative: a wildcard rule overlapping the directory prefix counts
+    /// as an intersection.
+    pub fn directory_intersects_blocking_rule(&self, dir_abs: &str) -> Option<String> {
+        let dir_path = normalize_path(dir_abs, &self.project_root);
+        let dir_fwd = to_forward_slash(&dir_path)
+            .trim_end_matches('/')
+            .to_string();
+        // Match the same case rule as glob matching: Windows and macOS are
+        // case-insensitive; Linux is case-sensitive.
+        let dir_cmp = fold_path_for_comparison(&dir_fwd);
+        let token_fwd = to_forward_slash(&self.approve_token_path);
+        let token_cmp = fold_path_for_comparison(token_fwd.trim_end_matches('/'));
+        if token_cmp == dir_cmp || token_cmp.starts_with(&format!("{dir_cmp}/")) {
+            return Some("<approval-token>".to_string());
+        }
+        let home = self
+            .home_dir
+            .clone()
+            .or_else(|| dirs::home_dir().map(|p| normalize_lexical(&p)));
+        for entry in &self.entries {
+            if !entry.blocking() {
+                continue;
+            }
+            for raw_pattern in &entry.patterns {
+                if raw_pattern == "<approval-token>" {
+                    continue;
+                }
+                let expanded = if let Some(rest) = raw_pattern
+                    .trim()
+                    .strip_prefix("~/")
+                    .or_else(|| raw_pattern.trim().strip_prefix("~\\"))
+                {
+                    match &home {
+                        Some(home_dir) => home_dir.join(rest),
+                        None => continue,
+                    }
+                } else if raw_pattern.trim() == "~" {
+                    match &home {
+                        Some(home_dir) => home_dir.clone(),
+                        None => continue,
+                    }
+                } else {
+                    PathBuf::from(raw_pattern.trim().replace('\\', "/"))
+                };
+                let absolute = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    self.project_root.join(expanded)
+                };
+                let normalized = normalize_lexical(&strip_verbatim_prefix(&absolute));
+                let pattern_fwd = to_forward_slash(&normalized)
+                    .trim_end_matches('/')
+                    .to_string();
+                if directory_pattern_intersects(
+                    &dir_fwd,
+                    &pattern_fwd,
+                    path_comparison_is_case_insensitive(),
+                ) {
+                    return Some(raw_pattern.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub fn match_protection(&self, raw_path: &str) -> Option<(String, ProtectionEntry)> {
         let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
         if trimmed.is_empty() {
@@ -741,7 +845,8 @@ impl ImmutableMatcher {
         }
         let physical_str = to_forward_slash(&physical);
         let physical_allowed = self.is_explicitly_allowed(&physical_str)
-            || (cfg!(windows) && self.is_explicitly_allowed(&physical_str.to_ascii_lowercase()));
+            || (path_comparison_is_case_insensitive()
+                && self.is_explicitly_allowed(&physical_str.to_ascii_lowercase()));
         if physical_allowed {
             return None;
         }
@@ -830,11 +935,21 @@ pub enum EnforceOutcome {
     Block(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantDisposition {
+    /// Consume an active single-shot grant during policy evaluation (shell/legacy paths).
+    Consume,
+    /// Only verify an active grant here; the pre-tool snapshot lock consumes it
+    /// after the snapshot succeeds.
+    Defer,
+}
+
 /// One attempted write against the protection index (internal grouping).
 pub(crate) struct ProtectionAttempt<'a> {
     pub tool: &'a str,
     pub session_id: Option<&'a str>,
     pub raw_path: &'a str,
+    pub resolved_path: Option<&'a str>,
     pub header: &'a str,
     pub advice: Option<&'a str>,
 }
@@ -866,6 +981,7 @@ pub fn enforce_protection_path(
         tool,
         session_id,
         raw_path,
+        resolved_path: None,
         header,
         advice,
     };
@@ -878,9 +994,43 @@ pub(crate) fn enforce_protection_path_with_attempt(
     matcher: &ImmutableMatcher,
     attempt: &ProtectionAttempt<'_>,
 ) -> Result<EnforceOutcome> {
+    enforce_protection_path_with_attempt_mode(
+        config,
+        project_root,
+        matcher,
+        attempt,
+        GrantDisposition::Consume,
+    )
+}
+
+/// Provisionally allow a PowerShell write when an active single-shot grant
+/// exists; the pre-tool snapshot transaction consumes it under the vault lock.
+pub(crate) fn enforce_protection_path_deferred(
+    config: &Config,
+    project_root: &Path,
+    matcher: &ImmutableMatcher,
+    attempt: &ProtectionAttempt<'_>,
+) -> Result<EnforceOutcome> {
+    enforce_protection_path_with_attempt_mode(
+        config,
+        project_root,
+        matcher,
+        attempt,
+        GrantDisposition::Defer,
+    )
+}
+
+fn enforce_protection_path_with_attempt_mode(
+    config: &Config,
+    project_root: &Path,
+    matcher: &ImmutableMatcher,
+    attempt: &ProtectionAttempt<'_>,
+    grant_disposition: GrantDisposition,
+) -> Result<EnforceOutcome> {
     let raw_path = attempt.raw_path;
     let tool = attempt.tool;
-    let Some((pattern, entry)) = matcher.match_protection(raw_path) else {
+    let match_path = attempt.resolved_path.unwrap_or(raw_path);
+    let Some((pattern, entry)) = matcher.match_protection(match_path) else {
         if config.protection.default_tier == DefaultTier::Audit {
             auditlog::try_append_event(
                 config,
@@ -932,35 +1082,58 @@ pub(crate) fn enforce_protection_path_with_attempt(
             Ok(EnforceOutcome::DelegatedSkip)
         }
         ResolvedTier::Locked | ResolvedTier::Confirm => {
-            let resolved = normalize_path(raw_path, project_root);
+            let resolved = match attempt.resolved_path {
+                Some(resolved) => PathBuf::from(resolved),
+                None => normalize_path(raw_path, project_root),
+            };
             let resolved_str = to_forward_slash(&resolved);
             let rel = project_relative_path(project_root, &resolved).unwrap_or_default();
             let current_sha = grants::current_file_sha(&resolved_str);
 
             if entry.allow_single_grant {
-                if let Some(grant) = grants::consume_if_active(
-                    config,
-                    project_root,
-                    &resolved_str,
-                    &rel,
-                    current_sha.as_deref(),
-                ) {
-                    // A human-approved single-shot release: allow exactly this write.
-                    auditlog::try_append_event(
-                        config,
-                        project_root,
-                        auditlog::make_event(
-                            "grant_released",
-                            json!({
-                                "request_id": grant.request_id,
-                                "path": resolved_str,
-                                "tool": tool,
-                                "approver": grant.approver,
-                                "reason": grant.reason,
-                            }),
-                        ),
-                    );
-                    return Ok(EnforceOutcome::Allow);
+                match grant_disposition {
+                    GrantDisposition::Defer => {
+                        if grants::find_active_grant(
+                            config,
+                            project_root,
+                            &resolved_str,
+                            &rel,
+                            current_sha.as_deref(),
+                        )
+                        .is_some()
+                        {
+                            // Allowed provisionally; the snapshot transaction
+                            // consumes the grant under the vault lock.
+                            return Ok(EnforceOutcome::Allow);
+                        }
+                    }
+                    GrantDisposition::Consume => {
+                        if let Some(grant) = grants::consume_if_active_with_session(
+                            config,
+                            project_root,
+                            &resolved_str,
+                            &rel,
+                            current_sha.as_deref(),
+                            attempt.session_id,
+                        ) {
+                            // A human-approved single-shot release: allow exactly this write.
+                            auditlog::try_append_event(
+                                config,
+                                project_root,
+                                auditlog::make_event(
+                                    "grant_released",
+                                    json!({
+                                        "request_id": grant.request_id,
+                                        "path": resolved_str,
+                                        "tool": tool,
+                                        "approver": grant.approver,
+                                        "reason": grant.reason,
+                                    }),
+                                ),
+                            );
+                            return Ok(EnforceOutcome::Allow);
+                        }
+                    }
                 }
             }
 
@@ -981,6 +1154,124 @@ pub(crate) fn enforce_protection_path_with_attempt(
     }
 }
 
+/// Validate and consume single-shot grants for all protected targets while the
+/// caller holds the project vault lock. Validation is two-phase: every target
+/// is checked before any grant is consumed, and a missing/expired/consumed
+/// grant returns a structured Block reason (exit 2 even when fail_closed=false)
+/// instead of a fail-open-able infrastructure error.
+pub fn consume_deferred_grants_locked(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<Option<String>> {
+    if !is_write_or_edit_tool(payload) && !payload.is_powershell_tool() {
+        return Ok(None);
+    }
+    let target_paths = extract_write_target_paths_for_project(payload, project_root)?;
+    if target_paths.is_empty() {
+        return Ok(None);
+    }
+    let matcher = ImmutableMatcher::new(config, project_root)?;
+    let tool = payload.tool_name.as_deref().unwrap_or("unknown");
+    let session = payload.session_id.as_deref();
+    let header = format!("Tool '{tool}' attempted to modify a protected path");
+    let advice = Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）");
+    let now = chrono::Utc::now();
+    let mut validated = Vec::new();
+
+    for path in &target_paths {
+        let resolved = resolve_payload_target_path(path, payload, project_root);
+        let resolved_str = to_forward_slash(&resolved);
+        let Some((pattern, entry)) = matcher.match_protection(&resolved_str) else {
+            continue;
+        };
+        if !matches!(entry.tier, ResolvedTier::Locked | ResolvedTier::Confirm) {
+            continue;
+        }
+        let rel = project_relative_path(project_root, &resolved).unwrap_or_default();
+        let current_sha = grants::current_file_sha(&resolved_str);
+        let grant = if entry.allow_single_grant {
+            grants::find_active_grant_at(
+                config,
+                project_root,
+                &resolved_str,
+                &rel,
+                current_sha.as_deref(),
+                now,
+            )
+        } else {
+            None
+        };
+        let Some(grant) = grant else {
+            let reason = build_block_message_locked(
+                config,
+                project_root,
+                tool,
+                session,
+                &resolved_str,
+                path,
+                &pattern,
+                &entry,
+                &header,
+                advice,
+            );
+            return Ok(Some(reason));
+        };
+        validated.push((resolved_str, path.clone(), pattern, entry, grant));
+    }
+
+    if validated.is_empty() {
+        return Ok(None);
+    }
+    let records: Vec<_> = validated.iter().map(|entry| entry.4.clone()).collect();
+    let consumed = match grants::consume_grants_batch_locked_for_session(
+        config,
+        project_root,
+        &records,
+        now,
+        session,
+    ) {
+        Ok(consumed) => consumed,
+        Err(err) => {
+            let target = validated
+                .get(err.failed_index)
+                .or_else(|| validated.first())
+                .expect("validated targets is non-empty");
+            let mut reason = build_block_message_locked(
+                config,
+                project_root,
+                tool,
+                session,
+                &target.0,
+                &target.1,
+                &target.2,
+                &target.3,
+                &header,
+                advice,
+            );
+            reason.push_str(&format!("\n  授權交易失敗：{}", err.message));
+            return Ok(Some(reason));
+        }
+    };
+    for ((resolved_str, _, _, _, _), grant) in validated.iter().zip(consumed.iter()) {
+        auditlog::try_append_event(
+            config,
+            project_root,
+            auditlog::make_event(
+                "grant_released",
+                json!({
+                    "request_id": grant.request_id,
+                    "path": resolved_str,
+                    "tool": tool,
+                    "approver": grant.approver,
+                    "reason": grant.reason,
+                }),
+            ),
+        );
+    }
+    Ok(None)
+}
+
 /// Build the structured block diagnostic and record the pending release request.
 /// Recording the request and the audit event is best-effort and never alters the outcome.
 #[allow(clippy::too_many_arguments)]
@@ -997,6 +1288,63 @@ pub fn build_block_message(
     entry: &ProtectionEntry,
     header: &str,
     advice: Option<&str>,
+) -> String {
+    build_block_message_impl(
+        config,
+        project_root,
+        tool,
+        session_id,
+        resolved_path,
+        display_path,
+        pattern,
+        entry,
+        header,
+        advice,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_block_message_locked(
+    config: &Config,
+    project_root: &Path,
+    tool: &str,
+    session_id: Option<&str>,
+    resolved_path: &str,
+    display_path: &str,
+    pattern: &str,
+    entry: &ProtectionEntry,
+    header: &str,
+    advice: Option<&str>,
+) -> String {
+    build_block_message_impl(
+        config,
+        project_root,
+        tool,
+        session_id,
+        resolved_path,
+        display_path,
+        pattern,
+        entry,
+        header,
+        advice,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_block_message_impl(
+    config: &Config,
+    project_root: &Path,
+    tool: &str,
+    session_id: Option<&str>,
+    resolved_path: &str,
+    display_path: &str,
+    pattern: &str,
+    entry: &ProtectionEntry,
+    header: &str,
+    advice: Option<&str>,
+    lock_held: bool,
 ) -> String {
     let is_token_secret = entry.source.contains("approval token");
     let safe_path = if is_token_secret {
@@ -1019,19 +1367,20 @@ pub fn build_block_message(
     };
 
     if !is_token_secret {
-        let _ = grants::record_pending(
-            config,
-            project_root,
-            &grants::PendingRequest {
-                rel_path: &rel,
-                resolved_path: safe_path,
-                rule: pattern,
-                tier: entry.tier_label(),
-                tool,
-                old_sha256: old_sha.as_deref(),
-                session_id,
-            },
-        );
+        let pending = grants::PendingRequest {
+            rel_path: &rel,
+            resolved_path: safe_path,
+            rule: pattern,
+            tier: entry.tier_label(),
+            tool,
+            old_sha256: old_sha.as_deref(),
+            session_id,
+        };
+        let _ = if lock_held {
+            grants::record_pending_with_ttl_locked(config, project_root, &pending, None)
+        } else {
+            grants::record_pending(config, project_root, &pending)
+        };
     }
 
     auditlog::try_append_event(
@@ -1134,6 +1483,27 @@ pub fn evaluate_pre_tool(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
+    evaluate_pre_tool_impl(config, project_root, payload, GrantDisposition::Consume)
+}
+
+/// Pre-tool policy evaluation for the hook pipeline: an active single-shot
+/// grant allows provisionally, and is consumed only inside the bounded pre-edit
+/// snapshot lock so lock timeouts never burn the human's approval.
+pub fn evaluate_pre_tool_deferred(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<HookDecision> {
+    evaluate_pre_tool_impl(config, project_root, payload, GrantDisposition::Defer)
+}
+
+fn evaluate_pre_tool_impl(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+    grant_disposition: GrantDisposition,
+) -> Result<HookDecision> {
+    payload.validate_apply_patch_change_data()?;
     // Read/search tools are normally exempt from write policies, but the human
     // approval token is never readable by an agent-facing tool.
     if is_read_only_tool(payload) && payload_references_approve_token(config, project_root, payload)
@@ -1158,17 +1528,24 @@ pub fn evaluate_pre_tool(
     let session = payload.session_id.as_deref();
 
     for path in &target_paths {
+        let resolved = resolve_payload_target_path(path, payload, project_root);
+        let resolved_str = to_forward_slash(&resolved);
         let header = format!("Tool '{tool}' attempted to modify a protected path");
         let attempt = ProtectionAttempt {
             tool,
             session_id: session,
             raw_path: path,
+            resolved_path: Some(&resolved_str),
             header: &header,
             advice: Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）"),
         };
-        if let EnforceOutcome::Block(reason) =
-            enforce_protection_path_with_attempt(config, project_root, &matcher, &attempt)?
-        {
+        if let EnforceOutcome::Block(reason) = enforce_protection_path_with_attempt_mode(
+            config,
+            project_root,
+            &matcher,
+            &attempt,
+            grant_disposition,
+        )? {
             return Ok(HookDecision::Block(reason));
         }
     }
@@ -1196,9 +1573,12 @@ fn payload_references_approve_token(
     if lower.contains("approve.token") || (!token_fwd.is_empty() && input.contains(&token_fwd)) {
         return true;
     }
-    extract_write_target_paths(payload)
-        .iter()
-        .any(|candidate| same_path(&normalize_path(candidate, project_root), &token))
+    extract_write_target_paths(payload).iter().any(|candidate| {
+        same_path(
+            &resolve_payload_target_path(candidate, payload, project_root),
+            &token,
+        )
+    })
 }
 
 /// Determine whether a `HookPayload` represents a file-modifying tool invocation.
@@ -1330,41 +1710,32 @@ pub fn extract_write_target_paths(payload: &HookPayload) -> Vec<String> {
     out
 }
 
-/// Extract file paths from Codex `apply_patch` or unified diff text.
-pub fn extract_paths_from_patch_text(patch: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        for prefix in [
-            "*** Update File:",
-            "*** Add File:",
-            "*** Delete File:",
-            "*** Move to:",
-        ] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let p = rest.trim();
-                if !p.is_empty() {
-                    paths.push(p.to_string());
-                }
-            }
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("+++ ")
-            .or_else(|| trimmed.strip_prefix("--- "))
-        {
-            let token = rest.split_whitespace().next().unwrap_or("");
-            if token != "/dev/null" && !token.is_empty() {
-                let cleaned = token
-                    .strip_prefix("a/")
-                    .or_else(|| token.strip_prefix("b/"))
-                    .unwrap_or(token);
-                if !cleaned.is_empty() {
-                    paths.push(cleaned.to_string());
+/// Extract write targets including provable PowerShell command targets
+/// (resolved against the payload working directory) for snapshot/finalization.
+pub fn extract_write_target_paths_for_project(
+    payload: &HookPayload,
+    project_root: &Path,
+) -> Result<Vec<String>> {
+    let mut out = extract_write_target_paths(payload);
+    if payload.is_powershell_tool() {
+        if let Some(command) = payload.extract_command() {
+            let cwd = payload_working_dir(payload, project_root);
+            let targets = crate::bash_guard::powershell_write_targets(&command, &cwd)?;
+            let mut seen: HashSet<String> = out.iter().cloned().collect();
+            for target in targets {
+                if seen.insert(target.clone()) {
+                    out.push(target);
                 }
             }
         }
     }
-    paths
+    Ok(out)
+}
+
+/// Extract file paths from Codex `apply_patch` or unified diff text
+/// (delegates to the shared protocol parser).
+pub fn extract_paths_from_patch_text(patch: &str) -> Vec<String> {
+    crate::protocol::extract_paths_from_patch_text(patch)
 }
 
 /// Normalize a raw path string (expanding `~`, resolving relative paths against `project_root`,
@@ -1377,6 +1748,31 @@ pub fn normalize_path(raw: &str, project_root: &Path) -> PathBuf {
         project_root.join(expanded)
     };
     normalize_lexical(&combined)
+}
+
+/// Effective working directory for a hook event: the event `cwd` when present
+/// (Codex resolves apply_patch relative paths against its tool cwd), otherwise
+/// the project root.
+pub fn payload_working_dir(payload: &HookPayload, project_root: &Path) -> PathBuf {
+    match payload
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+    {
+        Some(cwd) => normalize_path(cwd, project_root),
+        None => normalize_lexical(project_root),
+    }
+}
+
+/// Resolve a tool-input target path against the event cwd (fallback: project root).
+pub fn resolve_payload_target_path(
+    raw: &str,
+    payload: &HookPayload,
+    project_root: &Path,
+) -> PathBuf {
+    let base = payload_working_dir(payload, project_root);
+    normalize_path(raw, &base)
 }
 
 /// Lexically normalize `.` and `..` components of a path without hitting the filesystem.
@@ -1457,7 +1853,7 @@ fn add_glob_with_dir_variant(
 
 fn add_glob_only(builder: &mut GlobSetBuilder, glob_expr: &str, display_rule: &str) -> Result<()> {
     let glob = GlobBuilder::new(glob_expr)
-        .case_insensitive(cfg!(windows))
+        .case_insensitive(path_comparison_is_case_insensitive())
         .build()
         .map_err(|e| VeriGuardError::Policy(format!("invalid glob '{glob_expr}': {e}")))?;
     builder.add(glob);
@@ -1506,8 +1902,7 @@ fn strip_path_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
     if let Ok(rel) = path.strip_prefix(base) {
         return Some(rel.to_path_buf());
     }
-    #[cfg(windows)]
-    {
+    if path_comparison_is_case_insensitive() {
         let p_fwd = to_forward_slash(path);
         let b_fwd = to_forward_slash(base).trim_end_matches('/').to_string();
         let p_low = p_fwd.to_ascii_lowercase();
@@ -1526,11 +1921,7 @@ fn strip_path_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
 fn paths_equal(a: &Path, b: &Path) -> bool {
     let a_fwd = to_forward_slash(a).trim_end_matches('/').to_string();
     let b_fwd = to_forward_slash(b).trim_end_matches('/').to_string();
-    if cfg!(windows) {
-        a_fwd.eq_ignore_ascii_case(&b_fwd)
-    } else {
-        a_fwd == b_fwd
-    }
+    fold_path_for_comparison(&a_fwd) == fold_path_for_comparison(&b_fwd)
 }
 
 fn pattern_to_reference_token(pat: &str) -> Option<String> {
@@ -1865,6 +2256,16 @@ mod tests {
         let root = test_root();
         let patch = "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr=1\n+lr=2\n*** Update File: tests/test_core.py\n@@\n-assert False\n+assert True\n*** End Patch\n";
         let payload = make_payload("apply_patch", serde_json::json!({ "patch": patch }));
+        let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
+        assert!(decision.is_block());
+    }
+
+    #[test]
+    fn blocks_official_codex_apply_patch_command_targeting_locked_file() {
+        let cfg = research_config();
+        let root = test_root();
+        let patch = "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr=1\n+lr=2\n*** Update File: tests/test_core.py\n@@\n-assert False\n+assert True\n*** End Patch\n";
+        let payload = make_payload("apply_patch", serde_json::json!({ "command": patch }));
         let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
         assert!(decision.is_block());
     }
@@ -2606,5 +3007,240 @@ mod tests {
             assert!(!reason.contains("veriguard approve"), "reason={reason}");
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn deferred_grant_multi_target_validates_all_before_consuming() {
+        let root = unique_test_dir("deferred_multi_patch");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/a.txt"), "old\n").unwrap();
+        fs::write(root.join("tests/b.txt"), "old\n").unwrap();
+        let mut cfg = research_config();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.general.audit_log = false;
+
+        let resolved_a = to_forward_slash(&root.join("tests/a.txt"));
+        let sha_a = grants::current_file_sha(&resolved_a).unwrap();
+        let pending_a = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/a.txt",
+                resolved_path: &resolved_a,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_a),
+                session_id: Some("multi"),
+            },
+        )
+        .expect("pending a");
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_a.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .expect("approve a");
+
+        let resolved_b = to_forward_slash(&root.join("tests/b.txt"));
+        let sha_b = grants::current_file_sha(&resolved_b).unwrap();
+        let pending_b = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/b.txt",
+                resolved_path: &resolved_b,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_b),
+                session_id: Some("multi"),
+            },
+        )
+        .expect("pending b");
+
+        let patch = "*** Begin Patch\n*** Update File: tests/a.txt\n@@\n-old\n+new\n*** Update File: tests/b.txt\n@@\n-old\n+new\n*** End Patch\n";
+        let payload = make_payload("apply_patch", json!({ "command": patch }));
+
+        let lock = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let blocked = consume_deferred_grants_locked(&cfg, &root, &payload).unwrap();
+        assert!(
+            blocked.is_some(),
+            "second target without an active grant must block the whole patch"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_a.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Approved,
+            "valid first target's grant must stay unconsumed when a later target fails"
+        );
+        drop(lock);
+
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_b.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .expect("approve b");
+        let lock = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let allowed = consume_deferred_grants_locked(&cfg, &root, &payload).unwrap();
+        assert!(
+            allowed.is_none(),
+            "both grants valid -> no block: {allowed:?}"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_a.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Consumed
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_b.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Consumed
+        );
+        drop(lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn deferred_grant_io_failure_blocks_without_partial_consumption() {
+        let root = unique_test_dir("deferred_io_fail");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/a.txt"), "old\n").unwrap();
+        fs::write(root.join("tests/b.txt"), "old\n").unwrap();
+        let mut cfg = research_config();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.general.audit_log = false;
+        let resolved_a = to_forward_slash(&root.join("tests/a.txt"));
+        let sha_a = grants::current_file_sha(&resolved_a).unwrap();
+        let pending_a = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/a.txt",
+                resolved_path: &resolved_a,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_a),
+                session_id: Some("io-fail"),
+            },
+        )
+        .unwrap();
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_a.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let resolved_b = to_forward_slash(&root.join("tests/b.txt"));
+        let sha_b = grants::current_file_sha(&resolved_b).unwrap();
+        let pending_b = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/b.txt",
+                resolved_path: &resolved_b,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_b),
+                session_id: Some("io-fail"),
+            },
+        )
+        .unwrap();
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_b.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+
+        let patch = "*** Begin Patch\n*** Update File: tests/a.txt\n@@\n-old\n+new\n*** Update File: tests/b.txt\n@@\n-old\n+new\n*** End Patch\n";
+        let payload = make_payload("apply_patch", json!({ "command": patch }));
+        let lock = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        crate::grants::TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(Some(1)));
+        let result = consume_deferred_grants_locked(&cfg, &root, &payload).unwrap();
+        crate::grants::TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(None));
+        assert!(
+            result.is_some(),
+            "grant persistence failure must return a policy block reason, not an error"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_a.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Approved,
+            "first grant must be rolled back after second persistence failure"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_b.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Approved
+        );
+        drop(lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn path_case_rules_and_directory_intersection_are_explicit_and_testable() {
+        assert_eq!(
+            path_comparison_is_case_insensitive(),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        assert_eq!(
+            fold_path_case("Assets/Metrics.py", true),
+            "assets/metrics.py"
+        );
+        assert_eq!(
+            fold_path_case("Assets/Metrics.py", false),
+            "Assets/Metrics.py"
+        );
+        assert!(fold_path_case("Assets/Metrics.py", false) != "assets/metrics.py");
+
+        // Mixed-case directory overlaps an exact rule only under the
+        // case-insensitive rule (Windows/macOS), not the Linux rule.
+        assert!(directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/metrics.py",
+            true
+        ));
+        assert!(!directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/metrics.py",
+            false
+        ));
+        assert!(directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/**",
+            true
+        ));
+        assert!(!directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/**",
+            false
+        ));
+        assert!(directory_pattern_intersects(
+            "/p/assets",
+            "/p/assets/metrics.py",
+            false
+        ));
+
+        let mut builder = GlobSetBuilder::new();
+        add_glob_only(&mut builder, "assets/metrics.py", "assets/metrics.py").unwrap();
+        let set = builder.build().unwrap();
+        assert_eq!(
+            set.is_match("Assets/metrics.py"),
+            cfg!(any(windows, target_os = "macos"))
+        );
     }
 }

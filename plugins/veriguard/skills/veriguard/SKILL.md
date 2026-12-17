@@ -41,7 +41,7 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
 | Show the machine-readable CLI contract | `veriguard help --json` |
 | Scan project for protection suggestions | `veriguard scan` |
 | Apply reviewed suggestions (writes veriguard.toml) | `veriguard scan --json --apply` |
-| Enable research protection (writes explicit rules) | `veriguard scan --preset ml-research` |
+| Enable research protection and research ML lint (writes explicit rules) | `veriguard scan --preset ml-research` |
 | Diagnose installation consistency (read-only) | `veriguard doctor` |
 | Inspect snapshots + disk usage | `veriguard vault log --limit 20` |
 | Machine-readable usage/snapshots | `veriguard vault log --json` |
@@ -53,7 +53,15 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
 
 Hook subcommands (`session-init`, `pre-tool`, `post-ml-lint`, `post-tool`,
 `audit-intent`) read Hook JSON from stdin and are usually invoked by the host, not by
-hand.
+hand. They are inert in projects without a `veriguard.toml`; global protection must be
+enabled explicitly with `--global-protection` or `VERIGUARD_GLOBAL_PROTECTION=1` (DSH
+`requireProjectConfig: false`). `veriguard audit-intent --close-only` closes session liveness without running the
+judge while preserving pending-audit state; add `--clear-pending` when intent auditing
+is disabled entirely. `veriguard audit-intent --manual` runs an on-demand review even
+when automatic review is disabled or a re-entry flag is set. `veriguard post-tool --skip-lint` skips only the ML linter while
+still finalizing single-shot grants and the baseline.
+
+On Windows, Claude Code's `PowerShell` tool events (`tool_name: "PowerShell"`, `tool_input.command`, matcher `Bash|PowerShell`) are guarded with the same fail-closed contract as Bash: only simple provably read-only PowerShell commands (for example `Get-Content`, `Get-ChildItem`, `Select-String`, `Test-Path`, `Where-Object`, read-only `git` subcommands) are treated as read-only; write cmdlets/redirections are resolved to paths (wildcards/comma arrays rejected, `Rename-Item` destination and tracked `Set-Location`/`Push-Location` cwd changes handled), dangerous `git` and configured `blocked_commands` are shared with Bash, and dynamic/unparseable/call-operator/subexpression/method-call/Invoke-Expression input fails closed. PowerShell write targets enter the normal pre-edit snapshot and single-shot grant finalization flow.
 
 ## Blocked-write workflow
 

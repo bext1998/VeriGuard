@@ -305,11 +305,7 @@ pub fn lint_post_tool(
             continue;
         }
 
-        let resolved = if path_obj.is_absolute() {
-            path_obj.to_path_buf()
-        } else {
-            project_root.join(path_obj)
-        };
+        let resolved = crate::policy::resolve_payload_target_path(&raw_path, payload, project_root);
 
         if !resolved.is_file() {
             continue;
@@ -349,16 +345,22 @@ pub fn lint_post_tool(
 
     // Persisting findings is best-effort: a log-write failure becomes part of
     // the warning and must never abort post-tool grant finalization.
-    let log_status = match append_session_findings(
+    let (log_status, log_persisted) = match append_session_findings(
         config,
         project_root,
         payload.session_id.as_deref(),
         &reported_findings,
     ) {
-        Ok(log_path) => format!("Findings logged to: {}\n", log_path.display()),
-        Err(err) => format!(
-            "[VeriGuard WARN] ML findings could not be written to the session log: {err}; \
-             findings are still reported below and grant finalization continues.\n"
+        Ok(log_path) => (
+            format!("Findings logged to: {}\n", log_path.display()),
+            true,
+        ),
+        Err(err) => (
+            format!(
+                "[VeriGuard WARN] ML findings could not be written to the session log: {err}; \
+                 findings are still reported below and grant finalization continues.\n"
+            ),
+            false,
         ),
     };
 
@@ -374,10 +376,19 @@ pub fn lint_post_tool(
         ));
     }
     msg.push_str(&log_status);
-    msg.push_str(
-        "ACTION REQUIRED: Please explicitly justify whether each flagged change matches the user's \
-         instructions and research contract, or revert it immediately.",
-    );
+    let log_effect = if log_persisted {
+        "findings are stored in the session findings log"
+    } else {
+        "findings could not be stored in the session findings log (see warning above)"
+    };
+    msg.push_str(&format!(
+        "ACTION REQUIRED: Review each finding above, then either document/justify in your reply why \
+         the change is intentional and matches the user's instructions (and the research contract \
+         when one exists), or revert the flagged change now.\n\
+         WARN EFFECT: This is a non-blocking warning (exit code 0): the edit stays applied, is not \
+         automatically reverted, {log_effect}, and is included in the next audit-intent review only \
+         when findings were persisted and the cross-model auditor is explicitly enabled."
+    ));
 
     Ok(HookDecision::Warn(msg))
 }
@@ -1668,6 +1679,7 @@ def score_predictions(preds):
 
         let mut cfg = Config::default();
         cfg.general.vault_dir = vault_dir.to_string_lossy().to_string();
+        cfg.ml_linter.enabled = true;
 
         let payload = HookPayload::from_json_str(
             r#"{
@@ -1683,6 +1695,15 @@ def score_predictions(preds):
             HookDecision::Warn(msg) => {
                 assert!(msg.contains("SILENT_GRADIENT_DETACHMENT"), "msg={msg}");
                 assert!(msg.contains("SILENT_DATASET_TRUNCATION"), "msg={msg}");
+                assert!(msg.contains("ACTION REQUIRED"), "msg={msg}");
+                assert!(msg.contains("revert"), "msg={msg}");
+                assert!(msg.contains("non-blocking"), "msg={msg}");
+                assert!(msg.contains("exit code 0"), "msg={msg}");
+                assert!(msg.contains("edit stays applied"), "msg={msg}");
+                assert!(
+                    msg.contains("findings are stored in the session findings log"),
+                    "msg={msg}"
+                );
             }
             other => panic!("expected Warn, got {other:?}"),
         }
@@ -1893,6 +1914,7 @@ def score_predictions(preds):
         fs::create_dir_all(&project).unwrap();
         let mut cfg = Config::default();
         cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.ml_linter.enabled = true;
         // A regular file occupies the configured directory path, so creating
         // `<blocked>/<project-hash>/` fails.
         fs::write(project.join("blocked"), "not a directory").unwrap();
@@ -1911,6 +1933,14 @@ def score_predictions(preds):
             HookDecision::Warn(msg) => {
                 assert!(msg.contains("could not be written"), "msg={msg}");
                 assert!(msg.contains("SILENT_GRADIENT_DETACHMENT"), "msg={msg}");
+                assert!(
+                    msg.contains("could not be stored in the session findings log"),
+                    "log-write failure must not claim findings were persisted: {msg}"
+                );
+                assert!(
+                    !msg.contains("findings are stored in the session findings log"),
+                    "log-write failure must not claim findings are stored: {msg}"
+                );
             }
             other => panic!("expected Warn, got {other:?}"),
         }

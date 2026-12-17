@@ -1,0 +1,12 @@
+{
+  "session_id": "codex-apply-patch-session",
+  "transcript_path": "/workspace/project/.codex/sessions/rollout.jsonl",
+  "cwd": "/workspace/project",
+  "hook_event_name": "PreToolUse",
+  "model": "gpt-5-codex",
+  "permission_mode": "default",
+  "turn_id": "turn-38-missing",
+  "tool_name": "apply_patch",
+  "tool_use_id": "call_apply_patch_missing",
+  "tool_input": {}
+}

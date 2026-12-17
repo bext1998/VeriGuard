@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::policy::{
-    extract_write_target_paths, is_write_or_edit_tool, normalize_lexical, normalize_path,
-    strip_verbatim_prefix, to_forward_slash,
+    extract_write_target_paths_for_project, is_write_or_edit_tool, normalize_lexical,
+    resolve_payload_target_path, strip_verbatim_prefix, to_forward_slash,
 };
 use crate::protocol::{HookDecision, HookPayload};
 use crate::{Result, VeriGuardError};
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -111,6 +112,19 @@ const MAX_BASELINE_DURATION: Duration = Duration::from_secs(5);
 /// concurrent edit that has not yet been snapshotted cannot be raced.
 const CAS_GC_GRACE: Duration = Duration::from_secs(60 * 60);
 
+/// Session liveness lease. A `.live` marker older than this (by file mtime or
+/// embedded RFC 3339 timestamp) is treated as expired after an abnormal
+/// interruption, so its snapshots become eligible for retention again.
+pub const SESSION_LIVENESS_TTL_SECS: u64 = 24 * 60 * 60;
+pub const SESSION_LIVENESS_TTL: Duration = Duration::from_secs(SESSION_LIVENESS_TTL_SECS);
+/// Bounded wait for Stop/close liveness cleanup so a long restore/prune can
+/// never turn a finished audit decision into a hook timeout.
+pub const LIVENESS_LOCK_WAIT: Duration = Duration::from_millis(250);
+/// Bounded wait for pre-tool liveness refresh before failing closed.
+pub const PRETOOL_LIVENESS_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// Bounded wait for the pre-edit snapshot lock before failing closed.
+pub const PRETOOL_SNAPSHOT_LOCK_WAIT: Duration = Duration::from_secs(1);
+
 /// A single file entry recorded in a vault snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotFileEntry {
@@ -150,8 +164,324 @@ pub fn project_vault_dir(config: &Config, project_root: &Path) -> PathBuf {
     config.resolved_vault_dir().join(project_hash(project_root))
 }
 
+/// Whether an audit directory contains persisted per-project activity markers
+/// (`.live` or `.activity`) written by `session-init`/tool activity.
+fn audit_dir_has_activity_markers(audit_dir: &Path) -> Result<bool> {
+    let entries = match fs::read_dir(audit_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to inspect project activity markers in {}: {err}",
+                audit_dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to inspect project activity markers in {}: {err}",
+                audit_dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".live") || name.ends_with(".activity") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the project vault contains any persisted per-project activity
+/// marker for `project_root`.
+pub fn project_has_activity_markers(config: &Config, project_root: &Path) -> Result<bool> {
+    let audit_dir = project_vault_dir(config, project_root).join("audit");
+    audit_dir_has_activity_markers(&audit_dir)
+}
+
+/// Find a previously initialized project root among `start_dir` and its
+/// ancestors using existing per-project activity markers and
+/// `vault::project_hash`. This also works when a hook is invoked from a
+/// subdirectory after `veriguard.toml` disappeared: the original project root
+/// is matched by its hash under the default vault root or the project-local
+/// `.vault` directory. The work is O(ancestor depth) and never scans arbitrary
+/// directory contents. Custom vaults elsewhere cannot be located once the
+/// config is gone; that remains a documented limitation.
+pub fn find_previously_initialized_project(start_dir: &Path) -> Result<Option<PathBuf>> {
+    let default_vault_root = Config::default().resolved_vault_dir();
+    for ancestor in start_dir.ancestors() {
+        let hash = project_hash(ancestor);
+        for vault_root in [
+            default_vault_root.clone(),
+            ancestor.join(".vault"),
+            ancestor.to_path_buf(),
+        ] {
+            let audit_dir = vault_root.join(&hash).join("audit");
+            if audit_dir.exists() && audit_dir_has_activity_markers(&audit_dir)? {
+                return Ok(Some(ancestor.to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Session liveness marker path: `<vault>/<project-hash>/audit/<session>.live`.
+/// This is separate from the cross-auditor's pending-audit `.activity` marker.
+pub fn session_live_marker_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> PathBuf {
+    let sid = crate::ml_linter::sanitize_session_id(session_id);
+    project_vault_dir(config, project_root)
+        .join("audit")
+        .join(format!("{sid}.live"))
+}
+
+fn checked_live_audit_dir(vault_root: &Path, create: bool) -> Result<PathBuf> {
+    ensure_vault_layout_safe(vault_root)?;
+    let audit_dir = vault_root.join("audit");
+    reject_symlink(&audit_dir, "audit directory")?;
+    match fs::metadata(&audit_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(VeriGuardError::Vault(format!(
+                "audit path {} is not a directory",
+                audit_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if create {
+                fs::create_dir_all(&audit_dir)?;
+                ensure_vault_layout_safe(vault_root)?;
+                reject_symlink(&audit_dir, "audit directory")?;
+            }
+        }
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to inspect audit directory {}: {err}",
+                audit_dir.display()
+            )));
+        }
+    }
+    Ok(audit_dir)
+}
+
+/// Write a `.live` heartbeat while the caller already holds the project vault
+/// lock. The audit directory and marker file are validated against
+/// symlinks/junctions before writing.
+pub(crate) fn checked_audit_marker_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    extension: &str,
+    create_dir: bool,
+) -> Result<PathBuf> {
+    let vault_root = project_vault_dir(config, project_root);
+    let audit_dir = checked_live_audit_dir(&vault_root, create_dir)?;
+    let sid = crate::ml_linter::sanitize_session_id(session_id);
+    let path = audit_dir.join(format!("{sid}.{extension}"));
+    reject_symlink(&path, "session audit marker")?;
+    Ok(path)
+}
+
+fn write_session_liveness_state_at(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    live: bool,
+    timestamp: DateTime<Utc>,
+) -> Result<()> {
+    let path = checked_audit_marker_path(config, project_root, session_id, "live", true)?;
+    let ts = timestamp.to_rfc3339();
+    let body = if live {
+        format!("{ts}\n")
+    } else {
+        format!("{ts} closed\n")
+    };
+    write_file_atomic(&path, body.as_bytes())
+}
+
+fn write_session_live_marker_locked(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<()> {
+    write_session_liveness_state_at(config, project_root, session_id, true, Utc::now())
+}
+
+/// Direct atomic liveness state update that never waits for the vault lock.
+/// The embedded RFC3339 timestamp records the originating event time, so a
+/// later reader/prune still expires delayed state using the original event time.
+pub fn record_session_live_state(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    live: bool,
+) -> Result<()> {
+    write_session_liveness_state_at(config, project_root, session_id, live, Utc::now())
+}
+
+/// Mark a session live or refresh its heartbeat timestamp.
+pub fn record_session_live(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<()> {
+    let _lock = lock_project_vault(config, project_root)?;
+    write_session_live_marker_locked(config, project_root, session_id)
+}
+
+/// Wait up to `max_wait` for the exclusive vault lock.
+pub fn try_lock_project_vault_until(
+    config: &Config,
+    project_root: &Path,
+    max_wait: Duration,
+) -> Result<Option<ProjectVaultLock>> {
+    let deadline = Instant::now() + max_wait;
+    loop {
+        if let Some(lock) = try_lock_project_vault(config, project_root)? {
+            return Ok(Some(lock));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Refresh liveness with a bounded lock wait (`max_wait = 0` is non-blocking).
+pub fn record_session_live_wait(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    max_wait: Duration,
+) -> Result<bool> {
+    let Some(_lock) = try_lock_project_vault_until(config, project_root, max_wait)? else {
+        return Ok(false);
+    };
+    write_session_live_marker_locked(config, project_root, session_id)?;
+    Ok(true)
+}
+
+/// Non-blocking best-effort liveness refresh used by post-tool paths: returns
+/// `Ok(false)` when another holder owns the vault lock (e.g. long restore/prune).
+pub fn try_record_session_live(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<bool> {
+    record_session_live_wait(config, project_root, session_id, Duration::ZERO)
+}
+
+fn lock_project_vault_if_present(
+    config: &Config,
+    project_root: &Path,
+) -> Result<Option<ProjectVaultLock>> {
+    let vault_root = project_vault_dir(config, project_root);
+    if !vault_root.exists() {
+        return Ok(None);
+    }
+    ensure_vault_layout_safe(&vault_root)?;
+    let lock_path = vault_root.join(".lock");
+    reject_symlink(&lock_path, "vault lock")?;
+    if !lock_path.exists() {
+        return Ok(None);
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to open vault lock {}: {err}",
+                lock_path.display()
+            ))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(ProjectVaultLock { _file: file })),
+        // A dry-run is read-only and must not block behind a long restore/prune;
+        // it reads the latest state snapshots without mutating anything.
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(VeriGuardError::Vault(format!(
+            "failed to lock project vault {}: {err}",
+            vault_root.display()
+        ))),
+    }
+}
+
+/// Clear a session liveness marker when the turn/session stops. The single
+/// state file is updated atomically with the event timestamp and never waits
+/// for the vault lock, so Stop cleanup is bounded by definition.
+pub fn clear_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) -> bool {
+    let vault_root = project_vault_dir(config, project_root);
+    if !vault_root.exists() {
+        return true;
+    }
+    let path = match checked_audit_marker_path(config, project_root, session_id, "live", false) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    write_session_liveness_state_at(config, project_root, session_id, false, Utc::now()).is_ok()
+}
+
+/// Compatibility helper: write the single liveness state file directly.
+pub fn queue_liveness_state(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    live: bool,
+) -> Result<()> {
+    record_session_live_state(config, project_root, session_id, live)
+}
+
+fn live_marker_is_fresh(path: &Path, meta: &fs::Metadata, now: SystemTime) -> bool {
+    if let Ok(content) = fs::read_to_string(path) {
+        let mut parts = content.split_whitespace();
+        let first = parts.next();
+        if first == Some("closed") || parts.next() == Some("closed") {
+            return false;
+        }
+        if let Some(token) = first {
+            if let Ok(parsed) = DateTime::parse_from_rfc3339(token) {
+                let age = Utc::now().signed_duration_since(parsed.with_timezone(&Utc));
+                if age > chrono::Duration::seconds(SESSION_LIVENESS_TTL_SECS as i64) {
+                    return false;
+                }
+            }
+        }
+    }
+    meta.modified()
+        .ok()
+        .map(|mtime| {
+            now.duration_since(mtime)
+                .map_or(true, |age| age <= SESSION_LIVENESS_TTL)
+        })
+        .unwrap_or(false)
+}
+
+/// Whether the session currently has a fresh liveness heartbeat.
+pub fn is_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) -> bool {
+    let Ok(path) = checked_audit_marker_path(config, project_root, session_id, "live", false)
+    else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&path) else {
+        return false;
+    };
+    live_marker_is_fresh(&path, &meta, SystemTime::now())
+}
+
 /// Automatic snapshot pruning must not stall the session-start hook.
 const AUTO_PRUNE_TIME_BUDGET: Duration = Duration::from_secs(2);
+const PRUNE_DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
@@ -201,12 +531,9 @@ pub struct ProjectVaultLock {
     _file: fs::File,
 }
 
-pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<ProjectVaultLock> {
-    let vault_root = project_vault_dir(config, project_root);
-    fs::create_dir_all(&vault_root)?;
-    ensure_vault_layout_safe(&vault_root)?;
+fn open_vault_lock_file(vault_root: &Path) -> Result<fs::File> {
     let lock_path = vault_root.join(".lock");
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
@@ -217,7 +544,14 @@ pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<Projec
                 "failed to open vault lock {}: {err}",
                 lock_path.display()
             ))
-        })?;
+        })
+}
+
+pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<ProjectVaultLock> {
+    let vault_root = project_vault_dir(config, project_root);
+    fs::create_dir_all(&vault_root)?;
+    ensure_vault_layout_safe(&vault_root)?;
+    let file = open_vault_lock_file(&vault_root)?;
     file.lock().map_err(|err| {
         VeriGuardError::Vault(format!(
             "failed to lock project vault {}: {err}",
@@ -227,9 +561,81 @@ pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<Projec
     Ok(ProjectVaultLock { _file: file })
 }
 
-/// Write a file through a temporary file + rename so readers never observe a
-/// partially written snapshot/baseline/restored file.
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Non-blocking lock attempt: `Ok(None)` means another process/thread holds it.
+pub fn try_lock_project_vault(
+    config: &Config,
+    project_root: &Path,
+) -> Result<Option<ProjectVaultLock>> {
+    let vault_root = project_vault_dir(config, project_root);
+    fs::create_dir_all(&vault_root)?;
+    ensure_vault_layout_safe(&vault_root)?;
+    let file = open_vault_lock_file(&vault_root)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(ProjectVaultLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(VeriGuardError::Vault(format!(
+            "failed to try-lock project vault {}: {err}",
+            vault_root.display()
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn windows_long_path(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut text = absolute.to_string_lossy().replace('/', "\\");
+    if text.starts_with(r"\\?\") {
+        return Ok(PathBuf::from(text));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        text = format!(r"\\?\UNC\{rest}");
+    } else {
+        text = format!(r"\\?\{text}");
+    }
+    Ok(PathBuf::from(text))
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    // std::fs::rename uses atomic replace semantics on Windows; normalize both
+    // paths to extended-length form so deep paths work too. Never delete the
+    // old target first: if replacement fails, the existing file must remain.
+    let tmp_long = windows_long_path(tmp)?;
+    let path_long = windows_long_path(path)?;
+    fs::rename(&tmp_long, &path_long)
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, path)
+}
+
+fn unique_temp_path(path: &Path) -> Result<PathBuf> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|err| {
+        VeriGuardError::Vault(format!("failed to generate temporary file suffix: {err}"))
+    })?;
+    Ok(path.with_file_name(format!(
+        ".vg-{}-{}.tmp",
+        std::process::id(),
+        hex::encode(nonce)
+    )))
+}
+
+/// Write a file through a unique temporary file + atomic replace so readers
+/// never observe a partially written snapshot/baseline/restored file, and
+/// concurrent writers of the same target never share or delete each other's
+/// temporary file.
+#[cfg(test)]
+static TEST_REPLACE_HOLD_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_REPLACE_HOLD_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_REPLACE_HOLD_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -237,29 +643,61 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "tmp".to_string());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
-    fs::write(&tmp, bytes)?;
-    if let Err(rename_err) = fs::rename(&tmp, path) {
-        // Windows cannot rename over an existing file. Holders of the project
-        // vault lock serialize writers, so remove-then-rename is acceptable.
-        if path.exists() {
-            fs::remove_file(path)?;
-            fs::rename(&tmp, path).map_err(|err| {
-                let _ = fs::remove_file(&tmp);
-                VeriGuardError::Vault(format!(
-                    "failed to publish {} (rename failed: {rename_err}; retry failed: {err})",
-                    path.display()
-                ))
-            })?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(VeriGuardError::Vault(format!(
-                "failed to publish {}: {rename_err}",
-                path.display()
-            )));
+    // Reject a legacy fixed-name temp symlink for defense in depth; new writes
+    // always use a unique create_new temporary path below.
+    let legacy_tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    reject_symlink(&legacy_tmp, "temporary file")?;
+    let tmp = unique_temp_path(path)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to create temporary file {}: {err}",
+                tmp.display()
+            ))
+        })?;
+    let write_result = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    #[cfg(test)]
+    {
+        let held = TEST_REPLACE_HOLD_PATH
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|held| held == path))
+            .unwrap_or(false);
+        if held {
+            TEST_REPLACE_HOLD_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !TEST_REPLACE_HOLD_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match replace_file_atomic(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+    // Only remove our own unique temp file; an already-published target must
+    // remain intact on replacement failure.
+    let _ = fs::remove_file(&tmp);
+    let rename_err = last_err.expect("replace_file_atomic always returns an error on retry exit");
+    Err(VeriGuardError::Vault(format!(
+        "failed to publish {}: {rename_err}",
+        path.display()
+    )))
 }
 
 /// Initialize a VeriGuard session: ensure vault directories exist and capture a
@@ -276,6 +714,12 @@ pub fn init_session(
     fs::create_dir_all(&objects_dir)?;
     fs::create_dir_all(&snapshots_dir)?;
     ensure_vault_layout_safe(&vault_root)?;
+    let session_id = payload
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("default");
+    write_session_live_marker_locked(config, project_root, payload.session_id.as_deref())?;
 
     let mut entries = Vec::new();
     if project_root.exists() {
@@ -310,12 +754,6 @@ pub fn init_session(
     }
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let session_id = payload
-        .session_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("default");
-
     let _meta = write_snapshot(&snapshots_dir, session_id, "session_init", entries)?;
     // Release the lock before pruning (prune acquires its own exclusive lock).
     drop(lock);
@@ -340,28 +778,83 @@ pub fn init_session(
     Ok(HookDecision::Allow)
 }
 
+/// Outcome of the pre-tool snapshot transaction when deferred grant
+/// consumption is requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreToolSnapshotOutcome {
+    Continue { liveness_refreshed: bool },
+    Blocked(String),
+}
+
 /// Snapshot target mutable files into the CAS vault prior to a tool edit.
 pub fn snapshot_before_edit(
     config: &Config,
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<()> {
-    if !is_write_or_edit_tool(payload) {
-        return Ok(());
+    match snapshot_before_edit_inner(config, project_root, payload, false)? {
+        PreToolSnapshotOutcome::Continue { .. } => Ok(()),
+        PreToolSnapshotOutcome::Blocked(reason) => Err(VeriGuardError::Policy(reason)),
+    }
+}
+
+/// Snapshot target mutable files and refresh liveness in the same vault lock.
+/// Returns `true` when this call acquired the lock and refreshed liveness, so
+/// the pre-tool hook must not wait for the lock a second time.
+pub fn snapshot_before_edit_with_liveness(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<bool> {
+    match snapshot_before_edit_inner(config, project_root, payload, false)? {
+        PreToolSnapshotOutcome::Continue { liveness_refreshed } => Ok(liveness_refreshed),
+        PreToolSnapshotOutcome::Blocked(reason) => Err(VeriGuardError::Policy(reason)),
+    }
+}
+
+/// Pre-tool transaction: snapshot, liveness, and deferred single-shot grant
+/// validation/consumption all complete under one bounded vault lock.
+pub fn snapshot_before_edit_for_pre_tool(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<PreToolSnapshotOutcome> {
+    snapshot_before_edit_inner(config, project_root, payload, true)
+}
+
+fn snapshot_before_edit_inner(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+    consume_grants: bool,
+) -> Result<PreToolSnapshotOutcome> {
+    if !is_write_or_edit_tool(payload) && !payload.is_powershell_tool() {
+        return Ok(PreToolSnapshotOutcome::Continue {
+            liveness_refreshed: false,
+        });
     }
 
-    let raw_paths = extract_write_target_paths(payload);
+    let raw_paths = extract_write_target_paths_for_project(payload, project_root)?;
     if raw_paths.is_empty() {
-        return Ok(());
+        return Ok(PreToolSnapshotOutcome::Continue {
+            liveness_refreshed: false,
+        });
     }
 
     let vault_root = project_vault_dir(config, project_root);
-    let lock = lock_project_vault(config, project_root)?;
+    let Some(lock) =
+        try_lock_project_vault_until(config, project_root, PRETOOL_SNAPSHOT_LOCK_WAIT)?
+    else {
+        return Err(VeriGuardError::Vault(
+            "timed out waiting for the project vault lock to snapshot pre-edit state".to_string(),
+        ));
+    };
     let objects_dir = vault_root.join("objects");
     let snapshots_dir = vault_root.join("snapshots");
     fs::create_dir_all(&objects_dir)?;
     fs::create_dir_all(&snapshots_dir)?;
     ensure_vault_layout_safe(&vault_root)?;
+    write_session_live_marker_locked(config, project_root, payload.session_id.as_deref())?;
 
     let root_norm = normalize_lexical(project_root);
     let root_canon = fs::canonicalize(project_root)
@@ -372,7 +865,7 @@ pub fn snapshot_before_edit(
     let mut seen_rel = HashSet::new();
 
     for raw in &raw_paths {
-        let resolved = normalize_path(raw, &root_norm);
+        let resolved = resolve_payload_target_path(raw, payload, project_root);
         let Some(rel_path) = relative_to_project(&resolved, &root_norm, root_canon.as_deref())
         else {
             continue;
@@ -403,7 +896,17 @@ pub fn snapshot_before_edit(
     }
 
     if entries.is_empty() {
-        return Ok(());
+        if consume_grants {
+            if let Some(reason) =
+                crate::policy::consume_deferred_grants_locked(config, project_root, payload)?
+            {
+                drop(lock);
+                return Ok(PreToolSnapshotOutcome::Blocked(reason));
+            }
+        }
+        return Ok(PreToolSnapshotOutcome::Continue {
+            liveness_refreshed: true,
+        });
     }
 
     let session_id = payload
@@ -418,16 +921,35 @@ pub fn snapshot_before_edit(
         .unwrap_or("unknown");
 
     let _meta = write_snapshot(&snapshots_dir, session_id, tool_name, entries)?;
+    if consume_grants {
+        if let Some(reason) =
+            crate::policy::consume_deferred_grants_locked(config, project_root, payload)?
+        {
+            drop(lock);
+            return Ok(PreToolSnapshotOutcome::Blocked(reason));
+        }
+    }
     drop(lock);
-    Ok(())
+    Ok(PreToolSnapshotOutcome::Continue {
+        liveness_refreshed: true,
+    })
 }
 
 fn read_snapshots_with_paths(snapshots_dir: &Path) -> Result<Vec<(PathBuf, SnapshotMetadata)>> {
+    read_snapshots_with_paths_bounded(snapshots_dir, None)
+}
+
+fn read_snapshots_with_paths_bounded(
+    snapshots_dir: &Path,
+    deadline: Option<Instant>,
+) -> Result<Vec<(PathBuf, SnapshotMetadata)>> {
     if !snapshots_dir.exists() {
         return Ok(Vec::new());
     }
     let mut snapshots = Vec::new();
-    for entry in fs::read_dir(snapshots_dir)? {
+    let entries = fs::read_dir(snapshots_dir)?;
+    for entry in entries {
+        check_prune_deadline(deadline, "snapshot metadata scan")?;
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -615,8 +1137,12 @@ fn check_prune_deadline(deadline: Option<Instant>, phase: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sanitized session ids that currently have an `.activity` marker.
-fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
+/// Sanitized session ids that currently have a fresh `.live` liveness marker.
+/// Pending-audit `.activity` markers are deliberately ignored here.
+fn active_session_ids_bounded(
+    vault_root: &Path,
+    deadline: Option<Instant>,
+) -> Result<HashSet<String>> {
     let audit_dir = vault_root.join("audit");
     let entries = match fs::read_dir(&audit_dir) {
         Ok(entries) => entries,
@@ -628,8 +1154,10 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
             )));
         }
     };
+    let now = SystemTime::now();
     let mut ids = HashSet::new();
     for entry in entries {
+        check_prune_deadline(deadline, "active session scan")?;
         let entry = entry.map_err(|err| {
             VeriGuardError::Vault(format!(
                 "failed to read audit directory {}: {err}",
@@ -637,7 +1165,20 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
             ))
         })?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("activity") {
+        if path.extension().and_then(|e| e.to_str()) != Some("live") {
+            continue;
+        }
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(VeriGuardError::Vault(format!(
+                    "failed to inspect session liveness marker {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        if !live_marker_is_fresh(&path, &meta, now) {
             continue;
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -647,21 +1188,37 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
     Ok(ids)
 }
 
+#[derive(Debug)]
 struct PrunePlan {
     keep_ids: HashSet<String>,
     protected_snapshots: usize,
-    remove_snapshot_paths: Vec<PathBuf>,
+    remove_snapshots: Vec<(PathBuf, String, u64)>,
     objects_to_delete: Vec<(PathBuf, u64)>,
     kept_objects: usize,
     reclaimed_bytes: u64,
 }
 
+#[cfg(test)]
 fn build_prune_plan(
     config: &Config,
     project_root: &Path,
     vault_root: &Path,
     options: PruneOptions,
 ) -> Result<PrunePlan> {
+    let deadline = options
+        .max_duration
+        .map(|duration| Instant::now() + duration);
+    build_prune_plan_at(config, project_root, vault_root, options, deadline)
+}
+
+fn build_prune_plan_at(
+    config: &Config,
+    project_root: &Path,
+    vault_root: &Path,
+    options: PruneOptions,
+    deadline: Option<Instant>,
+) -> Result<PrunePlan> {
+    check_prune_deadline(deadline, "prune start")?;
     // Validate the effective (possibly CLI-overridden) retention parameters.
     if options.keep_days > 36_500 {
         return Err(VeriGuardError::Vault(format!(
@@ -677,11 +1234,9 @@ fn build_prune_plan(
     }
     let snapshots_dir = vault_root.join("snapshots");
     let objects_dir = vault_root.join("objects");
-    let deadline = options
-        .max_duration
-        .map(|duration| Instant::now() + duration);
 
-    let mut snapshots = read_snapshots_with_paths(&snapshots_dir)?;
+    let mut snapshots = read_snapshots_with_paths_bounded(&snapshots_dir, deadline)?;
+    check_prune_deadline(deadline, "snapshot metadata sort")?;
     snapshots.sort_by(|(_, a), (_, b)| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
 
     // Validate every reference before planning any deletion.
@@ -705,7 +1260,8 @@ fn build_prune_plan(
         check_prune_deadline(deadline, "baseline validation")?;
         validate_sha256(&entry.sha256, "baseline entry")?;
     }
-    let grants = crate::grants::list_strict(config, project_root)?;
+    check_prune_deadline(deadline, "grant scan")?;
+    let grants = crate::grants::list_strict_bounded(config, project_root, deadline)?;
     for record in &grants {
         check_prune_deadline(deadline, "grant validation")?;
         if let Some(hash) = &record.old_sha256 {
@@ -716,7 +1272,8 @@ fn build_prune_plan(
         }
     }
 
-    let active_sessions = active_session_ids(vault_root)?;
+    check_prune_deadline(deadline, "active session scan")?;
+    let active_sessions = active_session_ids_bounded(vault_root, deadline)?;
     let newest_session_init = snapshots
         .iter()
         .find(|(_, meta)| meta.tool_name == "session_init")
@@ -735,7 +1292,7 @@ fn build_prune_plan(
     let max_snapshots = usize::try_from(options.keep_snapshots).unwrap_or(usize::MAX);
 
     let mut keep_ids: HashSet<String> = HashSet::new();
-    let mut remove_snapshot_paths = Vec::new();
+    let mut remove_snapshots: Vec<(PathBuf, String, u64)> = Vec::new();
     let mut protected_snapshots = 0usize;
     let mut kept_candidates = 0usize;
     let mut reclaimed_bytes = 0u64;
@@ -757,10 +1314,9 @@ fn build_prune_plan(
             .unwrap_or(false);
         let over_count = max_snapshots > 0 && kept_candidates >= max_snapshots;
         if too_old || over_count {
-            if let Ok(file_meta) = fs::metadata(path) {
-                reclaimed_bytes = reclaimed_bytes.saturating_add(file_meta.len());
-            }
-            remove_snapshot_paths.push(path.clone());
+            let meta_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(meta_len);
+            remove_snapshots.push((path.clone(), sanitized_session, meta_len));
         } else {
             kept_candidates += 1;
             keep_ids.insert(meta.id.clone());
@@ -830,11 +1386,124 @@ fn build_prune_plan(
     Ok(PrunePlan {
         keep_ids,
         protected_snapshots,
-        remove_snapshot_paths,
+        remove_snapshots,
         objects_to_delete,
         kept_objects,
         reclaimed_bytes,
     })
+}
+
+/// Re-read liveness state under the held vault lock immediately before any
+/// deletion. A session that became live while planning must keep its snapshots;
+/// rebuild the plan with the latest state until it is stable, or fail
+/// conservatively without deleting anything if state keeps changing.
+fn revalidate_prune_plan(
+    config: &Config,
+    project_root: &Path,
+    vault_root: &Path,
+    options: PruneOptions,
+    deadline: Option<Instant>,
+    mut plan: PrunePlan,
+) -> Result<PrunePlan> {
+    for _ in 0..8 {
+        check_prune_deadline(deadline, "prune revalidation")?;
+        let active = active_session_ids_bounded(vault_root, deadline)?;
+        if !plan
+            .remove_snapshots
+            .iter()
+            .any(|(_, sid, _)| active.contains(sid))
+        {
+            return Ok(plan);
+        }
+        plan = build_prune_plan_at(config, project_root, vault_root, options, deadline)?;
+    }
+    Err(VeriGuardError::Vault(
+        "session liveness state changed repeatedly during prune; no snapshots were deleted"
+            .to_string(),
+    ))
+}
+
+fn prune_deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// Freshness check for one already-sanitized session id. Used in the deletion
+/// loop so each snapshot costs O(1) instead of rescanning all historical
+/// sessions in the audit directory.
+fn sanitized_session_is_live(vault_root: &Path, sanitized_session: &str) -> Result<bool> {
+    let path = vault_root
+        .join("audit")
+        .join(format!("{sanitized_session}.live"));
+    reject_symlink(&path, "session liveness marker")?;
+    let meta = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to inspect session liveness marker {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    Ok(live_marker_is_fresh(&path, &meta, SystemTime::now()))
+}
+
+struct PruneDeletionOutcome {
+    removed_snapshots: usize,
+    removed_meta_bytes: u64,
+    active_skipped: usize,
+    budget_skipped: usize,
+    removed_objects: usize,
+    removed_object_bytes: u64,
+    deferred_objects: usize,
+}
+
+fn delete_prune_plan_locked(
+    vault_root: &Path,
+    plan: &PrunePlan,
+    deadline: Option<Instant>,
+) -> Result<PruneDeletionOutcome> {
+    let mut outcome = PruneDeletionOutcome {
+        removed_snapshots: 0,
+        removed_meta_bytes: 0,
+        active_skipped: 0,
+        budget_skipped: 0,
+        removed_objects: 0,
+        removed_object_bytes: 0,
+        deferred_objects: 0,
+    };
+    let mut stopped_early = false;
+    for (index, (path, sid, meta_len)) in plan.remove_snapshots.iter().enumerate() {
+        if prune_deadline_expired(deadline) {
+            outcome.budget_skipped = plan.remove_snapshots.len() - index;
+            stopped_early = true;
+            break;
+        }
+        if sanitized_session_is_live(vault_root, sid)? {
+            outcome.active_skipped = plan.remove_snapshots.len() - index;
+            stopped_early = true;
+            break;
+        }
+        fs::remove_file(path)?;
+        outcome.removed_snapshots += 1;
+        outcome.removed_meta_bytes = outcome.removed_meta_bytes.saturating_add(*meta_len);
+    }
+    if stopped_early {
+        // Defer CAS GC to the next prune so budgeted runs stay bounded and keep
+        // anything still referenced by deferred snapshots.
+        outcome.deferred_objects = plan.objects_to_delete.len();
+        return Ok(outcome);
+    }
+    for (index, (path, bytes)) in plan.objects_to_delete.iter().enumerate() {
+        if prune_deadline_expired(deadline) {
+            outcome.deferred_objects = plan.objects_to_delete.len() - index;
+            break;
+        }
+        fs::remove_file(path)?;
+        outcome.removed_objects += 1;
+        outcome.removed_object_bytes = outcome.removed_object_bytes.saturating_add(*bytes);
+    }
+    Ok(outcome)
 }
 
 /// Apply snapshot retention, then garbage-collect CAS objects that are no longer
@@ -848,27 +1517,53 @@ pub fn prune_vault(
     project_root: &Path,
     options: PruneOptions,
 ) -> Result<PruneReport> {
-    let _lock = lock_project_vault(config, project_root)?;
+    let started = Instant::now();
+    let deadline = options.max_duration.map(|duration| started + duration);
+    let _lock = if options.dry_run {
+        lock_project_vault_if_present(config, project_root)?
+    } else {
+        let lock_wait = deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(PRUNE_DEFAULT_LOCK_WAIT);
+        let Some(lock) = try_lock_project_vault_until(config, project_root, lock_wait)? else {
+            return Err(VeriGuardError::Vault(
+                "timed out waiting for the project vault lock to prune; no files were deleted"
+                    .to_string(),
+            ));
+        };
+        Some(lock)
+    };
     let vault_root = project_vault_dir(config, project_root);
-    let plan = build_prune_plan(config, project_root, &vault_root, options)?;
+    let mut plan = build_prune_plan_at(config, project_root, &vault_root, options, deadline)?;
 
-    let report = PruneReport {
+    // A dry run is strictly read-only: it reads the current liveness state
+    // without applying/removing anything. A real run re-reads state under the
+    // same lock before deleting and conservatively skips deletion if a session
+    // became active while planning.
+    if !options.dry_run {
+        plan = revalidate_prune_plan(config, project_root, &vault_root, options, deadline, plan)?;
+    }
+
+    let mut report = PruneReport {
         dry_run: options.dry_run,
         protected_snapshots: plan.protected_snapshots,
         kept_snapshots: plan.keep_ids.len(),
-        removed_snapshots: plan.remove_snapshot_paths.len(),
+        removed_snapshots: plan.remove_snapshots.len(),
         kept_objects: plan.kept_objects,
         removed_objects: plan.objects_to_delete.len(),
         reclaimed_bytes: plan.reclaimed_bytes,
     };
 
     if !options.dry_run {
-        for path in &plan.remove_snapshot_paths {
-            fs::remove_file(path)?;
-        }
-        for (path, _) in &plan.objects_to_delete {
-            fs::remove_file(path)?;
-        }
+        let outcome = delete_prune_plan_locked(&vault_root, &plan, deadline)?;
+        report.removed_snapshots = outcome.removed_snapshots;
+        report.protected_snapshots += outcome.active_skipped;
+        report.kept_snapshots += outcome.active_skipped + outcome.budget_skipped;
+        report.removed_objects = outcome.removed_objects;
+        report.kept_objects += outcome.deferred_objects;
+        report.reclaimed_bytes = outcome
+            .removed_meta_bytes
+            .saturating_add(outcome.removed_object_bytes);
     }
     Ok(report)
 }
@@ -1399,6 +2094,38 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    fn create_dir_link(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+    }
+
+    #[cfg(windows)]
+    fn create_dir_link(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt as _;
+        let link_arg = link.display().to_string().replace('\'', "''");
+        let target_arg = target.display().to_string().replace('\'', "''");
+        let script = format!(
+            "New-Item -ItemType Junction -Path '{link_arg}' -Target '{target_arg}' | Out-Null"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("spawn powershell");
+        assert!(
+            out.status.success(),
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn remove_dir_link(link: &Path) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(link);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(link);
+    }
+
     #[test]
     fn session_init_and_pre_tool_snapshot_and_restore_roundtrip() {
         let project = make_temp_dir("proj");
@@ -1613,6 +2340,7 @@ mod tests {
         let h2 = snapshot("v2\n");
         let h3 = snapshot("v3\n");
         assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), 3);
+        clear_session_live(&cfg, &project, Some("prune-session"));
 
         let objects_dir = project_vault_dir(&cfg, &project).join("objects");
         assert!(objects_dir.join(&h1).exists());
@@ -1737,6 +2465,7 @@ mod tests {
             };
             snapshot_before_edit(&cfg, &project, &payload).unwrap();
         }
+        clear_session_live(&cfg, &project, Some("dry"));
 
         // Aged orphan object: dry-run must report it but leave it untouched.
         let objects_dir = project_vault_dir(&cfg, &project).join("objects");
@@ -1783,13 +2512,16 @@ mod tests {
         cfg.general.vault_max_snapshots = 1;
 
         fs::write(project.join("train.py"), "lr = 3e-4\n").unwrap();
-        let payload = HookPayload {
-            session_id: Some("auto".to_string()),
-            hook_event_name: Some("SessionStart".to_string()),
-            ..Default::default()
-        };
-        for _ in 0..3 {
+        for idx in 0..3 {
+            let payload = HookPayload {
+                session_id: Some(format!("auto-{idx}")),
+                hook_event_name: Some("SessionStart".to_string()),
+                ..Default::default()
+            };
             init_session(&cfg, &project, &payload).unwrap();
+            if idx < 2 {
+                clear_session_live(&cfg, &project, Some(&format!("auto-{idx}")));
+            }
         }
 
         let snaps = list_snapshots(&cfg, &project).unwrap();
@@ -1824,14 +2556,9 @@ mod tests {
         init_session(&cfg, &project, &init_payload).unwrap();
         let session_init_id = list_snapshots(&cfg, &project).unwrap()[0].id.clone();
 
-        // Mark "active" as an in-progress session.
-        let audit_dir = project_vault_dir(&cfg, &project).join("audit");
-        fs::create_dir_all(&audit_dir).unwrap();
-        fs::write(
-            audit_dir.join("active.activity"),
-            "2026-01-01T00:00:00Z Edit\n",
-        )
-        .unwrap();
+        // Mark "active" with a fresh session liveness heartbeat.
+        record_session_live(&cfg, &project, Some("active")).unwrap();
+        assert!(is_session_live(&cfg, &project, Some("active")));
 
         let mut snap_ids = Vec::new();
         for (session, content) in [("active", "v2\n"), ("idle", "v3\n"), ("idle", "v4\n")] {
@@ -1843,6 +2570,9 @@ mod tests {
                 ..Default::default()
             };
             snapshot_before_edit(&cfg, &project, &payload).unwrap();
+            if session == "idle" {
+                clear_session_live(&cfg, &project, Some(session));
+            }
             let latest = list_snapshots(&cfg, &project).unwrap();
             snap_ids.push(latest[0].id.clone());
         }
@@ -1883,6 +2613,375 @@ mod tests {
 
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_ignores_pending_audit_marker_without_live_session() {
+        let project = make_temp_dir("prune_pending_only_proj");
+        let vault_base = make_temp_dir("prune_pending_only_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let snap = |content: &str| {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("pending-only".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+            list_snapshots(&cfg, &project).unwrap()[0].id.clone()
+        };
+        let old_id = snap("v1\n");
+        let new_id = snap("v2\n");
+
+        // Pending audit state only: record activity (which also touches
+        // liveness), then clear liveness to simulate Stop closing the session.
+        crate::auditor::record_session_activity(&cfg, &project, Some("pending-only"), "Edit")
+            .unwrap();
+        clear_session_live(&cfg, &project, Some("pending-only"));
+        assert!(crate::auditor::has_session_activity(
+            &cfg,
+            &project,
+            Some("pending-only")
+        ));
+        assert!(!is_session_live(&cfg, &project, Some("pending-only")));
+
+        let old_path = project_vault_dir(&cfg, &project)
+            .join("snapshots")
+            .join(format!("{old_id}.json"));
+        let mut old_meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&old_path).unwrap()).unwrap();
+        old_meta["timestamp"] = serde_json::Value::String("2000-01-01T00:00:00Z".to_string());
+        fs::write(&old_path, serde_json::to_string_pretty(&old_meta).unwrap()).unwrap();
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 0, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+        let remaining: HashSet<String> = list_snapshots(&cfg, &project)
+            .unwrap()
+            .into_iter()
+            .map(|snap| snap.id)
+            .collect();
+        assert!(remaining.contains(&new_id));
+        assert!(!remaining.contains(&old_id));
+        assert!(
+            crate::auditor::has_session_activity(&cfg, &project, Some("pending-only")),
+            "pending audit marker must remain independent from liveness retention"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_ignores_live_marker_with_expired_timestamp() {
+        let project = make_temp_dir("prune_expired_ts_proj");
+        let vault_base = make_temp_dir("prune_expired_ts_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("crashed-ts".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        record_session_live(&cfg, &project, Some("crashed-ts")).unwrap();
+        let live_path = session_live_marker_path(&cfg, &project, Some("crashed-ts"));
+        fs::write(&live_path, "2000-01-01T00:00:00Z\n").unwrap();
+        assert!(
+            !is_session_live(&cfg, &project, Some("crashed-ts")),
+            "expired embedded timestamp must invalidate liveness despite fresh mtime"
+        );
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 0, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_ignores_live_marker_with_expired_mtime() {
+        let project = make_temp_dir("prune_expired_mtime_proj");
+        let vault_base = make_temp_dir("prune_expired_mtime_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("crashed-mtime".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        record_session_live(&cfg, &project, Some("crashed-mtime")).unwrap();
+        let live_path = session_live_marker_path(&cfg, &project, Some("crashed-mtime"));
+        age_file(&live_path, SESSION_LIVENESS_TTL + Duration::from_secs(60));
+        assert!(
+            !is_session_live(&cfg, &project, Some("crashed-mtime")),
+            "stale marker mtime must expire after the liveness lease"
+        );
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 0, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_releases_ended_session_and_keeps_parallel_live_session() {
+        let project = make_temp_dir("prune_parallel_proj");
+        let vault_base = make_temp_dir("prune_parallel_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let snap = |session: &str, content: &str| {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some(session.to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+            list_snapshots(&cfg, &project).unwrap()[0].id.clone()
+        };
+        let ended_old = snap("ended-a", "v1\n");
+        let ended_new = snap("ended-a", "v2\n");
+        let live_b = snap("live-b", "v3\n");
+
+        // ended-a has an expired/cleared liveness lease but pending audit state;
+        // live-b still has a fresh liveness heartbeat.
+        crate::auditor::record_session_activity(&cfg, &project, Some("ended-a"), "Edit").unwrap();
+        clear_session_live(&cfg, &project, Some("ended-a"));
+        record_session_live(&cfg, &project, Some("live-b")).unwrap();
+        assert!(is_session_live(&cfg, &project, Some("live-b")));
+
+        let old_path = project_vault_dir(&cfg, &project)
+            .join("snapshots")
+            .join(format!("{ended_old}.json"));
+        let mut old_meta: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&old_path).unwrap()).unwrap();
+        old_meta["timestamp"] = serde_json::Value::String("2000-01-01T00:00:00Z".to_string());
+        fs::write(&old_path, serde_json::to_string_pretty(&old_meta).unwrap()).unwrap();
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.protected_snapshots, 1, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 1, "report={report:?}");
+        let remaining: HashSet<String> = list_snapshots(&cfg, &project)
+            .unwrap()
+            .into_iter()
+            .map(|snap| snap.id)
+            .collect();
+        assert!(
+            remaining.contains(&live_b),
+            "parallel live session snapshot must stay protected"
+        );
+        assert!(
+            remaining.contains(&ended_new),
+            "newest ended-session candidate should remain"
+        );
+        assert!(
+            !remaining.contains(&ended_old),
+            "oldest ended-session snapshot should be pruned"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn snapshot_before_edit_marks_session_live_before_publishing() {
+        let project = make_temp_dir("snapshot_live_proj");
+        let vault_base = make_temp_dir("snapshot_live_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("race-session".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        assert!(!is_session_live(&cfg, &project, Some("race-session")));
+        snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        assert!(
+            is_session_live(&cfg, &project, Some("race-session")),
+            "snapshot publication must refresh liveness under the same vault lock"
+        );
+        assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), 1);
+
+        // If the liveness marker cannot be written, the snapshot must not be
+        // published while holding the lock.
+        let project2 = make_temp_dir("snapshot_live_fail_proj");
+        let vault_base2 = make_temp_dir("snapshot_live_fail_vault");
+        let mut cfg2 = Config::default();
+        cfg2.general.vault_dir = vault_base2.to_string_lossy().to_string();
+        fs::write(project2.join("train.py"), "v1\n").unwrap();
+        let vault_root = project_vault_dir(&cfg2, &project2);
+        fs::create_dir_all(&vault_root).unwrap();
+        fs::write(vault_root.join("audit"), b"not a directory").unwrap();
+        assert!(
+            snapshot_before_edit(&cfg2, &project2, &payload).is_err(),
+            "marker failure must abort snapshot publication"
+        );
+        assert_eq!(
+            list_snapshots(&cfg2, &project2).unwrap().len(),
+            0,
+            "no snapshot may be published without a liveness marker in the same lock"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&project2);
+        let _ = fs::remove_dir_all(&vault_base2);
+    }
+
+    #[test]
+    fn session_state_markers_reject_linked_audit_directory() {
+        let project = make_temp_dir("linked_audit_proj");
+        let vault_base = make_temp_dir("linked_audit_vault");
+        let outside = make_temp_dir("linked_audit_outside");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault_root = project_vault_dir(&cfg, &project);
+        fs::create_dir_all(&vault_root).unwrap();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+
+        let external_live = outside.join("sess.live");
+        let external_activity = outside.join("sess.activity");
+        fs::write(&external_live, "EXTERNAL_LIVE\n").unwrap();
+        fs::write(&external_activity, "EXTERNAL_ACTIVITY\n").unwrap();
+        let audit_link = vault_root.join("audit");
+        create_dir_link(&audit_link, &outside);
+
+        assert!(
+            record_session_live(&cfg, &project, Some("sess")).is_err(),
+            "writing .live through a linked audit directory must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_live).unwrap(),
+            "EXTERNAL_LIVE\n"
+        );
+        clear_session_live(&cfg, &project, Some("sess"));
+        assert_eq!(
+            fs::read_to_string(&external_live).unwrap(),
+            "EXTERNAL_LIVE\n",
+            "clearing liveness must not delete an external file through a link"
+        );
+        assert!(!is_session_live(&cfg, &project, Some("sess")));
+
+        assert!(
+            crate::auditor::record_session_activity(&cfg, &project, Some("sess"), "Edit").is_err(),
+            "writing .activity through a linked audit directory must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_activity).unwrap(),
+            "EXTERNAL_ACTIVITY\n"
+        );
+        assert!(!crate::auditor::has_session_activity(
+            &cfg,
+            &project,
+            Some("sess")
+        ));
+        crate::auditor::clear_session_activity(&cfg, &project, Some("sess"));
+        assert_eq!(
+            fs::read_to_string(&external_activity).unwrap(),
+            "EXTERNAL_ACTIVITY\n",
+            "clearing pending activity must not delete an external file through a link"
+        );
+
+        let init_payload = HookPayload {
+            session_id: Some("sess".to_string()),
+            hook_event_name: Some("SessionStart".to_string()),
+            ..Default::default()
+        };
+        assert!(init_session(&cfg, &project, &init_payload).is_err());
+        let snap_payload = HookPayload {
+            session_id: Some("sess".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        assert!(snapshot_before_edit(&cfg, &project, &snap_payload).is_err());
+        assert_eq!(
+            fs::read_to_string(&external_live).unwrap(),
+            "EXTERNAL_LIVE\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_activity).unwrap(),
+            "EXTERNAL_ACTIVITY\n"
+        );
+
+        remove_dir_link(&audit_link);
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -1990,6 +3089,654 @@ mod tests {
             "a second exclusive vault lock must be rejected while held"
         );
 
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn record_session_activity_does_not_block_on_held_vault_lock() {
+        let project = make_temp_dir("activity_nonblock_proj");
+        let vault_base = make_temp_dir("activity_nonblock_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/train.py"), "v1\n").unwrap();
+
+        let guard = lock_project_vault(&cfg, &project).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg.clone();
+        let project_thread = project.clone();
+        let handle = std::thread::spawn(move || {
+            let result = crate::auditor::record_session_activity(
+                &cfg_thread,
+                &project_thread,
+                Some("nonblock-session"),
+                "Edit",
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(Duration::from_millis(500));
+        if result.is_err() {
+            drop(guard);
+            let _ = handle.join();
+            panic!("record_session_activity must not block on the vault lock");
+        }
+        drop(guard);
+        let result = result.unwrap();
+        assert!(result.is_ok(), "record_session_activity failed: {result:?}");
+        handle.join().unwrap();
+        assert!(
+            !is_session_live(&cfg, &project, Some("nonblock-session")),
+            "liveness refresh must be skipped while the vault lock is busy"
+        );
+        assert!(crate::auditor::has_session_activity(
+            &cfg,
+            &project,
+            Some("nonblock-session")
+        ));
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn liveness_write_rejects_symlinked_temp_file() {
+        use std::os::unix::fs::symlink;
+
+        let project = make_temp_dir("live_tmp_proj");
+        let vault_base = make_temp_dir("live_tmp_vault");
+        let outside = make_temp_dir("live_tmp_outside");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault_root = project_vault_dir(&cfg, &project);
+        let audit_dir = vault_root.join("audit");
+        fs::create_dir_all(&audit_dir).unwrap();
+        let target = outside.join("target.txt");
+        fs::write(&target, "OUTSIDE_TARGET\n").unwrap();
+        let tmp = audit_dir.join(".sess.live.tmp");
+        symlink(&target, &tmp).unwrap();
+
+        assert!(
+            record_session_live(&cfg, &project, Some("sess")).is_err(),
+            "pre-existing symlinked temp file must be rejected before writing"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "OUTSIDE_TARGET\n",
+            "writing the liveness temporary file must not follow a symlink outside the vault"
+        );
+        assert!(!audit_dir.join("sess.live").exists());
+        let _ = fs::remove_file(&tmp);
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn prune_revalidates_liveness_after_planning_and_keeps_newly_active_snapshot() {
+        let project = make_temp_dir("prune_revalidate_proj");
+        let vault_base = make_temp_dir("prune_revalidate_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("race-session".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        clear_session_live(&cfg, &project, Some("race-session"));
+        let vault_root = project_vault_dir(&cfg, &project);
+        let options = PruneOptions {
+            keep_days: 0,
+            keep_snapshots: 1,
+            dry_run: false,
+            max_duration: None,
+        };
+        let initial = build_prune_plan(&cfg, &project, &vault_root, options).unwrap();
+        assert_eq!(initial.remove_snapshots.len(), 1);
+        assert_eq!(initial.protected_snapshots, 0);
+
+        // Stop re-blocks while prune is planning and writes the single state
+        // file directly (no lock needed). Revalidation under the same lock must
+        // rebuild the plan and protect the session's snapshots.
+        record_session_live_state(&cfg, &project, Some("race-session"), true).unwrap();
+        let revalidated =
+            revalidate_prune_plan(&cfg, &project, &vault_root, options, None, initial).unwrap();
+        assert_eq!(
+            revalidated.remove_snapshots.len(),
+            0,
+            "newly active session must not be scheduled for deletion"
+        );
+        assert_eq!(revalidated.protected_snapshots, 2);
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn vault_prune_dry_run_is_read_only_for_liveness_state() {
+        let project = make_temp_dir("prune_dry_readonly_proj");
+        let vault_base = make_temp_dir("prune_dry_readonly_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("dry-session".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        record_session_live_state(&cfg, &project, Some("dry-session"), true).unwrap();
+        let live_path = session_live_marker_path(&cfg, &project, Some("dry-session"));
+        let live_before = fs::read(&live_path).unwrap();
+        let audit_dir = project_vault_dir(&cfg, &project).join("audit");
+        // Keep a legacy pending marker around: dry-run must neither apply it
+        // nor delete it.
+        let legacy_pending = audit_dir.join("dry-session.live.pending");
+        fs::write(&legacy_pending, "close\n").unwrap();
+        let snapshots_before = list_snapshots(&cfg, &project).unwrap().len();
+        let lock_path = project_vault_dir(&cfg, &project).join(".lock");
+        let _ = fs::remove_file(&lock_path);
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: true,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert!(report.dry_run);
+        assert_eq!(
+            fs::read(&live_path).unwrap(),
+            live_before,
+            "dry-run must not modify the liveness state file"
+        );
+        assert_eq!(
+            fs::read_to_string(&legacy_pending).unwrap(),
+            "close\n",
+            "dry-run must not apply or delete pending markers"
+        );
+        assert_eq!(
+            list_snapshots(&cfg, &project).unwrap().len(),
+            snapshots_before,
+            "dry-run must not delete snapshots"
+        );
+        assert!(
+            !lock_path.exists(),
+            "dry-run must not create a vault lock file when none exists"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn liveness_state_with_old_event_timestamp_expires_despite_fresh_mtime() {
+        let project = make_temp_dir("live_event_ts_proj");
+        let vault_base = make_temp_dir("live_event_ts_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        // Simulates a delayed state update: the file is written now (fresh
+        // mtime) but carries the originating event timestamp older than TTL.
+        write_session_liveness_state_at(
+            &cfg,
+            &project,
+            Some("delayed-session"),
+            true,
+            Utc::now() - chrono::Duration::seconds(SESSION_LIVENESS_TTL_SECS as i64 + 60),
+        )
+        .unwrap();
+        assert!(
+            !is_session_live(&cfg, &project, Some("delayed-session")),
+            "event timestamp must expire delayed liveness despite fresh mtime"
+        );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn concurrent_liveness_state_writes_keep_single_marker_alive() {
+        let project = make_temp_dir("live_concurrent_proj");
+        let vault_base = make_temp_dir("live_concurrent_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let successes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let cfg = cfg.clone();
+            let project = project.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            let successes = std::sync::Arc::clone(&successes);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..20 {
+                    if record_session_live_state(&cfg, &project, Some("concurrent"), true).is_ok() {
+                        successes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
+        assert!(
+            successes.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "at least one concurrent liveness state write must succeed"
+        );
+        assert!(
+            is_session_live(&cfg, &project, Some("concurrent")),
+            "interleaved writers must leave a fresh published liveness state"
+        );
+        let live_path = session_live_marker_path(&cfg, &project, Some("concurrent"));
+        let content = fs::read_to_string(&live_path).expect("read live marker");
+        let first = content
+            .split_whitespace()
+            .next()
+            .expect("live marker timestamp");
+        assert!(
+            DateTime::parse_from_rfc3339(first).is_ok(),
+            "published marker must remain intact: {content:?}"
+        );
+        let audit_dir = project_vault_dir(&cfg, &project).join("audit");
+        let leftovers: Vec<String> = fs::read_dir(&audit_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "successful writers must not leave temp files: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_deletion_loop_stops_when_budget_expired() {
+        let project = make_temp_dir("prune_delete_budget_proj");
+        let vault_base = make_temp_dir("prune_delete_budget_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("budget-session".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        clear_session_live(&cfg, &project, Some("budget-session"));
+        let vault_root = project_vault_dir(&cfg, &project);
+        let options = PruneOptions {
+            keep_days: 0,
+            keep_snapshots: 1,
+            dry_run: false,
+            max_duration: None,
+        };
+        let objects_dir = vault_root.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let aged_object = objects_dir.join("a".repeat(64));
+        fs::write(&aged_object, b"unreferenced aged").unwrap();
+        age_file(&aged_object, Duration::from_secs(7200));
+        let plan = build_prune_plan(&cfg, &project, &vault_root, options).unwrap();
+        assert_eq!(plan.remove_snapshots.len(), 1);
+        assert_eq!(plan.objects_to_delete.len(), 1);
+        let expired = Some(Instant::now() - Duration::from_secs(1));
+        let outcome = delete_prune_plan_locked(&vault_root, &plan, expired).unwrap();
+        assert_eq!(outcome.removed_snapshots, 0);
+        assert_eq!(outcome.active_skipped, 0);
+        assert_eq!(outcome.budget_skipped, 1);
+        assert_eq!(outcome.removed_objects, 0);
+        assert_eq!(
+            outcome.deferred_objects, 1,
+            "skipped CAS GC objects must be reported as kept"
+        );
+        assert_eq!(
+            list_snapshots(&cfg, &project).unwrap().len(),
+            2,
+            "expired deletion budget must stop before deleting snapshots"
+        );
+
+        let report = prune_vault(&cfg, &project, options).unwrap();
+        assert_eq!(report.removed_snapshots, 1);
+        assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_lock_wait_respects_time_budget() {
+        let project = make_temp_dir("prune_lock_budget_proj");
+        let vault_base = make_temp_dir("prune_lock_budget_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("lock-budget".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        let before = list_snapshots(&cfg, &project).unwrap().len();
+        let guard = lock_project_vault(&cfg, &project).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg.clone();
+        let project_thread = project.clone();
+        let handle = std::thread::spawn(move || {
+            let result = prune_vault(
+                &cfg_thread,
+                &project_thread,
+                PruneOptions {
+                    keep_days: 0,
+                    keep_snapshots: 0,
+                    dry_run: false,
+                    max_duration: Some(Duration::from_millis(150)),
+                },
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            drop(guard);
+            let _ = handle.join();
+            panic!("prune must bound its lock wait by the remaining time budget");
+        }
+        let result = result.unwrap();
+        assert!(result.is_err(), "lock timeout must abort prune safely");
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(
+            list_snapshots(&cfg, &project).unwrap().len(),
+            before,
+            "timed-out prune must not delete snapshots"
+        );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn build_prune_plan_checks_deadline_before_reading_snapshot_directory() {
+        let project = make_temp_dir("prune_plan_deadline_proj");
+        let vault_base = make_temp_dir("prune_plan_deadline_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault_root = project_vault_dir(&cfg, &project);
+        let snapshots_dir = vault_root.join("snapshots");
+        fs::create_dir_all(&snapshots_dir).unwrap();
+        fs::write(snapshots_dir.join("corrupt.json"), b"not json").unwrap();
+        let options = PruneOptions {
+            keep_days: 0,
+            keep_snapshots: 0,
+            dry_run: false,
+            max_duration: None,
+        };
+        let expired = Some(Instant::now() - Duration::from_secs(1));
+        let err = build_prune_plan_at(&cfg, &project, &vault_root, options, expired)
+            .expect_err("expired planning deadline must abort before scanning snapshots");
+        assert!(
+            format!("{err}").contains("time budget"),
+            "expected time-budget error, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn atomic_liveness_publish_succeeds_while_target_is_open_for_read() {
+        let project = make_temp_dir("live_open_target_proj");
+        let vault_base = make_temp_dir("live_open_target_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        record_session_live_state(&cfg, &project, Some("open-session"), true).unwrap();
+        let live_path = session_live_marker_path(&cfg, &project, Some("open-session"));
+        let handle = fs::File::open(&live_path).expect("open live state for reading");
+        assert!(
+            clear_session_live(&cfg, &project, Some("open-session")),
+            "publishing a new liveness state must tolerate an open read handle"
+        );
+        drop(handle);
+        assert!(!is_session_live(&cfg, &project, Some("open-session")));
+        let content = fs::read_to_string(&live_path).unwrap();
+        assert!(content.contains("closed"), "content={content:?}");
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_atomic_replace_preserves_existing_target() {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *mut c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: *mut c_void,
+            ) -> *mut c_void;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        let project = make_temp_dir("replace_fail_proj");
+        let target = project.join("target.txt");
+        fs::write(&target, "OLD_CONTENT\n").unwrap();
+
+        // Pause the writer after its unique temp file is complete, hold that
+        // temp open without delete sharing, then let replacement fail. An old
+        // remove-then-retry fallback would delete the destination before the
+        // second rename fails; fixed atomic replacement must keep the old file.
+        TEST_REPLACE_HOLD_PATH
+            .lock()
+            .unwrap()
+            .replace(target.clone());
+        TEST_REPLACE_HOLD_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_REPLACE_HOLD_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let target_thread = target.clone();
+        let writer =
+            std::thread::spawn(move || write_file_atomic(&target_thread, b"NEW_CONTENT\n"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !TEST_REPLACE_HOLD_REACHED.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "writer did not reach replacement pause point"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let temp_path = fs::read_dir(&project)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".vg-") && name.ends_with(".tmp"))
+            })
+            .expect("writer temp file must exist");
+        let wide: Vec<u16> = temp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000, // GENERIC_READ
+                0x0000_0001, // FILE_SHARE_READ only (deny delete/rename)
+                std::ptr::null_mut(),
+                3, // OPEN_EXISTING
+                0x80,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            handle,
+            (-1isize) as *mut c_void,
+            "CreateFileW on temp failed: {}",
+            std::io::Error::last_os_error()
+        );
+        TEST_REPLACE_HOLD_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = writer.join().unwrap();
+        unsafe {
+            CloseHandle(handle);
+        }
+        TEST_REPLACE_HOLD_PATH.lock().unwrap().take();
+        TEST_REPLACE_HOLD_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_REPLACE_HOLD_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            result.is_err(),
+            "replacement must fail while temp is held open"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "OLD_CONTENT\n",
+            "failed replacement must leave the existing target intact"
+        );
+        let _ = fs::remove_dir_all(&project);
+    }
+
+    fn write_original_grant_journal(config: &Config, project: &Path, hash: &str) {
+        let grants_dir = project_vault_dir(config, project).join("grants");
+        fs::create_dir_all(&grants_dir).unwrap();
+        let original = crate::grants::GrantRecord {
+            request_id: "0123456789abcdef".to_string(),
+            rel_path: "tests/golden.json".to_string(),
+            path: "C:/workspace/tests/golden.json".to_string(),
+            rule: "tests/**".to_string(),
+            tier: "locked".to_string(),
+            tool: "Edit".to_string(),
+            old_sha256: Some(hash.to_string()),
+            state: crate::grants::GrantState::Approved,
+            ..Default::default()
+        };
+        let journal = serde_json::json!({
+            "entries": [{
+                "request_id": original.request_id,
+                "original_json": serde_json::to_string_pretty(&original).unwrap(),
+                "consumed_json": "{}"
+            }]
+        });
+        fs::write(
+            grants_dir.join(".consume-transaction"),
+            serde_json::to_string_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prune_aborts_before_deletion_when_grant_journal_is_corrupt() {
+        let project = make_temp_dir("prune_bad_journal_proj");
+        let vault_base = make_temp_dir("prune_bad_journal_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("bad-journal".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        let grants_dir = project_vault_dir(&cfg, &project).join("grants");
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::write(grants_dir.join(".consume-transaction"), b"not json").unwrap();
+        let before = list_snapshots(&cfg, &project).unwrap().len();
+        let err = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .expect_err("corrupt transaction journal must abort prune");
+        assert!(
+            format!("{err}").contains("journal"),
+            "expected journal error, got {err:?}"
+        );
+        assert_eq!(
+            list_snapshots(&cfg, &project).unwrap().len(),
+            before,
+            "prune must delete nothing when references cannot be confirmed"
+        );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_keeps_object_referenced_only_by_journal_original_grant() {
+        let project = make_temp_dir("prune_journal_ref_proj");
+        let vault_base = make_temp_dir("prune_journal_ref_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 100;
+        let vault_root = project_vault_dir(&cfg, &project);
+        let objects_dir = vault_root.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let hash = sha256_hex(b"grant-referenced content");
+        let object_path = objects_dir.join(&hash);
+        fs::write(&object_path, b"grant-referenced content").unwrap();
+        age_file(&object_path, Duration::from_secs(7200));
+        // Only the journal holds the original approved grant (the official
+        // grant file is missing after an interrupted transaction).
+        write_original_grant_journal(&cfg, &project, &hash);
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 100,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            object_path.exists(),
+            "CAS object referenced only by journal original grant must be kept"
+        );
+        assert_eq!(report.removed_objects, 0, "report={report:?}");
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
     }

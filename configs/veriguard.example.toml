@@ -1,14 +1,23 @@
 # VeriGuard v0.0.4 Policy Configuration Template
 # Copy this file to `veriguard.toml` in your project root and customize as needed.
 #
+# PROJECT ACTIVATION:
+# Hooks are inert unless this veriguard.toml (or an explicit --config) is found.
+# Enable global protection for projects without a config with --global-protection
+# or VERIGUARD_GLOBAL_PROTECTION=1 (DSH: requireProjectConfig: false). A corrupt
+# config, or a previously initialized project whose veriguard.toml went missing
+# (existing activity markers detected), fails closed with exit code 2.
+#
 # CRITICAL INVARIANT:
 # VeriGuard runs fail-closed by default (`fail_closed = true`). Any policy violation,
-# malformed config, invalid hook payload, or auditor failure exits with code 2
-# (deterministic block in Claude Code and OpenAI Codex CLI).
+# malformed config, invalid hook payload, or local/core integrity failure exits with
+# code 2 (deterministic block in Claude Code and OpenAI Codex CLI). Optional external
+# cross-model provider/network/timeout failures are non-blocking WARN (exit 0).
 
 [general]
 # Fail-closed mode: when true, any internal error, panic, corrupt JSON/TOML, or
-# auditor timeout exits with code 2 (Block) instead of 1 (Fail-Open).
+# local audit-input/state failure exits with code 2 (Block) instead of 1 (Fail-Open).
+# Optional cross-model provider failures remain non-blocking WARN.
 fail_closed = true
 
 # Send best-effort OS desktop notifications on security blocks and audit failures.
@@ -29,23 +38,29 @@ vault_dir = "~/.local/share/veriguard/vault"
 
 # Vault retention (applied automatically by `session-init`, and on demand via
 # `veriguard vault prune`). 0 disables that dimension. The newest session-init
-# baseline and in-progress-session snapshots are always protected; retention then
-# applies to the remaining snapshots. Every snapshot/baseline/grant reference is
-# validated before deletion, and CAS objects are collected only when unreferenced.
+# baseline and snapshots of live sessions (fresh `audit/<session>.live` heartbeat
+# written under the vault lock, cleared only when Stop is allowed to end the turn,
+# and expiring after 24h) are protected; pending-audit `.activity` markers do not
+# protect snapshots. Retention then applies to the remaining
+# snapshots. Every snapshot/baseline/grant reference is validated before deletion,
+# and CAS objects are collected only when unreferenced.
 vault_retention_days = 30
 vault_max_snapshots = 500
 
 [immutable]
 # Glob patterns for read-only / protected assets.
 # Direct edits (Edit/Write/MultiEdit/apply_patch) AND indirect shell writes targeting
-# any matching path are deterministically blocked with exit code 2.
+# any matching path are deterministically blocked with exit code 2. Codex apply_patch
+# events carry the patch in tool_input.command; relative patch paths resolve against
+# the event cwd, and missing/invalid patch change data fails closed.
 #
 # GENERIC DEFAULT: this list starts EMPTY. Unlisted paths fall back to
 # [protection].default_tier (default "none" — no blocking, but the pre-edit
 # vault snapshot is still taken so every change stays recoverable).
 #
-# Research project? Enable research protection with one command — it writes
-# explicit [[protection.rules]] (visible below, easy to retune per path):
+# Research project? Enable research protection and research ML lint with one
+# command — it writes explicit [[protection.rules]] (visible below, easy to
+# retune per path) and enables [ml_linter]:
 #   veriguard scan --preset ml-research
 # or list the paths here explicitly:
 # paths = [
@@ -129,7 +144,8 @@ max_self_grants_per_window = 0
 #default_tier = "none"
 
 # Research protection is opt-in: run `veriguard scan --preset ml-research` to
-# write these rules explicitly into your veriguard.toml (visible, tunable).
+# write these rules and enable the research ML linter explicitly into your
+# veriguard.toml (visible, tunable). External model review stays explicit.
 # [[protection.rules]]
 # paths = ["RESEARCH_CONTRACT.md", "golden/**"]
 # tier = "locked"
@@ -171,6 +187,23 @@ block_inline_interpreters_on_immutable = true
 # `mkfs.ext4`). A token ending in `/` matches an absolute-path prefix, so
 # `rm -rf /` still covers `rm -rf /home/x`. Quoted text such as a commit message
 # (`git commit -m "why chmod 777 is bad"`) is one token and is not blocked.
+# PowerShell tool events (Claude Code on Windows: tool_name PowerShell with
+# tool_input.command, matcher Bash|PowerShell) use the same fail-closed rules:
+# only simple provably read-only cmdlets/aliases are allowed as read-only;
+# write cmdlets/redirections are resolved to paths and checked here (including
+# Rename-Item destinations, tracked Set-Location/Push-Location cwd changes, and
+# snapshot/grant finalization; directory targets checked against descendant rules).
+# Wildcard/array write targets are rejected and Unicode parameter dashes are
+# normalized to ASCII '-'. Call operators (&/.), string subexpressions ($(...)),
+# instance method calls, nested shell invocations (pwsh/powershell/cmd/bash/sh
+# -Command/-c//c, including full / and \\ paths, case variants, .exe/.cmd
+# basenames, and unrecognized executables with shell-like flags), drive-relative
+# paths (D:eval/...), dynamic targets, unparseable input, .NET method calls,
+# Invoke-Expression, and relative writes after conditional/block Set-Location
+# changes fail closed. Directory overlap checks follow platform glob semantics
+# (case-insensitive on Windows/macOS, case-sensitive on Linux). Dangerous Git
+# operations and blocked_commands below apply to both Bash and PowerShell;
+# unknown commands are treated as possible write activity.
 # Unresolvable shell expansions in path-mutating commands fail closed regardless
 # of this list.
 blocked_commands = [
@@ -180,8 +213,12 @@ blocked_commands = [
 ]
 
 [ml_linter]
-# Enable tree-sitter Python AST auditing on PostToolUse for edited `.py` files.
-enabled = true
+# Python ML anti-sabotage lint is OPTIONAL and OFF by default for new/generic
+# projects. Existing configs that explicitly set enabled = true keep working.
+# `veriguard scan --preset ml-research` enables this linter while preserving
+# explicit detector settings below. Warnings are non-blocking (exit 0, edit
+# remains applied).
+enabled = false
 
 # Detect covert gradient detachment (`x.detach()`, `.detach().cpu()`, `with torch.no_grad():` in train loops).
 detect_silent_detach = true
@@ -210,16 +247,49 @@ detect_vram_offload_cheating = true
 detect_benchmark_gaming = true
 
 [cross_auditor]
-# Enable independent cross-model intent auditing on the `Stop` hook.
-# Disabled by default to avoid unexpected API costs (opt-in).
-# When enabled, auditing only triggers if the agent actually edited code or ran commands in the turn;
-# plain Q&A or read-only turns are allowed immediately without calling the judge API.
-# The audit input includes tracked working-tree changes, untracked new files (names plus
-# bounded content), the contract, ML findings, and the final summary. A configured
-# `api_key_file` inside the project is excluded from untracked input; keep key files
-# outside the project anyway. Git/metadata failures fail closed (exit 2), never as an
-# empty diff.
+# Explicit opt-in for automatic cross-model intent auditing on the `Stop` hook
+# (disabled by default to avoid unexpected API costs). Manual review is always
+# available explicitly: `veriguard audit-intent --manual < stop.json`.
+# Automatic review triggers only on relevant changes (tracked/untracked deltas or
+# persisted ML findings); plain Q&A, read-only shell turns, clean trees, and
+# contract-only turns do not call the judge. Unchanged prompt content is cached
+# per session (`audit/<session>.review`) and is not resent. Concurrent identical
+# Stops share one atomic `.review-lock` in-flight claim with a bounded wait
+# (timeout_secs + 2 s; wait timeout is fail-closed per general.fail_closed).
+# VeriGuard-managed state (`vault_dir`, project-local `.vault`, configured
+# `session_log_dir`) is excluded from audit input so marker/cache writes do not
+# change the fingerprint. Claude/Codex `stop_hook_active` and Antigravity
+# `continuation_active` re-entries allow Stop without another judge call. Each
+# audit makes at most 3 HTTP attempts within timeout_secs (1..=600).
+# Destination: endpoint_override or VERIGUARD_AUDITOR_ENDPOINT when set; otherwise
+# Google generativelanguage.googleapis.com / OpenAI api.openai.com /
+# Anthropic api.anthropic.com. `openai_compatible` requires endpoint_override.
+# The minimal default audit input is: contract_file, final summary, tracked git diff
+# (excluding VeriGuard vault/session state and api_key_file), ML findings, and modified
+# tracked Markdown. Task instructions and untracked file contents are excluded unless
+# explicitly enabled below. Configured api_key_file and secret-like paths
+# (.env* incl. .envrc, credentials*, secret*, id_rsa*, *.key/*.pem, and secrets/,
+# .ssh/, .aws/, .gnupg/, .kube/ directories) are excluded from tracked, staged, and
+# untracked input; rename/copy groups with either endpoint excluded are dropped
+# whole (-M -C --find-copies-harder), using original Git path casing, and the
+# same exclusion set covers the modified-Markdown collector, contract reader, and ML findings
+# (matching findings/snippets are omitted with only a count notice). Path rules cannot
+# detect sensitive content after a large modification/move below Git's similarity
+# threshold; keep external review disabled or avoid storing secrets in the working
+# tree. Symlinks are never followed; the configured contract file is canonicalized
+# under the project root and re-checked against sensitive/managed/key exclusions
+# (unsafe traversal fails closed). Disabled means no outbound request.
+# Provider/network/timeout/key/verdict failures are a non-blocking WARN (exit 0);
+# local git/metadata failures remain fail-closed (exit 2).
 enabled = false
+
+# Include the latest human task prompt (payload.prompt) in the review request.
+# Default false: keeps task instructions out of external egress unless opted in.
+include_task_prompt = false
+
+# Inline untracked file contents in the review request. Default false: only
+# names/kinds/sizes are listed; secret-like untracked files are always excluded.
+include_untracked_content = false
 
 # Path to the Research Integrity Contract (relative to project root).
 contract_file = "RESEARCH_CONTRACT.md"
@@ -240,5 +310,6 @@ api_key_env = "VERIGUARD_JUDGE_KEY"
 # Optional custom HTTP endpoint (useful for local vLLM / OpenAI-compatible gateways or testing).
 # endpoint_override = "http://127.0.0.1:8000/v1/chat/completions"
 
-# HTTP request timeout in seconds before triggering fail-closed block.
+# HTTP request timeout in seconds before treating the optional review as unavailable
+# (non-blocking WARN; core policy remains fail-closed).
 timeout_secs = 30

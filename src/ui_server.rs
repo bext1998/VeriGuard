@@ -297,6 +297,8 @@ impl UiServer {
             "config": config,
             "defaults": Config::default(),
             "key_status": key_status,
+            "auditor_destination": auditor::effective_endpoint(&config),
+            "auditor_env_endpoint_override": auditor::env_endpoint_override(),
             "recommended_key_file": recommended_key_file_path(),
             "binary_path": binary_path,
             "contract": {
@@ -889,6 +891,24 @@ mod tests {
             .timeout_per_write(Some(Duration::from_secs(10)))
             .build();
         ureq::Agent::new_with_config(config)
+    }
+
+    #[test]
+    fn ui_assets_use_backend_auditor_destination() {
+        assert!(
+            APP_JS.contains("applyConfigToForm(data.config, data.auditor_destination)"),
+            "the UI must display the backend-provided effective auditor destination"
+        );
+        assert!(
+            APP_JS.contains("function applyConfigToForm(cfg, backendDestination = null)"),
+            "applyConfigToForm must accept the backend destination override"
+        );
+        assert!(
+            APP_JS.contains("state.auditorEnvEndpointOverride")
+                && APP_JS.contains("state.auditorDestinationOverride"),
+            "form interactions must preserve the backend/env effective destination"
+        );
+        assert!(INDEX_HTML.contains("id=\"auditor-destination\""));
     }
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {

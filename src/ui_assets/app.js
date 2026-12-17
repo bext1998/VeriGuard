@@ -514,6 +514,37 @@
     return checked ? checked.value : 'google';
   }
 
+  function computeAuditorDestinationFromForm() {
+    const endpoint = $('auditor-endpoint').value.trim();
+    const model = $('auditor-model').value.trim() || '<model>';
+    if (endpoint) return endpoint;
+    switch (selectedProvider()) {
+      case 'openai':
+        return 'https://api.openai.com/v1/chat/completions';
+      case 'anthropic':
+        return 'https://api.anthropic.com/v1/messages';
+      case 'openai_compatible':
+        return '(missing endpoint_override)';
+      case 'google':
+      default:
+        return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    }
+  }
+
+  function updateAuditorDestination() {
+    const target = $('auditor-destination');
+    if (!target) return;
+    if (state.auditorEnvEndpointOverride) {
+      target.textContent = state.auditorEnvEndpointOverride;
+      return;
+    }
+    if (state.auditorDestinationOverride) {
+      target.textContent = state.auditorDestinationOverride;
+      return;
+    }
+    target.textContent = computeAuditorDestinationFromForm();
+  }
+
   function updateEndpointRequirement() {
     const enabled = $('auditor-enabled').checked;
     for (const id of [
@@ -532,6 +563,7 @@
     const isCompat = selectedProvider() === 'openai_compatible' && enabled;
     endpoint.required = isCompat;
     syncAria(endpoint);
+    updateAuditorDestination();
   }
 
   function collectConfigFromForm() {
@@ -616,11 +648,13 @@
         api_key_file: keyFileRaw === '' ? null : keyFileRaw,
         endpoint_override: endpointRaw === '' ? null : endpointRaw,
         timeout_secs: timeoutParsed,
+        include_task_prompt: $('auditor-include-task-prompt').checked,
+        include_untracked_content: $('auditor-include-untracked-content').checked,
       },
     };
   }
 
-  function applyConfigToForm(cfg) {
+  function applyConfigToForm(cfg, backendDestination = null) {
     $('general-fail-closed').checked = Boolean(cfg.general.fail_closed);
     $('general-desktop-alert').checked = Boolean(cfg.general.desktop_alert);
     $('general-vault-dir').value = cfg.general.vault_dir || '';
@@ -664,6 +698,12 @@
     $('auditor-contract-file').value = cfg.cross_auditor.contract_file || 'RESEARCH_CONTRACT.md';
     $('auditor-key-file').value = cfg.cross_auditor.api_key_file || '';
     $('auditor-key-env').value = cfg.cross_auditor.api_key_env || 'VERIGUARD_JUDGE_KEY';
+    $('auditor-include-task-prompt').checked = Boolean(
+      cfg.cross_auditor.include_task_prompt
+    );
+    $('auditor-include-untracked-content').checked = Boolean(
+      cfg.cross_auditor.include_untracked_content
+    );
 
     const protection = cfg.protection || {};
     $('protection-locked-grant-mode').value = protection.locked_grant_mode || 'allowed';
@@ -672,7 +712,18 @@
     $('protection-rules-json').value = JSON.stringify(protection.rules || [], null, 2);
     $('protection-delegated-json').value = JSON.stringify(protection.delegated || [], null, 2);
 
+    state.auditorDestinationOverride = null;
+    if (backendDestination && backendDestination !== computeAuditorDestinationFromForm()) {
+      state.auditorDestinationOverride = backendDestination;
+    }
     updateEndpointRequirement();
+    if (backendDestination) {
+      const target = $('auditor-destination');
+      if (target) {
+        target.textContent =
+          state.auditorEnvEndpointOverride || state.auditorDestinationOverride || backendDestination;
+      }
+    }
   }
 
   function parseProtectionJson(id, label) {
@@ -1044,6 +1095,7 @@
       $('project-meta').textContent = `專案：${data.project_root} ｜ 設定檔：${data.config_path}`;
       const pill = $('config-status-pill');
       state.currentConfig = data.config;
+      state.auditorEnvEndpointOverride = data.auditor_env_endpoint_override || '';
       if (data.config_exists) {
         pill.className = 'pill pill-ok';
         pill.textContent = '已載入 veriguard.toml';
@@ -1052,7 +1104,7 @@
         pill.textContent = '尚未建立 veriguard.toml（使用預設值）';
       }
 
-      applyConfigToForm(data.config);
+      applyConfigToForm(data.config, data.auditor_destination);
       renderKeyStatus(data.key_status);
       renderSnippets(data);
       renderVault(
@@ -1175,10 +1227,15 @@
 
   // Form dirty tracking & provider change
   const configForm = $('config-form');
-  configForm.addEventListener('input', () => setDirty(true));
+  configForm.addEventListener('input', () => {
+    updateAuditorDestination();
+    setDirty(true);
+  });
   configForm.addEventListener('change', (e) => {
     if (e.target.name === 'provider' || e.target.id === 'auditor-enabled') {
       updateEndpointRequirement();
+    } else {
+      updateAuditorDestination();
     }
     setDirty(true);
   });

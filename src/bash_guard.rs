@@ -376,6 +376,7 @@ fn decide_path(
         tool: ctx.tool,
         session_id: ctx.session_id,
         raw_path: effective,
+        resolved_path: None,
         header,
         advice,
     };
@@ -440,13 +441,24 @@ fn check_file_redirect(
 
 /// Whether the command is provably read-only, so protected path references in
 /// its arguments are allowed (e.g. `cat eval/metrics.py`, `grep AGENTS.md`).
+/// Tools with output-file flags/operands must prove no write flag is present,
+/// including attached short arguments such as GNU `sort -oOUTPUT`.
 fn is_read_only_command(cmd: &str, args: &[String]) -> bool {
     if READ_ONLY_COMMANDS.contains(&cmd) {
-        // `sort -o <file>` writes; require no output-file flags.
-        if cmd == "sort"
-            && args
-                .iter()
-                .any(|a| a == "-o" || a == "--output" || a.starts_with("--output="))
+        if cmd == "sort" && !sort_args_are_read_only(args) {
+            return false;
+        }
+        if cmd == "tree" && tree_args_write_output(args) {
+            return false;
+        }
+        if cmd == "uniq" && !uniq_args_are_read_only(args) {
+            return false;
+        }
+        if cmd == "diff" && args.iter().any(|a| is_output_option(a)) {
+            return false;
+        }
+        if matches!(cmd, "rg" | "ripgrep" | "ag" | "ack")
+            && args.iter().any(|a| a == "--pre" || a.starts_with("--pre="))
         {
             return false;
         }
@@ -466,6 +478,109 @@ fn is_read_only_command(cmd: &str, args: &[String]) -> bool {
             .unwrap_or(false);
     }
     false
+}
+
+fn is_output_option(arg: &str) -> bool {
+    arg == "--output"
+        || arg.starts_with("--output=")
+        // GNU getopt_long accepts unambiguous abbreviations such as `--out=`.
+        || arg.starts_with("--out=")
+}
+
+/// GNU sort writes to a file with `-o FILE`, attached `-oFILE`, bundled short
+/// flags containing `o`, or `--output[=FILE]`. Anything that looks like an
+/// output flag or an option that executes a program is not provably read-only.
+fn sort_args_are_read_only(args: &[String]) -> bool {
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if !options || !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if arg.starts_with("--") {
+            let name = arg.split('=').next().unwrap_or(arg);
+            if is_output_option(arg) || name.starts_with("--out") || name == "--compress-program" {
+                return false;
+            }
+            continue;
+        }
+        // Short-option cluster, e.g. `-uoFILE` can carry output attached to o.
+        if arg[1..].contains('o') {
+            return false;
+        }
+    }
+    true
+}
+
+fn tree_args_write_output(args: &[String]) -> bool {
+    let mut options = true;
+    for arg in args {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if !options || !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if arg.starts_with("--") {
+            if arg == "--output" || arg.starts_with("--output=") || arg.starts_with("--out=") {
+                return true;
+            }
+            continue;
+        }
+        if arg[1..].contains('o') {
+            return true;
+        }
+    }
+    false
+}
+
+/// GNU uniq accepts `[INPUT [OUTPUT]]`; more than one positional operand writes
+/// the second one. Options taking a value (`-f/-s/-w` and long equivalents) are
+/// skipped so their values are not miscounted as operands.
+fn uniq_args_are_read_only(args: &[String]) -> bool {
+    let mut positional = 0usize;
+    let mut options = true;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if options && arg == "--" {
+            options = false;
+            i += 1;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            if arg.starts_with("--") {
+                let name = arg.split('=').next().unwrap_or(arg);
+                if matches!(name, "--skip-fields" | "--skip-chars" | "--check-chars")
+                    && !arg.contains('=')
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let cluster = &arg[1..];
+            // Short options f/s/w consume an argument (attached or next token).
+            let takes_next = cluster
+                .chars()
+                .last()
+                .map(|c| matches!(c, 'f' | 's' | 'w'))
+                .unwrap_or(false);
+            i += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        positional += 1;
+        if positional > 1 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn check_command_node(
@@ -523,6 +638,1961 @@ fn check_command_node(
         depth,
         0,
     )
+}
+
+/// Whether a shell command is *provably* read-only at the top level: every
+/// resolved command must be on the read-only allowlist with non-mutating
+/// flags, with no output redirection, heredoc, or unknown/dynamic command.
+/// Used only to avoid recording audit activity for read-only shell turns; an
+/// unparseable/unknown command conservatively returns false (auditable).
+pub fn command_is_provably_read_only(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(trimmed, None) else {
+        return false;
+    };
+    if tree.root_node().has_error() {
+        return false;
+    }
+    let mut env: HashMap<String, String> = HashMap::new();
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            env.insert("HOME".to_string(), home);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            env.insert("USERPROFILE".to_string(), profile);
+        }
+    }
+    node_is_provably_read_only(tree.root_node(), trimmed.as_bytes(), &mut env)
+}
+
+fn node_is_provably_read_only(node: Node, src: &[u8], env: &mut HashMap<String, String>) -> bool {
+    match node.kind() {
+        "heredoc_redirect" => return false,
+        "file_redirect" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                let text = child.utf8_text(src).unwrap_or("");
+                if matches!(text, ">" | ">>" | "&>" | ">|" | "&>>" | "<>") {
+                    return false;
+                }
+            }
+        }
+        "command" => {
+            let mut words: Vec<String> = Vec::new();
+            let mut dynamic: Vec<bool> = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                match child.kind() {
+                    "variable_assignment" => record_variable_assignment(child, src, env),
+                    "file_redirect" | "heredoc_redirect" => {}
+                    _ => {
+                        if child.is_named() {
+                            words.push(resolve_node_text(child, src, env));
+                            dynamic.push(node_has_dynamic_semantics(child, src, env));
+                        }
+                    }
+                }
+            }
+            if !words.is_empty() {
+                let wrapped = find_wrapped_command(&words);
+                if wrapped.error.is_some() || wrapped.env_split_string {
+                    return false;
+                }
+                if !wrapped.query_only && wrapped.index < words.len() {
+                    if dynamic.get(wrapped.index).copied().unwrap_or(false) {
+                        return false;
+                    }
+                    let cmd = command_basename(&words[wrapped.index]);
+                    let args = &words[wrapped.index + 1..];
+                    if !is_read_only_command(&cmd, args) {
+                        return false;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !node_is_provably_read_only(child, src, env) {
+            return false;
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Windows PowerShell tool semantics (conservative, fail-closed analysis)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PsToken {
+    Word {
+        text: String,
+        dynamic: bool,
+        quoted: bool,
+    },
+    Op(String),
+}
+
+impl PsToken {
+    fn is_op(&self, expected: &str) -> bool {
+        matches!(self, PsToken::Op(op) if op == expected)
+    }
+
+    fn word(&self) -> Option<(&str, bool, bool)> {
+        match self {
+            PsToken::Word {
+                text,
+                dynamic,
+                quoted,
+            } => Some((text.as_str(), *dynamic, *quoted)),
+            PsToken::Op(_) => None,
+        }
+    }
+}
+
+fn ps_flush_word(
+    tokens: &mut Vec<PsToken>,
+    word: &mut String,
+    dynamic: &mut bool,
+    quoted: &mut bool,
+    has_word: &mut bool,
+) {
+    if *has_word {
+        tokens.push(PsToken::Word {
+            text: std::mem::take(word),
+            dynamic: *dynamic,
+            quoted: *quoted,
+        });
+    }
+    *dynamic = false;
+    *quoted = false;
+    *has_word = false;
+}
+
+fn tokenize_powershell(command: &str) -> std::result::Result<Vec<PsToken>, String> {
+    // PowerShell accepts en-dash / em-dash / horizontal-bar as parameter
+    // dashes; normalize them to ASCII '-' before parsing.
+    let normalized_command: String = command
+        .chars()
+        .map(|c| {
+            if matches!(c, '\u{2013}' | '\u{2014}' | '\u{2015}') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let chars: Vec<char> = normalized_command.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    let mut dynamic = false;
+    let mut quoted = false;
+    let mut has_word = false;
+
+    while i < n {
+        let c = chars[i];
+        if c == '\r' {
+            i += 1;
+            continue;
+        }
+        if c == '\n' {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            tokens.push(PsToken::Op(";".to_string()));
+            i += 1;
+            continue;
+        }
+        if c == ' ' || c == '\t' {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            i += 1;
+            continue;
+        }
+        if c == '#' && !has_word {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' {
+            has_word = true;
+            quoted = true;
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                let d = chars[i];
+                if d == '\'' {
+                    if i + 1 < n && chars[i + 1] == '\'' {
+                        word.push('\'');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    word.push(d);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated single-quoted string".to_string());
+            }
+            continue;
+        }
+        if c == '"' {
+            has_word = true;
+            quoted = true;
+            i += 1;
+            let mut closed = false;
+            while i < n {
+                let d = chars[i];
+                if d == '`' {
+                    if i + 1 < n {
+                        let next = chars[i + 1];
+                        if next == '\n' {
+                            i += 2;
+                            continue;
+                        }
+                        if next == '\r' {
+                            i += 2;
+                            if i < n && chars[i] == '\n' {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        word.push(next);
+                        i += 2;
+                    } else {
+                        return Err("dangling backtick escape in double-quoted string".to_string());
+                    }
+                    continue;
+                }
+                if d == '$' {
+                    dynamic = true;
+                    word.push(d);
+                    i += 1;
+                    continue;
+                }
+                if d == '"' {
+                    if i + 1 < n && chars[i + 1] == '"' {
+                        word.push('"');
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    word.push(d);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err("unterminated double-quoted string".to_string());
+            }
+            continue;
+        }
+        if c == '`' {
+            if i + 1 < n {
+                let next = chars[i + 1];
+                if next == '\n' {
+                    i += 2;
+                    continue;
+                }
+                if next == '\r' {
+                    i += 2;
+                    if i < n && chars[i] == '\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                has_word = true;
+                word.push(next);
+                i += 2;
+                continue;
+            }
+            return Err("dangling backtick escape".to_string());
+        }
+        if c == '@'
+            && i + 1 < n
+            && (chars[i + 1] == '\'' || chars[i + 1] == '"')
+            && i + 2 < n
+            && (chars[i + 2] == '\n' || chars[i + 2] == '\r')
+        {
+            let quote = chars[i + 1];
+            let mut j = i + 3;
+            if chars[i + 2] == '\r' && j < n && chars[j] == '\n' {
+                j += 1;
+            }
+            let mut content = String::new();
+            let mut closed = false;
+            let mut at_line_start = true;
+            while j < n {
+                if at_line_start && chars[j] == quote && j + 1 < n && chars[j + 1] == '@' {
+                    j += 2;
+                    closed = true;
+                    break;
+                }
+                if chars[j] == '\n' {
+                    at_line_start = true;
+                } else {
+                    at_line_start = false;
+                    if quote == '"' && chars[j] == '$' {
+                        dynamic = true;
+                    }
+                }
+                content.push(chars[j]);
+                j += 1;
+            }
+            if !closed {
+                return Err("unterminated PowerShell here-string".to_string());
+            }
+            has_word = true;
+            quoted = true;
+            word.push_str(&content);
+            i = j;
+            continue;
+        }
+        if c == ';' {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            tokens.push(PsToken::Op(";".to_string()));
+            i += 1;
+            continue;
+        }
+        if c == ',' {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            tokens.push(PsToken::Op(",".to_string()));
+            i += 1;
+            continue;
+        }
+        if c == '|' {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            if i + 1 < n && chars[i + 1] == '|' {
+                tokens.push(PsToken::Op("||".to_string()));
+                i += 2;
+            } else {
+                tokens.push(PsToken::Op("|".to_string()));
+                i += 1;
+            }
+            continue;
+        }
+        if c == '&' {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            if i + 1 < n && chars[i + 1] == '&' {
+                tokens.push(PsToken::Op("&&".to_string()));
+                i += 2;
+            } else {
+                tokens.push(PsToken::Op("&".to_string()));
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(c, '{' | '}' | '(' | ')') {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            tokens.push(PsToken::Op(c.to_string()));
+            i += 1;
+            continue;
+        }
+        if c == '=' {
+            if has_word && word.starts_with('-') {
+                word.push('=');
+                i += 1;
+                continue;
+            }
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            tokens.push(PsToken::Op("=".to_string()));
+            i += 1;
+            continue;
+        }
+        if !has_word
+            && matches!(c, '*' | '1' | '2' | '3' | '4' | '5' | '6')
+            && i + 1 < n
+            && chars[i + 1] == '>'
+        {
+            i += 1;
+            if i + 1 < n && chars[i + 1] == '&' {
+                i += 2;
+                if i < n && (chars[i].is_ascii_digit() || chars[i] == '*') {
+                    i += 1;
+                }
+                tokens.push(PsToken::Op(">&".to_string()));
+                continue;
+            }
+            if i + 1 < n && chars[i + 1] == '>' {
+                tokens.push(PsToken::Op(">>".to_string()));
+                i += 2;
+            } else {
+                tokens.push(PsToken::Op(">".to_string()));
+                i += 1;
+            }
+            continue;
+        }
+        if c == '>' {
+            ps_flush_word(
+                &mut tokens,
+                &mut word,
+                &mut dynamic,
+                &mut quoted,
+                &mut has_word,
+            );
+            if i + 1 < n && chars[i + 1] == '&' {
+                i += 2;
+                if i < n && (chars[i].is_ascii_digit() || chars[i] == '*') {
+                    i += 1;
+                }
+                tokens.push(PsToken::Op(">&".to_string()));
+                continue;
+            }
+            if i + 1 < n && chars[i + 1] == '>' {
+                tokens.push(PsToken::Op(">>".to_string()));
+                i += 2;
+            } else {
+                tokens.push(PsToken::Op(">".to_string()));
+                i += 1;
+            }
+            continue;
+        }
+        if c == '<' {
+            return Err("unsupported PowerShell input-redirection operator '<'".to_string());
+        }
+        if c == '$' || c == '@' {
+            dynamic = true;
+        }
+        has_word = true;
+        word.push(c);
+        i += 1;
+    }
+    ps_flush_word(
+        &mut tokens,
+        &mut word,
+        &mut dynamic,
+        &mut quoted,
+        &mut has_word,
+    );
+    Ok(tokens)
+}
+
+fn ps_cmdlet_key(word: &str) -> String {
+    let lower = word
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
+    // PowerShell accepts both / and \ in executable paths. Normalize the
+    // basename (case-insensitively) and strip common executable extensions so
+    // full-path nested shells cannot evade detection.
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stripped) = base.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    base.to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsWriteKind {
+    Remove,
+    Move,
+    Copy,
+    Rename,
+    Other,
+}
+
+fn ps_write_cmdlet(key: &str) -> Option<(&'static str, PsWriteKind)> {
+    Some(match key {
+        "set-content" | "sc" => ("set-content", PsWriteKind::Other),
+        "add-content" | "ac" => ("add-content", PsWriteKind::Other),
+        "clear-content" | "clc" => ("clear-content", PsWriteKind::Other),
+        "out-file" => ("out-file", PsWriteKind::Other),
+        "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir" => {
+            ("remove-item", PsWriteKind::Remove)
+        }
+        "move-item" | "mi" | "mv" | "move" => ("move-item", PsWriteKind::Move),
+        "copy-item" | "cpi" | "cp" | "copy" => ("copy-item", PsWriteKind::Copy),
+        "new-item" | "ni" => ("new-item", PsWriteKind::Other),
+        "rename-item" | "rni" | "ren" => ("rename-item", PsWriteKind::Rename),
+        "set-item" | "si" => ("set-item", PsWriteKind::Other),
+        "export-csv" => ("export-csv", PsWriteKind::Other),
+        "tee-object" | "tee" => ("tee-object", PsWriteKind::Other),
+        _ => return None,
+    })
+}
+
+fn ps_unsafe_cmdlet(key: &str) -> bool {
+    matches!(
+        key,
+        "invoke-expression"
+            | "iex"
+            | "invoke-command"
+            | "icm"
+            | "start-process"
+            | "saps"
+            | "start-job"
+            | "sajb"
+            | "set-alias"
+            | "sal"
+            | "new-alias"
+            | "nal"
+            | "add-type"
+    )
+}
+
+fn ps_is_location_cmdlet(key: &str) -> bool {
+    matches!(
+        key,
+        "set-location"
+            | "cd"
+            | "chdir"
+            | "sl"
+            | "push-location"
+            | "pushd"
+            | "pop-location"
+            | "popd"
+    )
+}
+
+fn ps_is_control_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "if" | "else"
+            | "elseif"
+            | "for"
+            | "foreach"
+            | "while"
+            | "do"
+            | "switch"
+            | "try"
+            | "catch"
+            | "finally"
+            | "function"
+            | "param"
+            | "return"
+            | "break"
+            | "continue"
+            | "throw"
+            | "begin"
+            | "process"
+            | "end"
+    )
+}
+
+fn ps_is_read_only_cmdlet(key: &str) -> bool {
+    matches!(
+        key,
+        "get-content"
+            | "gc"
+            | "cat"
+            | "type"
+            | "get-childitem"
+            | "gci"
+            | "ls"
+            | "dir"
+            | "get-item"
+            | "gi"
+            | "get-itemproperty"
+            | "gp"
+            | "get-location"
+            | "gl"
+            | "pwd"
+            | "get-filehash"
+            | "get-help"
+            | "help"
+            | "get-command"
+            | "gcm"
+            | "get-member"
+            | "gm"
+            | "get-variable"
+            | "gv"
+            | "get-process"
+            | "gps"
+            | "ps"
+            | "get-service"
+            | "gsv"
+            | "get-date"
+            | "get-module"
+            | "gmo"
+            | "get-psdrive"
+            | "get-acl"
+            | "get-host"
+            | "get-culture"
+            | "get-uiculture"
+            | "get-executionpolicy"
+            | "get-random"
+            | "test-path"
+            | "resolve-path"
+            | "rvpa"
+            | "join-path"
+            | "split-path"
+            | "convertfrom-json"
+            | "convertto-json"
+            | "select-object"
+            | "select"
+            | "select-string"
+            | "sls"
+            | "where-object"
+            | "where"
+            | "?"
+            | "measure-object"
+            | "measure"
+            | "sort-object"
+            | "sort"
+            | "group-object"
+            | "group"
+            | "compare-object"
+            | "compare"
+            | "diff"
+            | "foreach-object"
+            | "%"
+            | "foreach"
+            | "format-table"
+            | "ft"
+            | "format-list"
+            | "fl"
+            | "format-wide"
+            | "fw"
+            | "format-custom"
+            | "out-string"
+            | "out-null"
+            | "write-output"
+            | "write"
+            | "echo"
+            | "write-host"
+            | "write-verbose"
+            | "write-debug"
+            | "write-warning"
+            | "write-information"
+            | "get-unique"
+            | "gu"
+    ) || ps_is_control_keyword(key)
+}
+
+fn ps_git_args_read_only(args: &[PsToken]) -> bool {
+    let mut skip_next = false;
+    for token in args {
+        let Some((text, _, _)) = token.word() else {
+            continue;
+        };
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(text, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            skip_next = true;
+            continue;
+        }
+        if text.starts_with('-') {
+            if text == "--version" || text == "--help" {
+                return true;
+            }
+            continue;
+        }
+        return GIT_READ_SUBCOMMANDS.contains(&text.to_ascii_lowercase().as_str());
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PsParamKind {
+    TargetPath,
+    TargetDestination,
+    TargetName,
+    Value,
+    Switch,
+}
+
+fn ps_param_kind(given: &str) -> std::result::Result<PsParamKind, String> {
+    let given = given.trim().to_ascii_lowercase();
+    if given.is_empty() {
+        return Err("empty PowerShell parameter name".to_string());
+    }
+    const TABLE: &[(&str, PsParamKind)] = &[
+        ("path", PsParamKind::TargetPath),
+        ("literalpath", PsParamKind::TargetPath),
+        ("filepath", PsParamKind::TargetPath),
+        ("destination", PsParamKind::TargetDestination),
+        ("name", PsParamKind::TargetName),
+        ("newname", PsParamKind::TargetName),
+        ("value", PsParamKind::Value),
+        ("encoding", PsParamKind::Value),
+        ("itemtype", PsParamKind::Value),
+        ("type", PsParamKind::Value),
+        ("filter", PsParamKind::Value),
+        ("include", PsParamKind::Value),
+        ("exclude", PsParamKind::Value),
+        ("credential", PsParamKind::Value),
+        ("stream", PsParamKind::Value),
+        ("delimiter", PsParamKind::Value),
+        ("width", PsParamKind::Value),
+        ("inputobject", PsParamKind::Value),
+        ("property", PsParamKind::Value),
+        ("algorithm", PsParamKind::Value),
+        ("erroraction", PsParamKind::Value),
+        ("warningaction", PsParamKind::Value),
+        ("informationaction", PsParamKind::Value),
+        ("errorvariable", PsParamKind::Value),
+        ("warningvariable", PsParamKind::Value),
+        ("outvariable", PsParamKind::Value),
+        ("pipelinevariable", PsParamKind::Value),
+        ("force", PsParamKind::Switch),
+        ("recurse", PsParamKind::Switch),
+        ("append", PsParamKind::Switch),
+        ("passthru", PsParamKind::Switch),
+        ("confirm", PsParamKind::Switch),
+        ("whatif", PsParamKind::Switch),
+        ("verbose", PsParamKind::Switch),
+        ("debug", PsParamKind::Switch),
+        ("nonewline", PsParamKind::Switch),
+        ("noclobber", PsParamKind::Switch),
+        ("notypeinformation", PsParamKind::Switch),
+        ("container", PsParamKind::Switch),
+        ("leaf", PsParamKind::Switch),
+    ];
+    if let Some((_, kind)) = TABLE.iter().find(|(name, _)| *name == given) {
+        return Ok(*kind);
+    }
+    let matches: Vec<PsParamKind> = TABLE
+        .iter()
+        .filter(|(name, _)| given.len() >= 2 && name.starts_with(&given))
+        .map(|(_, kind)| *kind)
+        .collect();
+    if matches.len() == 1 {
+        return Ok(matches[0]);
+    }
+    Err(format!(
+        "unsupported or ambiguous PowerShell parameter '-{given}'"
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct PsWriteOp {
+    cmdlet: String,
+    kind: PsWriteKind,
+    /// Targets are resolved absolute forward-slash paths against the tracked cwd.
+    targets: Vec<String>,
+    recursive: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PsAnalysis {
+    writes: Vec<PsWriteOp>,
+    unknown_invocations: Vec<(String, PathBuf, bool, Vec<PsToken>)>,
+    /// Word sequence of every command at a command position, for shared
+    /// configured blocked_commands / dangerous Git checks.
+    invocations: Vec<Vec<String>>,
+    read_only: bool,
+}
+
+fn ps_collect_args(tokens: &[PsToken], start: usize) -> Vec<PsToken> {
+    let mut args = Vec::new();
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < tokens.len() {
+        match &tokens[i] {
+            PsToken::Op(op)
+                if depth == 0 && matches!(op.as_str(), "|" | ";" | "||" | "&&" | "}" | ")") =>
+            {
+                break;
+            }
+            PsToken::Op(op) if op == "{" || op == "(" => {
+                depth += 1;
+                args.push(tokens[i].clone());
+            }
+            PsToken::Op(op) if op == "}" || op == ")" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                args.push(tokens[i].clone());
+            }
+            _ => args.push(tokens[i].clone()),
+        }
+        i += 1;
+    }
+    args
+}
+
+fn ps_invocation_words(cmd: &str, args: &[PsToken]) -> Vec<String> {
+    let mut words = vec![cmd.to_string()];
+    for token in args {
+        if let PsToken::Word { text, .. } = token {
+            words.push(text.clone());
+        }
+    }
+    words
+}
+
+fn ps_is_drive_relative(raw: &str) -> bool {
+    let mut text = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    let lower = text.to_ascii_lowercase();
+    if let Some(idx) = lower.find("filesystem::") {
+        text = text[idx + "filesystem::".len()..].to_string();
+    }
+    let bytes = text.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !matches!(bytes[2], b'/' | b'\\'))
+}
+
+fn ps_validate_write_target(raw: &str) -> std::result::Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("PowerShell write target is empty".to_string());
+    }
+    if ps_is_drive_relative(trimmed) {
+        return Err(format!(
+            "PowerShell drive-relative path `{trimmed}` cannot be resolved statically; failing closed"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | ','))
+    {
+        return Err(format!(
+            "PowerShell write target `{trimmed}` contains wildcard/array syntax and cannot be verified statically; failing closed"
+        ));
+    }
+    if trimmed.contains('$') || trimmed.contains('`') || trimmed.starts_with('@') {
+        return Err(format!(
+            "PowerShell write target `{trimmed}` contains a variable/expression and cannot be resolved statically"
+        ));
+    }
+    Ok(())
+}
+
+fn ps_location_target(args: &[PsToken]) -> std::result::Result<String, String> {
+    let mut target: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match &args[i] {
+            PsToken::Op(op) if op == "," => {
+                return Err(
+                    "PowerShell Set-Location array targets are not supported statically"
+                        .to_string(),
+                );
+            }
+            PsToken::Op(op) if op == "{" || op == "(" => {
+                return Err(
+                    "PowerShell Set-Location expression target cannot be verified statically"
+                        .to_string(),
+                );
+            }
+            PsToken::Op(_) => {
+                i += 1;
+                continue;
+            }
+            PsToken::Word {
+                text,
+                dynamic,
+                quoted: _,
+            } => {
+                if text.starts_with('-') && text != "-" {
+                    let raw = &text[1..];
+                    let (given, inline) = match raw.split_once(':').or_else(|| raw.split_once('='))
+                    {
+                        Some((name, value)) => (name, Some(value.to_string())),
+                        None => (raw, None),
+                    };
+                    let lname = given.to_ascii_lowercase();
+                    match lname.as_str() {
+                        "path" | "literalpath" | "lp" | "pspath" => {
+                            let mut value = inline;
+                            if value.is_none() {
+                                i += 1;
+                                if i >= args.len() {
+                                    return Err(format!(
+                                        "PowerShell parameter -{given} is missing its value"
+                                    ));
+                                }
+                                match &args[i] {
+                                    PsToken::Word {
+                                        text: val,
+                                        dynamic: dyn_flag,
+                                        ..
+                                    } => {
+                                        if *dyn_flag {
+                                            return Err(
+                                                "PowerShell Set-Location target is dynamic and cannot be resolved statically"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        value = Some(val.clone());
+                                    }
+                                    _ => {
+                                        return Err(format!(
+                                            "PowerShell parameter -{given} has an unsupported value"
+                                        ));
+                                    }
+                                }
+                            }
+                            if target.is_some() {
+                                return Err(
+                                    "multiple PowerShell Set-Location targets are not supported"
+                                        .to_string(),
+                                );
+                            }
+                            let value = value.unwrap_or_default();
+                            ps_validate_write_target(&value)?;
+                            target = Some(value);
+                        }
+                        "passthru" | "usetransaction" => {}
+                        _ => {
+                            return Err(format!(
+                                "unsupported PowerShell Set-Location parameter '-{given}'"
+                            ));
+                        }
+                    }
+                } else {
+                    if target.is_some() {
+                        return Err("multiple PowerShell Set-Location targets are not supported"
+                            .to_string());
+                    }
+                    if *dynamic {
+                        return Err(
+                            "PowerShell Set-Location target is dynamic and cannot be resolved statically"
+                                .to_string(),
+                        );
+                    }
+                    ps_validate_write_target(text)?;
+                    target = Some(text.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    target
+        .ok_or_else(|| "PowerShell Set-Location is missing a literal target directory".to_string())
+}
+
+fn ps_target_is_absolute(raw: &str) -> bool {
+    let mut text = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    let lower = text.to_ascii_lowercase();
+    if let Some(idx) = lower.find("filesystem::") {
+        text = text[idx + "filesystem::".len()..].to_string();
+    }
+    if text.starts_with('/') || text.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\')
+}
+
+fn ps_is_nested_shell(key: &str) -> bool {
+    matches!(
+        key,
+        "pwsh" | "powershell" | "cmd" | "bash" | "sh" | "zsh" | "dash" | "ksh" | "csh" | "fish"
+    )
+}
+
+fn ps_has_shell_exec_flag(args: &[PsToken]) -> bool {
+    args.iter().any(|token| {
+        token.word().is_some_and(|(word, _, _)| {
+            let lower = word
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            let bare = lower.trim_start_matches(['-', '/']);
+            let key = bare.split([':', '=']).next().unwrap_or(bare);
+            matches!(key, "command" | "c")
+        })
+    })
+}
+
+fn ps_resolve_target(
+    raw: &str,
+    cwd: &Path,
+    cwd_uncertain: bool,
+) -> std::result::Result<String, String> {
+    ps_validate_write_target(raw)?;
+    if cwd_uncertain && !ps_target_is_absolute(raw) {
+        return Err(format!(
+            "PowerShell cwd cannot be proven after a conditional/script-block location change; relative target `{raw}` cannot be resolved statically"
+        ));
+    }
+    normalize_powershell_target(raw, cwd)
+}
+
+fn ps_write_targets(
+    canonical: &str,
+    args: &[PsToken],
+) -> std::result::Result<(Vec<String>, Vec<String>, bool), String> {
+    let mut path_values: Vec<String> = Vec::new();
+    let mut destination_values: Vec<(String, bool)> = Vec::new();
+    let mut name_values: Vec<String> = Vec::new();
+    let mut positionals: Vec<(String, bool)> = Vec::new();
+    let mut recursive = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match &args[i] {
+            PsToken::Op(op) if op == "," => {
+                return Err(
+                    "PowerShell comma-separated array write arguments cannot be verified statically; failing closed"
+                        .to_string(),
+                );
+            }
+            PsToken::Op(op) if op == "=" => {
+                i += 1;
+            }
+            PsToken::Op(op) if op == "{" || op == "(" => {
+                return Err(
+                    "PowerShell write argument contains an expression/script block that cannot be verified statically"
+                        .to_string(),
+                );
+            }
+            PsToken::Word {
+                text,
+                dynamic,
+                quoted: _,
+            } => {
+                if text.starts_with('-') && text != "-" {
+                    let raw = &text[1..];
+                    let (given, inline) = match raw.split_once(':').or_else(|| raw.split_once('='))
+                    {
+                        Some((name, value)) => (name, Some(value.to_string())),
+                        None => (raw, None),
+                    };
+                    let kind = ps_param_kind(given)?;
+                    let mut value: Option<(String, bool)> = inline.map(|v| {
+                        (
+                            v.clone(),
+                            v.contains('$') || v.contains('`') || v.starts_with('@'),
+                        )
+                    });
+                    if kind == PsParamKind::Switch {
+                        let lname = given.to_ascii_lowercase();
+                        if lname.len() >= 2 && "recurse".starts_with(&lname) {
+                            recursive = true;
+                        }
+                    } else if value.is_none() {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err(format!(
+                                "PowerShell parameter -{given} is missing its value"
+                            ));
+                        }
+                        match &args[i] {
+                            PsToken::Word {
+                                text: val,
+                                dynamic: dyn_flag,
+                                ..
+                            } => {
+                                value = Some((val.clone(), *dyn_flag));
+                            }
+                            PsToken::Op(op) if op == "{" || op == "(" => {
+                                return Err(
+                                    "PowerShell parameter value is an expression/script block that cannot be verified statically"
+                                        .to_string(),
+                                );
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "PowerShell parameter -{given} has an unsupported value"
+                                ));
+                            }
+                        }
+                    }
+                    if let Some((val, dyn_flag)) = value {
+                        match kind {
+                            PsParamKind::TargetPath => {
+                                if dyn_flag {
+                                    return Err(
+                                        "PowerShell write target cannot be resolved statically"
+                                            .to_string(),
+                                    );
+                                }
+                                ps_validate_write_target(&val)?;
+                                path_values.push(val);
+                            }
+                            PsParamKind::TargetDestination => {
+                                destination_values.push((val, dyn_flag));
+                            }
+                            PsParamKind::TargetName => {
+                                if dyn_flag {
+                                    return Err(
+                                        "PowerShell write target cannot be resolved statically"
+                                            .to_string(),
+                                    );
+                                }
+                                ps_validate_write_target(&val)?;
+                                name_values.push(val);
+                            }
+                            PsParamKind::Value => {}
+                            PsParamKind::Switch => {}
+                        }
+                    }
+                    i += 1;
+                } else {
+                    positionals.push((text.clone(), *dynamic));
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mut add_target = |raw: &str, dyn_flag: bool| -> std::result::Result<(), String> {
+        if dyn_flag || raw.contains('$') || raw.contains('`') || raw.starts_with('@') {
+            return Err(
+                "PowerShell write target contains a variable/expression and cannot be resolved statically"
+                    .to_string(),
+            );
+        }
+        ps_validate_write_target(raw)?;
+        targets.push(raw.to_string());
+        Ok(())
+    };
+    let push_source = |sources: &mut Vec<String>,
+                       raw: &str,
+                       dyn_flag: bool|
+     -> std::result::Result<(), String> {
+        if dyn_flag || raw.contains('$') || raw.contains('`') || raw.starts_with('@') {
+            return Err(
+                "PowerShell source path contains a variable/expression and cannot be resolved statically"
+                    .to_string(),
+            );
+        }
+        ps_validate_write_target(raw)?;
+        sources.push(raw.to_string());
+        Ok(())
+    };
+
+    match canonical {
+        "remove-item" => {
+            for value in &path_values {
+                add_target(value, false)?;
+            }
+            for (value, dyn_flag) in &positionals {
+                add_target(value, *dyn_flag)?;
+            }
+        }
+        "move-item" => {
+            for value in &path_values {
+                add_target(value, false)?;
+                push_source(&mut sources, value, false)?;
+            }
+            for (value, dyn_flag) in &destination_values {
+                add_target(value, *dyn_flag)?;
+            }
+            for (value, dyn_flag) in &positionals {
+                add_target(value, *dyn_flag)?;
+            }
+            if destination_values.is_empty() {
+                if positionals.len() >= 2 {
+                    for (value, dyn_flag) in &positionals[..positionals.len() - 1] {
+                        push_source(&mut sources, value, *dyn_flag)?;
+                    }
+                } else if positionals.len() == 1 && path_values.is_empty() {
+                    return Err(
+                        "PowerShell Move-Item source/destination cannot be resolved statically"
+                            .to_string(),
+                    );
+                }
+            } else {
+                for (value, dyn_flag) in &positionals {
+                    push_source(&mut sources, value, *dyn_flag)?;
+                }
+            }
+        }
+        "copy-item" => {
+            for value in &path_values {
+                push_source(&mut sources, value, false)?;
+            }
+            for (value, dyn_flag) in &destination_values {
+                add_target(value, *dyn_flag)?;
+            }
+            if destination_values.is_empty() {
+                if let Some((value, dyn_flag)) = positionals.last() {
+                    if positionals.len() >= 2 || !path_values.is_empty() {
+                        add_target(value, *dyn_flag)?;
+                    } else {
+                        return Err(
+                            "PowerShell Copy-Item destination cannot be resolved statically"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    return Err(
+                        "PowerShell Copy-Item destination cannot be resolved statically"
+                            .to_string(),
+                    );
+                }
+            }
+            if positionals.len() >= 2 {
+                for (value, dyn_flag) in &positionals[..positionals.len() - 1] {
+                    push_source(&mut sources, value, *dyn_flag)?;
+                }
+            } else if !positionals.is_empty() && !destination_values.is_empty() {
+                for (value, dyn_flag) in &positionals {
+                    push_source(&mut sources, value, *dyn_flag)?;
+                }
+            }
+        }
+        "rename-item" => {
+            let (source, new_name) = match (
+                path_values.is_empty(),
+                positionals.as_slice(),
+                name_values.as_slice(),
+            ) {
+                (false, [], [name]) => (path_values[0].clone(), name.clone()),
+                (false, [(name, false)], []) => (path_values[0].clone(), name.clone()),
+                (false, [], []) => {
+                    return Err(
+                        "PowerShell Rename-Item requires a literal -NewName destination"
+                            .to_string(),
+                    );
+                }
+                (true, [(source, false), (name, false)], []) => (source.clone(), name.clone()),
+                _ => {
+                    return Err(
+                        "PowerShell Rename-Item source/NewName cannot be verified statically"
+                            .to_string(),
+                    );
+                }
+            };
+            add_target(&source, false)?;
+            if new_name.contains('/') || new_name.contains('\\') {
+                return Err(
+                    "PowerShell Rename-Item -NewName must be a plain file name; cross-directory destinations are not accepted statically"
+                        .to_string(),
+                );
+            }
+            add_target(&new_name, false)?;
+            let source_norm = source.replace('\\', "/");
+            let parent = source_norm
+                .rsplit_once('/')
+                .map(|(p, _)| p.to_string())
+                .unwrap_or_default();
+            let dest = if parent.is_empty() {
+                new_name.clone()
+            } else {
+                format!("{parent}/{new_name}")
+            };
+            add_target(&dest, false)?;
+        }
+        "new-item" => {
+            let mut base_paths: Vec<String> = path_values.clone();
+            if base_paths.is_empty() {
+                if let Some((value, dyn_flag)) = positionals.first() {
+                    if *dyn_flag {
+                        return Err(
+                            "PowerShell write target cannot be resolved statically".to_string()
+                        );
+                    }
+                    base_paths.push(value.clone());
+                }
+            }
+            if name_values.is_empty() {
+                for value in &base_paths {
+                    add_target(value, false)?;
+                }
+            } else {
+                for name in &name_values {
+                    if base_paths.is_empty() {
+                        add_target(name, false)?;
+                    } else {
+                        for base in &base_paths {
+                            let combined = format!(
+                                "{}/{}",
+                                base.trim_end_matches(['/', '\\']),
+                                name.trim_start_matches(['/', '\\'])
+                            );
+                            add_target(&combined, false)?;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            for value in &path_values {
+                add_target(value, false)?;
+            }
+            if canonical == "tee-object" {
+                for (value, dyn_flag) in &positionals {
+                    add_target(value, *dyn_flag)?;
+                }
+            } else if let Some((value, dyn_flag)) = positionals.first() {
+                add_target(value, *dyn_flag)?;
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(format!(
+            "PowerShell write cmdlet `{canonical}` has no resolvable target path"
+        ));
+    }
+    Ok((targets, sources, recursive))
+}
+
+fn ps_analyze(command: &str, initial_cwd: &Path) -> std::result::Result<PsAnalysis, String> {
+    let tokens = tokenize_powershell(command)?;
+    let mut writes = Vec::new();
+    let mut unknown_invocations = Vec::new();
+    let mut invocations = Vec::new();
+    let mut read_only = true;
+    let mut command_pos = true;
+    let mut call_operator_command = false;
+    let mut depth = 0i32;
+    let mut current_cwd = initial_cwd.to_path_buf();
+    let mut dir_stack: Vec<PathBuf> = Vec::new();
+    let mut cwd_uncertain = false;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        match &tokens[i] {
+            PsToken::Op(op) => {
+                match op.as_str() {
+                    "{" | "(" => {
+                        depth += 1;
+                        command_pos = true;
+                        call_operator_command = false;
+                    }
+                    "}" | ")" => {
+                        if depth == 0 {
+                            return Err("unbalanced PowerShell braces/parentheses".to_string());
+                        }
+                        depth -= 1;
+                        command_pos = false;
+                        call_operator_command = false;
+                    }
+                    ">" | ">>" => {
+                        if i + 1 >= tokens.len() {
+                            return Err(
+                                "PowerShell redirection is missing a target path".to_string()
+                            );
+                        }
+                        match &tokens[i + 1] {
+                            PsToken::Word { text, dynamic, .. } => {
+                                if *dynamic {
+                                    return Err(
+                                        "PowerShell redirection target cannot be resolved statically"
+                                            .to_string(),
+                                    );
+                                }
+                                let resolved =
+                                    ps_resolve_target(text, &current_cwd, cwd_uncertain)?;
+                                writes.push(PsWriteOp {
+                                    cmdlet: "redirection".to_string(),
+                                    kind: PsWriteKind::Other,
+                                    targets: vec![resolved],
+                                    recursive: false,
+                                });
+                                read_only = false;
+                                i += 2;
+                                command_pos = false;
+                                call_operator_command = false;
+                                continue;
+                            }
+                            _ => {
+                                return Err("PowerShell redirection target is not a literal path"
+                                    .to_string());
+                            }
+                        }
+                    }
+                    ">&" => {
+                        command_pos = false;
+                        call_operator_command = false;
+                    }
+                    "&" => {
+                        if i + 1 >= tokens.len() {
+                            return Err(
+                                "PowerShell call operator '&' is missing a command".to_string()
+                            );
+                        }
+                        if let Some((_, true, _)) = tokens[i + 1].word() {
+                            return Err(
+                                "PowerShell call operator target is dynamic and cannot be verified statically"
+                                    .to_string(),
+                            );
+                        }
+                        read_only = false;
+                        command_pos = true;
+                        call_operator_command = true;
+                    }
+                    ";" | "|" | "||" | "&&" | "=" => {
+                        command_pos = true;
+                        call_operator_command = false;
+                    }
+                    "," => {
+                        command_pos = false;
+                        call_operator_command = false;
+                    }
+                    _ => {
+                        command_pos = false;
+                        call_operator_command = false;
+                    }
+                }
+                i += 1;
+            }
+            PsToken::Word {
+                text,
+                dynamic,
+                quoted,
+            } => {
+                if text.contains("$(") || text.contains("@(") {
+                    return Err(
+                        "PowerShell subexpression inside a string/argument cannot be verified statically"
+                            .to_string(),
+                    );
+                }
+                if (text == "$" || text == "@") && i + 1 < tokens.len() && tokens[i + 1].is_op("(")
+                {
+                    return Err(
+                        "PowerShell subexpression cannot be verified statically".to_string()
+                    );
+                }
+                let followed_by_paren = i + 1 < tokens.len() && tokens[i + 1].is_op("(");
+                if followed_by_paren {
+                    let key = ps_cmdlet_key(text);
+                    let control_paren = command_pos
+                        && !*quoted
+                        && !*dynamic
+                        && matches!(
+                            key.as_str(),
+                            "if" | "elseif"
+                                | "while"
+                                | "for"
+                                | "foreach"
+                                | "switch"
+                                | "catch"
+                                | "function"
+                                | "param"
+                        );
+                    if !control_paren {
+                        return Err(format!(
+                            "PowerShell method/expression call `{text}(...)` cannot be verified statically"
+                        ));
+                    }
+                }
+                if !command_pos && !call_operator_command {
+                    i += 1;
+                    continue;
+                }
+                if !call_operator_command && i + 1 < tokens.len() && tokens[i + 1].is_op("=") {
+                    command_pos = false;
+                    i += 1;
+                    continue;
+                }
+                if !call_operator_command && (text == "." || ps_cmdlet_key(text) == ".") {
+                    return Err(
+                        "PowerShell dot-source/call operator '.' cannot be verified statically"
+                            .to_string(),
+                    );
+                }
+                if !call_operator_command && (text.starts_with('[') && text.contains("::")) {
+                    return Err(
+                        "PowerShell .NET method invocation cannot be verified statically"
+                            .to_string(),
+                    );
+                }
+                if call_operator_command {
+                    call_operator_command = false;
+                    if *dynamic {
+                        return Err(
+                            "PowerShell call operator target is dynamic and cannot be verified statically"
+                                .to_string(),
+                        );
+                    }
+                } else if *quoted
+                    || *dynamic
+                    || text.starts_with('$')
+                    || text.starts_with('@')
+                    || text.starts_with('-')
+                    || text.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    command_pos = false;
+                    i += 1;
+                    continue;
+                }
+                let key = ps_cmdlet_key(text);
+                let args = ps_collect_args(&tokens, i + 1);
+                if ps_is_nested_shell(&key) {
+                    if cwd_uncertain {
+                        return Err(
+                            "PowerShell nested shell invocation after an uncertain cwd cannot be verified statically"
+                                .to_string(),
+                        );
+                    }
+                    return Err(format!(
+                        "PowerShell nested shell invocation `{text}` cannot be verified statically; failing closed"
+                    ));
+                }
+                let recognized_command = ps_is_location_cmdlet(&key)
+                    || ps_unsafe_cmdlet(&key)
+                    || ps_write_cmdlet(&key).is_some()
+                    || ps_is_read_only_cmdlet(&key)
+                    || key == "git";
+                if ps_has_shell_exec_flag(&args) && !recognized_command {
+                    return Err(format!(
+                        "PowerShell executable `{text}` with shell-like execution flag cannot be verified statically; failing closed"
+                    ));
+                }
+                if ps_is_location_cmdlet(&key) {
+                    if depth > 0 {
+                        // A location change inside an if/else/loop/try/script
+                        // block/function must not be assumed to affect later
+                        // top-level statements; mark cwd uncertain so later
+                        // relative targets fail closed.
+                        cwd_uncertain = true;
+                        read_only = false;
+                        command_pos = false;
+                        i += 1;
+                        continue;
+                    }
+                    if cwd_uncertain {
+                        return Err(
+                            "PowerShell cwd is uncertain; location changes cannot be tracked statically"
+                                .to_string(),
+                        );
+                    }
+                    let is_push = matches!(key.as_str(), "push-location" | "pushd");
+                    let is_pop = matches!(key.as_str(), "pop-location" | "popd");
+                    if is_pop {
+                        if args.iter().any(|t| t.word().is_some()) {
+                            return Err(
+                                "PowerShell Pop-Location arguments cannot be verified statically"
+                                    .to_string(),
+                            );
+                        }
+                        let Some(prev) = dir_stack.pop() else {
+                            return Err(
+                                "PowerShell Pop-Location has no tracked location stack; failing closed"
+                                    .to_string(),
+                            );
+                        };
+                        current_cwd = prev;
+                    } else {
+                        let raw_target = ps_location_target(&args)?;
+                        let resolved = ps_resolve_target(&raw_target, &current_cwd, false)?;
+                        if !Path::new(&resolved).is_dir() {
+                            return Err(format!(
+                                "PowerShell location target `{raw_target}` cannot be proven to be an existing directory"
+                            ));
+                        }
+                        if is_push {
+                            dir_stack.push(current_cwd.clone());
+                        }
+                        current_cwd = PathBuf::from(resolved);
+                    }
+                    command_pos = false;
+                    i += 1;
+                    continue;
+                }
+                invocations.push(ps_invocation_words(text, &args));
+                if ps_unsafe_cmdlet(&key) {
+                    return Err(format!(
+                        "PowerShell cmdlet `{text}` can execute dynamic code and cannot be verified statically"
+                    ));
+                }
+                if let Some((canonical, kind)) = ps_write_cmdlet(&key) {
+                    let (raw_targets, raw_sources, recursive) = ps_write_targets(canonical, &args)?;
+                    let mut targets = Vec::with_capacity(raw_targets.len());
+                    for raw in &raw_targets {
+                        targets.push(ps_resolve_target(raw, &current_cwd, cwd_uncertain)?);
+                    }
+                    let mut source_paths = Vec::new();
+                    for raw in &raw_sources {
+                        source_paths.push(ps_resolve_target(raw, &current_cwd, cwd_uncertain)?);
+                    }
+                    if matches!(kind, PsWriteKind::Copy | PsWriteKind::Move)
+                        && !source_paths.is_empty()
+                    {
+                        let source_names: Vec<String> = source_paths
+                            .iter()
+                            .filter_map(|source| {
+                                Path::new(source)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                            })
+                            .collect();
+                        let mut derived = Vec::new();
+                        for target in &targets {
+                            if Path::new(target).is_dir() {
+                                for name in &source_names {
+                                    let candidate =
+                                        format!("{}/{}", target.trim_end_matches('/'), name);
+                                    if !targets.contains(&candidate)
+                                        && !derived.contains(&candidate)
+                                    {
+                                        derived.push(candidate);
+                                    }
+                                }
+                            }
+                        }
+                        targets.extend(derived);
+                    }
+                    writes.push(PsWriteOp {
+                        cmdlet: text.clone(),
+                        kind,
+                        targets,
+                        recursive,
+                    });
+                    read_only = false;
+                    command_pos = false;
+                    i += 1;
+                    continue;
+                }
+                if ps_is_read_only_cmdlet(&key) {
+                    if ps_is_control_keyword(&key)
+                        && args.iter().any(|token| {
+                            token.word().is_some_and(|(word, _, _)| {
+                                ps_is_location_cmdlet(&ps_cmdlet_key(word))
+                            })
+                        })
+                    {
+                        // A no-brace conditional/loop statement such as
+                        // `if ($false) Set-Location src` can change cwd only
+                        // when executed; later relative targets must fail closed.
+                        cwd_uncertain = true;
+                        read_only = false;
+                    }
+                    command_pos = false;
+                    i += 1;
+                    continue;
+                }
+                if key == "git" && ps_git_args_read_only(&args) {
+                    command_pos = false;
+                    i += 1;
+                    continue;
+                }
+                unknown_invocations.push((text.clone(), current_cwd.clone(), cwd_uncertain, args));
+                read_only = false;
+                command_pos = false;
+                i += 1;
+            }
+        }
+    }
+    if depth != 0 {
+        return Err("unbalanced PowerShell braces/parentheses".to_string());
+    }
+    if !writes.is_empty() || !unknown_invocations.is_empty() {
+        read_only = false;
+    }
+    Ok(PsAnalysis {
+        writes,
+        unknown_invocations,
+        invocations,
+        read_only,
+    })
+}
+
+/// Whether a PowerShell command is provably read-only under the conservative
+/// allowlist; anything unknown/uncertain returns false (possible write).
+pub fn powershell_command_is_provably_read_only(command: &str) -> bool {
+    ps_analyze(command, Path::new("."))
+        .map(|a| a.read_only)
+        .unwrap_or(false)
+}
+
+/// Resolve provable PowerShell write targets for snapshot / grant finalization.
+/// Unparseable or uncertain commands return a fail-closed error.
+pub fn powershell_write_targets(command: &str, cwd: &Path) -> Result<Vec<String>> {
+    let analysis = ps_analyze(command, cwd).map_err(VeriGuardError::BashGuard)?;
+    let mut targets = Vec::new();
+    for write in analysis.writes {
+        for target in write.targets {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn normalize_powershell_target(raw: &str, cwd: &Path) -> std::result::Result<String, String> {
+    if ps_is_drive_relative(raw) {
+        return Err(format!(
+            "PowerShell drive-relative path `{raw}` cannot be resolved statically; failing closed"
+        ));
+    }
+    let mut text = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    let lower = text.to_ascii_lowercase();
+    if let Some(idx) = lower.find("filesystem::") {
+        text = text[idx + "filesystem::".len()..].to_string();
+    }
+    let converted = text.replace('\\', "/");
+    Ok(crate::policy::normalize_path(&converted, cwd)
+        .to_string_lossy()
+        .replace('\\', "/"))
+}
+
+fn decide_path_deferred(
+    ctx: &GuardCtx<'_>,
+    effective: &str,
+    header: &str,
+    advice: Option<&str>,
+) -> Result<Option<String>> {
+    let attempt = ProtectionAttempt {
+        tool: ctx.tool,
+        session_id: ctx.session_id,
+        raw_path: effective,
+        resolved_path: None,
+        header,
+        advice,
+    };
+    match crate::policy::enforce_protection_path_deferred(
+        ctx.config,
+        ctx.project_root,
+        ctx.matcher,
+        &attempt,
+    )? {
+        EnforceOutcome::Block(reason) => Ok(Some(reason)),
+        _ => Ok(None),
+    }
+}
+
+/// Evaluate a Claude Code Windows PowerShell tool command with conservative
+/// read-only/write discrimination and protected-path enforcement.
+pub fn evaluate_powershell(
+    config: &Config,
+    project_root: &Path,
+    command: &str,
+    payload: &HookPayload,
+) -> Result<HookDecision> {
+    if command.trim().is_empty() {
+        return Ok(HookDecision::Allow);
+    }
+    let matcher = ImmutableMatcher::new(config, project_root)?;
+    let initial_cwd = payload
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cwd| crate::policy::normalize_path(cwd, project_root))
+        .unwrap_or_else(|| crate::policy::normalize_lexical(project_root));
+    let analysis = match ps_analyze(command, &initial_cwd) {
+        Ok(analysis) => analysis,
+        Err(reason) => {
+            return Ok(HookDecision::Block(format!(
+                "PowerShell command rejected (fail-closed): {reason}."
+            )));
+        }
+    };
+    let ctx = GuardCtx {
+        config,
+        matcher: &matcher,
+        project_root,
+        tool: payload.tool_name.as_deref().unwrap_or("PowerShell"),
+        session_id: payload.session_id.as_deref(),
+    };
+
+    // Approval token is a floor secret for shell commands too.
+    let command_lower = command.to_ascii_lowercase();
+    let token_path = crate::grants::approve_token_path(config, project_root)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if command_lower.contains("approve.token")
+        || (!token_path.is_empty() && command.replace('\\', "/").contains(&token_path))
+    {
+        return Ok(HookDecision::Block(
+            "The VeriGuard human approval token is a protected secret and cannot be read or \
+             referenced by PowerShell commands. Ask the human to approve outside the agent."
+                .to_string(),
+        ));
+    }
+
+    // Share Bash's configured blocked_commands and dangerous Git rules.
+    for words in &analysis.invocations {
+        let spans = vec![(0usize, 0usize); words.len()];
+        if let Some(reason) = check_configured_blocked_commands(config, words, &spans, &[0], 0) {
+            return Ok(HookDecision::Block(reason));
+        }
+        if let Some(first) = words.first() {
+            if ps_cmdlet_key(first) == "git" {
+                if let Some(reason) = check_high_risk_git(&words[1..]) {
+                    return Ok(HookDecision::Block(reason));
+                }
+            }
+        }
+    }
+
+    let advice = "PowerShell 寫入受保護路徑已被攔截；請改用受監控的 Edit/Write 工具，或依上方指令申請單次放行。";
+    for write in &analysis.writes {
+        for effective in &write.targets {
+            if effective.is_empty() {
+                continue;
+            }
+            let header = format!(
+                "PowerShell '{}' is writing to protected path '{}'",
+                write.cmdlet, effective
+            );
+            if let Some(reason) = decide_path_deferred(&ctx, effective, &header, Some(advice))? {
+                return Ok(HookDecision::Block(reason));
+            }
+            if matches!(
+                write.kind,
+                PsWriteKind::Remove | PsWriteKind::Move | PsWriteKind::Rename
+            ) && ctx.matcher.is_project_root_or_git(effective)
+            {
+                return Ok(HookDecision::Block(format!(
+                    "PowerShell '{}' deleting/moving the project root or .git is blocked.",
+                    write.cmdlet
+                )));
+            }
+            let target_path = Path::new(effective);
+            if write.recursive || target_path.is_dir() {
+                if let Some(pattern) = ctx.matcher.directory_intersects_blocking_rule(effective) {
+                    return Ok(HookDecision::Block(format!(
+                        "PowerShell '{}' targets directory '{}' which may affect protected rules (rule `{}`); failing closed.",
+                        write.cmdlet, effective, pattern
+                    )));
+                }
+            }
+        }
+    }
+
+    // Unknown commands cannot be proven read-only. They are allowed only when
+    // they do not reference a protected path; activity is recorded as possible
+    // write by the caller.
+    for (cmd, cwd, cwd_uncertain, args) in &analysis.unknown_invocations {
+        if *cwd_uncertain
+            && args.iter().any(|token| {
+                token
+                    .word()
+                    .is_some_and(|(text, _, _)| !text.starts_with('-'))
+            })
+        {
+            return Ok(HookDecision::Block(format!(
+                "PowerShell command `{cmd}` follows an uncertain cwd change and cannot be verified statically; failing closed."
+            )));
+        }
+        for token in args {
+            let Some((text, dynamic, _)) = token.word() else {
+                continue;
+            };
+            if dynamic && !text.contains('/') && !text.contains('\\') {
+                continue;
+            }
+            let mut candidates = vec![text.to_string()];
+            candidates.extend(
+                text.split(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '\'' | '"'
+                                | ','
+                                | ';'
+                                | '('
+                                | ')'
+                                | '{'
+                                | '}'
+                                | '['
+                                | ']'
+                                | '='
+                                | '|'
+                                | '&'
+                        )
+                })
+                .map(str::to_string),
+            );
+            for candidate in candidates {
+                let candidate = candidate.trim();
+                if candidate.is_empty()
+                    || candidate.starts_with('-')
+                    || candidate.starts_with('$')
+                    || candidate.starts_with('@')
+                {
+                    continue;
+                }
+                let effective = match normalize_powershell_target(candidate, cwd) {
+                    Ok(effective) => effective,
+                    Err(reason) => {
+                        return Ok(HookDecision::Block(format!(
+                            "PowerShell command `{cmd}` references an unresolvable path: {reason}"
+                        )));
+                    }
+                };
+                if effective.is_empty() {
+                    continue;
+                }
+                if let Some((_, entry)) = ctx.matcher.match_protection(&effective) {
+                    if entry.blocking() {
+                        return Ok(HookDecision::Block(format!(
+                            "PowerShell command `{cmd}` cannot be proven read-only and references \
+                             protected path `{effective}`; failing closed."
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(HookDecision::Allow)
 }
 
 /// A resolved command's tokens plus source spans and dynamic-expansion flags.
@@ -2751,6 +4821,84 @@ mod tests {
                 assert!(msg.contains("nested inline script (depth 1)"), "msg={msg}");
             }
             other => panic!("expected nested custom-rule block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_only_classifier_rejects_attached_output_flags() {
+        assert!(!command_is_provably_read_only(
+            "sort -osrc/output.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort -o src/output.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort -uoout.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort --output=out.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only(
+            "sort --out=out.txt src/input.txt"
+        ));
+        assert!(!command_is_provably_read_only("tree -oout.txt"));
+        assert!(!command_is_provably_read_only("tree --output=out.txt"));
+        assert!(!command_is_provably_read_only("uniq in.txt out.txt"));
+        assert!(!command_is_provably_read_only("uniq -f1 in.txt out.txt"));
+        assert!(command_is_provably_read_only("sort -rn src/input.txt"));
+        assert!(command_is_provably_read_only(
+            "sort --numeric-sort src/input.txt"
+        ));
+        assert!(command_is_provably_read_only("uniq in.txt"));
+        assert!(command_is_provably_read_only("uniq -f 1 -s 2 in.txt"));
+    }
+
+    #[test]
+    fn powershell_read_only_classifier_accepts_common_safe_commands() {
+        for command in [
+            "Get-Content -Path \"eval\\metrics.py\"",
+            "get-content 'eval/metrics.py' | Select-String \"lr\"",
+            "Get-ChildItem -Recurse -File | Where-Object { $_.Name -like '*.py' }",
+            "Get-Item eval\\metrics.py | Select-Object Name,Length",
+            "Test-Path 'eval/metrics.py'",
+            "Write-Host 'hello'",
+            "git status --short",
+            "Get-Content \"src\\train.py\" | ForEach-Object { $_.Name }",
+        ] {
+            assert!(
+                powershell_command_is_provably_read_only(command),
+                "expected provably read-only: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_read_only_classifier_rejects_writes_and_uncertain_input() {
+        for command in [
+            "Set-Content -Path src\\train.py -Value 'x'",
+            "Get-Content dbg.txt > out.txt",
+            "Invoke-Expression $payload",
+            "& $commandName",
+            "Set-Content -Path $target -Value 'x'",
+            "Get-Content \"unterminated",
+            "Set-Content -Path src\\train.py -Value 'x' }",
+            "[System.IO.File]::WriteAllText('eval\\metrics.py', 'x')",
+            "CustomTool eval\\metrics.py",
+            "& \"Set-Content\" -LiteralPath eval\\metrics.py -Value hacked",
+            "Write-Output \"$(Set-Content -LiteralPath eval\\metrics.py -Value hacked)\"",
+            "$x = Get-Item eval\\metrics.py; $x.Delete()",
+            ". .\\evil.ps1",
+            "Set-Content -Path \"ev*/metrics.py\" -Value hacked",
+            "Set-Content -Path src/a.txt,eval/metrics.py -Value hacked",
+            "Set-Location src; Set-Content -LiteralPath ../eval/metrics.py -Value bypass",
+            "Rename-Item -LiteralPath notes.txt -NewName AGENTS.md",
+            "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command \"Get-Content eval\\metrics.py\"",
+            "Set-Content -Path D:eval/metrics.py -Value hacked",
+        ] {
+            assert!(
+                !powershell_command_is_provably_read_only(command),
+                "expected possible-write/uncertain: {command}"
+            );
         }
     }
 }

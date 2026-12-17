@@ -3,7 +3,9 @@
  * bounded subprocess invocation. Everything here is independent of Cordis so
  * the behavior can be tested outside the Harness.
  */
-import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** Tools that cannot modify project files; their pre-tool check is skipped. */
@@ -199,17 +201,96 @@ export function extractPowerShellWriteTargets(command, baseDir) {
   return targets
 }
 
+
+/**
+ * Mirror of the Rust `vault::project_hash` identifier for read-only activity
+ * marker checks (the JS bridge cannot call the binary when deciding whether a
+ * missing-config hook is a never-enabled project). Parity on the active OS is
+ * covered by the integration suite, which compares this value with the real
+ * binary's session-init vault directory.
+ * @param {string} projectRoot - project root path.
+ * @returns {string} lower-case SHA-256 hex identifier.
+ */
+export function projectHash(projectRoot) {
+  let canonical
+  try {
+    canonical = realpathSync.native === undefined
+      ? realpathSync(projectRoot)
+      : realpathSync.native(projectRoot)
+  } catch {
+    canonical = resolve(projectRoot)
+  }
+  let text = String(canonical)
+  if (text.startsWith('\\\\?\\UNC\\')) text = `\\\\${text.slice(8)}`
+  else if (text.startsWith('\\\\?\\')) text = text.slice(4)
+  let normalized = text.replaceAll('\\', '/')
+  // Match Rust `str::to_ascii_lowercase()`: only ASCII A-Z are folded;
+  // non-ASCII code points (e.g. `É`) keep their exact case.
+  if (process.platform === 'win32') normalized = normalized.replace(/[A-Z]/gu, ch => ch.toLowerCase())
+  normalized = normalized.replace(/\/+$/u, '')
+  return createHash('sha256').update(normalized, 'utf8').digest('hex')
+}
+
+/** Whether an audit directory contains persisted `.live`/`.activity` markers. */
+function auditHasActivityMarkers(auditDir) {
+  if (!existsSync(auditDir)) return false
+  try {
+    return readdirSync(auditDir).some(name => name.endsWith('.live') || name.endsWith('.activity'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Find a previously initialized project root among `startDir` and its ancestors
+ * using existing per-project activity markers matched by projectHash. Checks
+ * the default vault root and the project-local `.vault` directory at each
+ * ancestor (O(ancestor depth), no directory content scan). Custom vaults
+ * elsewhere cannot be located after config loss (documented limitation).
+ * @param {string} startDir - session/project directory to search upward from.
+ * @returns {string | null} original project root, or null when never initialized.
+ */
+export function findPreviouslyInitializedProject(startDir) {
+  if (typeof startDir !== 'string' || startDir.trim() === '') return null
+  const defaultVaultRoot = join(homedir(), '.local', 'share', 'veriguard', 'vault')
+  let current = resolve(startDir)
+  for (let depth = 0; depth < 64; depth += 1) {
+    const hash = projectHash(current)
+    for (const vaultRoot of [defaultVaultRoot, join(current, '.vault'), current]) {
+      if (auditHasActivityMarkers(join(vaultRoot, hash, 'audit'))) return current
+    }
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return null
+}
+
+/**
+ * Whether explicit global protection is enabled through the shared environment
+ * option (`VERIGUARD_GLOBAL_PROTECTION`). Kept in sync with the Rust binary's
+ * truthy parser (`1`, `true`, `yes`, `on`, case-insensitive).
+ * @param {NodeJS.ProcessEnv} [env] - environment to inspect.
+ * @returns {boolean} global protection enabled by environment.
+ */
+export function globalProtectionEnabled(env = process.env) {
+  const raw = env?.VERIGUARD_GLOBAL_PROTECTION
+  if (typeof raw !== 'string') return false
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase())
+}
+
 /**
  * Locate the VeriGuard project that governs one session directory.
  * @param {string} startDir - current session working directory.
  * @param {{ projectRoot?: string, requireProjectConfig?: boolean, projectConfigFile?: string }} config - bridge config.
  * @param {(path: string) => boolean} [exists] - filesystem probe, injectable for tests.
+ * @param {NodeJS.ProcessEnv} [env] - environment for global-protection flag.
  * @returns {{ root: string, configFile: string } | null} active project or null.
  */
-export function findProjectRoot(startDir, config, exists = existsSync) {
+export function findProjectRoot(startDir, config, exists = existsSync, env = process.env) {
   if (typeof startDir !== 'string' || startDir.trim() === '') return null
   const fileName = config.projectConfigFile ?? 'veriguard.toml'
-  const requireConfig = config.requireProjectConfig !== false
+  const requireConfig = config.requireProjectConfig !== false && !globalProtectionEnabled(env)
   if (typeof config.projectRoot === 'string' && config.projectRoot.trim() !== '') {
     const root = resolve(config.projectRoot)
     const configFile = join(root, fileName)
@@ -567,12 +648,15 @@ export async function runVeriguard(request) {
  * @param {string} command - VeriGuard subcommand.
  * @param {readonly string[]} [extra] - subcommand arguments.
  * @param {string | undefined} [configFile] - project config file to pass as `--config`.
+ * @param {boolean} [globalProtection] - pass the explicit global-protection opt-in.
  * @returns {string[]} argv tail.
  */
-export function veriguardArgs(projectRoot, command, extra = [], configFile = undefined) {
+export function veriguardArgs(projectRoot, command, extra = [], configFile = undefined, globalProtection = false) {
   return [
     ...(configFile === undefined ? [] : ['--config', configFile]),
-    '--project-root', projectRoot, command, ...extra,
+    '--project-root', projectRoot,
+    ...(globalProtection ? ['--global-protection'] : []),
+    command, ...extra,
   ]
 }
 

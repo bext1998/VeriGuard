@@ -365,7 +365,10 @@ pub enum PresetKind {
 /// The `ml-research` preset: explicit `[[protection.rules]]` for research
 /// assets, as `veriguard scan --preset ml-research` writes them into the
 /// project's `veriguard.toml`. Nothing is implicit — the user opens the file
-/// and sees every rule, and can retune any single path afterwards.
+/// and sees every rule, and can retune any single path afterwards. The preset
+/// also enables the research ML linter (preserving any explicitly configured
+/// detector values; omitted detectors default to true). External model review
+/// (`[cross_auditor].enabled`) is never turned on by a preset.
 pub fn research_preset_rules() -> Vec<ProtectionRule> {
     vec![
         ProtectionRule {
@@ -398,6 +401,11 @@ pub fn research_preset_rules() -> Vec<ProtectionRule> {
 /// legacy-locked via `[immutable].paths`) are added — a partial overlap must
 /// never cause the remaining research assets to be skipped. Returns how many
 /// rules were added.
+///
+/// The preset also enables the ML linter while preserving explicitly
+/// configured detector flags (detectors default to true when omitted).
+/// External model review is deliberately untouched: enabling
+/// `[cross_auditor].enabled` remains an explicit user choice.
 pub fn apply_preset(config: &mut crate::config::Config, rules: &[ProtectionRule]) -> usize {
     let mut added = 0usize;
     for r in rules {
@@ -419,6 +427,7 @@ pub fn apply_preset(config: &mut crate::config::Config, rules: &[ProtectionRule]
         });
         added += 1;
     }
+    config.ml_linter.enabled = true;
     added
 }
 
@@ -724,6 +733,20 @@ mod tests {
                 cfg.protection.rules.len() >= before_rules,
                 "{label}: user rules must be preserved"
             );
+            // ml-research enables the applicable research lint; external
+            // cross-model review is never enabled by the preset.
+            assert!(cfg.ml_linter.enabled, "{label}: preset must enable ML lint");
+            assert!(cfg.ml_linter.detect_silent_detach);
+            assert!(cfg.ml_linter.detect_inner_loop_heavy_ops);
+            assert!(cfg.ml_linter.detect_dataset_slicing);
+            assert!(cfg.ml_linter.detect_bare_except);
+            assert!(cfg.ml_linter.detect_quantization_bypass);
+            assert!(cfg.ml_linter.detect_vram_offload_cheating);
+            assert!(cfg.ml_linter.detect_benchmark_gaming);
+            assert!(
+                !cfg.cross_auditor.enabled,
+                "{label}: preset must not enable external model review"
+            );
             // Idempotent: a second run adds nothing and changes nothing.
             let snapshot = cfg.clone();
             assert_eq!(
@@ -733,6 +756,31 @@ mod tests {
             );
             assert_eq!(cfg, snapshot, "{label}: re-run must not change the config");
         }
+    }
+
+    #[test]
+    fn ml_research_preset_preserves_explicit_detector_settings() {
+        let rules = research_preset_rules();
+        let mut cfg = crate::config::Config::default();
+        cfg.ml_linter.detect_silent_detach = false;
+        cfg.ml_linter.detect_dataset_slicing = false;
+
+        let added = apply_preset(&mut cfg, &rules);
+        assert!(added > 0, "preset must add missing research rules");
+        assert!(cfg.ml_linter.enabled, "preset must enable the linter");
+        assert!(
+            !cfg.ml_linter.detect_silent_detach,
+            "explicit detector=false must be preserved"
+        );
+        assert!(
+            !cfg.ml_linter.detect_dataset_slicing,
+            "explicit detector=false must be preserved"
+        );
+        assert!(cfg.ml_linter.detect_benchmark_gaming);
+
+        let snapshot = cfg.clone();
+        assert_eq!(apply_preset(&mut cfg, &rules), 0);
+        assert_eq!(cfg, snapshot, "re-run must preserve the same settings");
     }
 
     #[test]

@@ -15,6 +15,7 @@ import {
   effectiveAuditTimeout,
   extractPowerShellWriteTargets,
   findProjectRoot,
+  globalProtectionEnabled,
   isLikelyMutatingTool,
   lastTexts,
   mapToolName,
@@ -96,7 +97,13 @@ test('findProjectRoot honors an explicit project root', () => {
       projectRoot: root,
       requireProjectConfig: true,
       projectConfigFile: 'missing.toml',
-    }), null)
+    }, undefined, {}), null)
+    const globalByEnv = findProjectRoot(tmpdir(), {
+      projectRoot: root,
+      requireProjectConfig: true,
+      projectConfigFile: 'missing.toml',
+    }, undefined, { VERIGUARD_GLOBAL_PROTECTION: '1' })
+    assert.equal(globalByEnv.root, root, 'global env enables defaults at a pinned root')
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -223,10 +230,23 @@ test('extractPowerShellWriteTargets finds common write cmdlets, flags, and redir
   assert.deepEqual(extractPowerShellWriteTargets('Copy-Item src/a.py eval/a.py', base), ['C:\\project\\src\\a.py', 'C:\\project\\eval\\a.py'])
 })
 
+test('globalProtectionEnabled recognizes truthy shared env values', () => {
+  for (const value of ['1', 'true', 'TRUE', 'yes', 'On']) {
+    assert.equal(globalProtectionEnabled({ VERIGUARD_GLOBAL_PROTECTION: value }), true, value)
+  }
+  for (const value of ['0', 'false', '', undefined]) {
+    assert.equal(globalProtectionEnabled({ VERIGUARD_GLOBAL_PROTECTION: value }), false, String(value))
+  }
+})
+
 test('veriguardArgs passes an explicit config file before the subcommand', () => {
   assert.deepEqual(
     veriguardArgs('C:/p', 'pre-tool', [], 'C:/p/custom.toml'),
     ['--config', 'C:/p/custom.toml', '--project-root', 'C:/p', 'pre-tool'],
+  )
+  assert.deepEqual(
+    veriguardArgs('C:/p', 'pre-tool', [], undefined, true),
+    ['--project-root', 'C:/p', '--global-protection', 'pre-tool'],
   )
 })
 

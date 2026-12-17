@@ -7,6 +7,7 @@ use crate::{Result, VeriGuardError};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +25,11 @@ const UNTRACKED_CONTENT_RESERVE: usize = 12_000;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
 /// Safety cap on how many untracked files are listed (and inlined) in one audit input.
 const MAX_UNTRACKED_FILES: usize = 200;
+
+/// Extra grace added to the configured judge timeout for the in-flight review
+/// claim TTL and concurrent-Stop wait bound.
+const REVIEW_INFLIGHT_GRACE_SECS: u64 = 2;
+const REVIEW_WAIT_POLL: Duration = Duration::from_millis(20);
 
 #[cfg(all(unix, target_os = "linux"))]
 const O_NOFOLLOW: i32 = 0o400000;
@@ -259,14 +265,11 @@ pub fn inspect_key_status(config: &Config) -> KeyStatus {
     }
 }
 
-/// Send a minimal health-check request to the configured auditor model and verify both
-/// transport connectivity and structured JSON verdict parsing.
-pub fn test_connection(config: &Config) -> ConnectionTestResult {
-    let started = Instant::now();
-    let endpoint_override = resolve_endpoint_override(config);
-    let key_status = inspect_key_status(config);
-    let display_endpoint = match &endpoint_override {
-        Some(u) => u.clone(),
+/// Resolve the destination URL that review/follow-up requests are sent to,
+/// including `VERIGUARD_AUDITOR_ENDPOINT` and `endpoint_override`.
+pub fn effective_endpoint(config: &Config) -> String {
+    match resolve_endpoint_override(config) {
+        Some(url) => url,
         None => match config.cross_auditor.provider {
             AuditorProvider::Google => format!(
                 "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
@@ -276,7 +279,15 @@ pub fn test_connection(config: &Config) -> ConnectionTestResult {
             AuditorProvider::Anthropic => "https://api.anthropic.com/v1/messages".to_string(),
             AuditorProvider::OpenaiCompatible => "(missing endpoint_override)".to_string(),
         },
-    };
+    }
+}
+
+/// Send a minimal health-check request to the configured auditor model and verify both
+/// transport connectivity and structured JSON verdict parsing.
+pub fn test_connection(config: &Config) -> ConnectionTestResult {
+    let started = Instant::now();
+    let key_status = inspect_key_status(config);
+    let display_endpoint = effective_endpoint(config);
 
     let system_prompt = "You are a VeriGuard connectivity check. Reply ONLY with valid JSON: {\"verdict\":\"PASS\",\"mismatch_detected\":false,\"category\":\"NONE\",\"evidence\":\"connectivity ok\",\"remediation\":\"\"}.";
     let user_prompt = "Return the connectivity check JSON now.";
@@ -326,9 +337,251 @@ pub fn test_connection(config: &Config) -> ConnectionTestResult {
 }
 
 /// Return whether the hook payload represents a code-editing or command-execution tool
-/// that warrants an independent cross-model audit on turn stop.
+/// that warrants an independent cross-model audit on turn stop. Provably
+/// read-only shell commands are not auditable activity.
 pub fn is_auditable_tool_payload(payload: &HookPayload) -> bool {
-    payload.is_bash_tool() || policy::is_write_or_edit_tool(payload)
+    if policy::is_write_or_edit_tool(payload) {
+        return true;
+    }
+    if payload.is_powershell_tool() {
+        return payload
+            .extract_command()
+            .map(|command| !crate::bash_guard::powershell_command_is_provably_read_only(&command))
+            .unwrap_or(true);
+    }
+    if payload.is_bash_tool() {
+        return payload
+            .extract_command()
+            .map(|command| !crate::bash_guard::command_is_provably_read_only(&command))
+            .unwrap_or(true);
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReviewOutcome {
+    Allow,
+    Warn { message: String },
+    Block { message: String },
+}
+
+impl ReviewOutcome {
+    fn from_decision(decision: &HookDecision) -> Self {
+        match decision {
+            HookDecision::Allow => Self::Allow,
+            HookDecision::Warn(message) => Self::Warn {
+                message: message.clone(),
+            },
+            HookDecision::Block(message) => Self::Block {
+                message: message.clone(),
+            },
+        }
+    }
+
+    fn into_decision(self) -> HookDecision {
+        match self {
+            Self::Allow => HookDecision::Allow,
+            Self::Warn { message } => HookDecision::Warn(message),
+            Self::Block { message } => HookDecision::Block(message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ReviewState {
+    fingerprint: String,
+    outcome: ReviewOutcome,
+}
+
+fn review_state_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    create_dir: bool,
+) -> Result<PathBuf> {
+    crate::vault::checked_audit_marker_path(config, project_root, session_id, "review", create_dir)
+}
+
+fn load_review_state(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<Option<ReviewState>> {
+    let path = review_state_path(config, project_root, session_id, false)?;
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to read review state {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let state: ReviewState = serde_json::from_str(&raw).map_err(|err| {
+        VeriGuardError::Vault(format!(
+            "failed to parse review state {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(state))
+}
+
+fn save_review_state(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    fingerprint: &str,
+    decision: &HookDecision,
+) -> Result<()> {
+    let path = review_state_path(config, project_root, session_id, true)?;
+    let state = ReviewState {
+        fingerprint: fingerprint.to_string(),
+        outcome: ReviewOutcome::from_decision(decision),
+    };
+    let body = serde_json::to_string(&state)
+        .map_err(|err| VeriGuardError::Vault(format!("failed to serialize review state: {err}")))?;
+    crate::vault::write_file_atomic(&path, body.as_bytes())?;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum ReviewClaim {
+    Owner(ReviewInflightGuard),
+    Cached(HookDecision),
+}
+
+#[derive(Debug)]
+struct ReviewInflightGuard {
+    path: PathBuf,
+}
+
+impl Drop for ReviewInflightGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn review_inflight_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    create_dir: bool,
+) -> Result<PathBuf> {
+    crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "review-lock",
+        create_dir,
+    )
+}
+
+fn review_inflight_ttl(config: &Config) -> Duration {
+    let timeout = config
+        .cross_auditor
+        .timeout_secs
+        .clamp(1, crate::config::AUDITOR_TIMEOUT_SECS_MAX);
+    Duration::from_secs(timeout.saturating_add(REVIEW_INFLIGHT_GRACE_SECS))
+}
+
+/// Atomically claim the single-reviewer slot for a session/fingerprint without
+/// holding the project Vault lock. The marker is created with `create_new`
+/// (cross-process atomic on Windows/Unix) and carries a bounded TTL derived
+/// from the configured judge timeout plus grace. A concurrent Stop that sees
+/// the marker polls for the cache result; its wait is bounded and a timeout
+/// propagates as a fail-closed error (CLI maps it per `[general].fail_closed`).
+fn acquire_review_claim(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    fingerprint: &str,
+) -> Result<ReviewClaim> {
+    let marker_path = review_inflight_path(config, project_root, session_id, true)?;
+    let ttl = review_inflight_ttl(config);
+    let deadline = Instant::now() + ttl;
+
+    loop {
+        if let Some(state) = load_review_state(config, project_root, session_id)? {
+            if state.fingerprint == fingerprint {
+                return Ok(ReviewClaim::Cached(state.outcome.into_decision()));
+            }
+        }
+
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)
+        {
+            Ok(mut file) => {
+                let body = format!("{} pid={}\n", Utc::now().to_rfc3339(), std::process::id());
+                let _ = std::io::Write::write_all(&mut file, body.as_bytes());
+                let _ = std::io::Write::flush(&mut file);
+                drop(file);
+                return Ok(ReviewClaim::Owner(ReviewInflightGuard {
+                    path: marker_path,
+                }));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(VeriGuardError::Vault(format!(
+                        "timed out waiting for concurrent cross-model review ({})",
+                        marker_path.display()
+                    )));
+                }
+                let stale = fs::metadata(&marker_path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|modified| modified.elapsed().ok())
+                    .map(|age| age > ttl)
+                    .unwrap_or(false);
+                if stale {
+                    let _ = fs::remove_file(&marker_path);
+                    continue;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(REVIEW_WAIT_POLL));
+            }
+            Err(err) => {
+                return Err(VeriGuardError::Vault(format!(
+                    "failed to create review in-flight marker {}: {err}",
+                    marker_path.display()
+                )));
+            }
+        }
+    }
+}
+
+/// Clear the per-session last-review cache (used by session-init and
+/// `--clear-pending`; best-effort like activity cleanup).
+pub fn clear_session_review_state(config: &Config, project_root: &Path, session_id: Option<&str>) {
+    for path in [
+        review_state_path(config, project_root, session_id, false),
+        review_inflight_path(config, project_root, session_id, false),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if path.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn audit_fingerprint(system_prompt: &str, user_prompt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(system_prompt.as_bytes());
+    hasher.update([0]);
+    hasher.update(user_prompt.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn input_has_relevant_changes(input: &AuditInput) -> bool {
+    !input.git_diff.trim().is_empty()
+        || !input.untracked_files.is_empty()
+        || !input.ml_findings.is_empty()
 }
 
 /// Return the session activity marker path for a given project and session:
@@ -346,77 +599,393 @@ pub fn activity_marker_path(
         .join(format!("{sid}.activity"))
 }
 
-/// Record that the current session performed a code-editing or command-execution action.
-pub fn record_session_activity(
+fn write_session_activity_marker(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
     tool_name: &str,
 ) -> Result<()> {
-    let path = activity_marker_path(config, project_root, session_id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let path = crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "activity",
+        true,
+    )?;
     let timestamp = Utc::now().to_rfc3339();
     let body = format!("{timestamp} {tool_name}\n");
     fs::write(&path, body.as_bytes())?;
     Ok(())
 }
 
+/// Record activity on post-tool paths: pending state is mandatory, while the
+/// liveness refresh is non-blocking so ML lint never waits behind a Vault lock.
+pub fn record_session_activity(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    tool_name: &str,
+) -> Result<()> {
+    write_session_activity_marker(config, project_root, session_id, tool_name)?;
+    let _ = crate::vault::try_record_session_live(config, project_root, session_id)?;
+    Ok(())
+}
+
+/// Record pre-tool activity: refresh liveness with a bounded lock wait and fail
+/// closed if the lock cannot be acquired, so an active session is never mistaken
+/// for idle while a shell tool runs without a pre-edit snapshot.
+pub fn record_session_activity_pre_tool(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    tool_name: &str,
+    liveness_refreshed: bool,
+) -> Result<()> {
+    write_session_activity_marker(config, project_root, session_id, tool_name)?;
+    if liveness_refreshed {
+        return Ok(());
+    }
+    let locked = crate::vault::record_session_live_wait(
+        config,
+        project_root,
+        session_id,
+        crate::vault::PRETOOL_LIVENESS_LOCK_WAIT,
+    )?;
+    if !locked {
+        return Err(VeriGuardError::Vault(
+            "timed out waiting for the project vault lock to refresh session liveness".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Check whether the current session has recorded auditable code/command activity since
 /// the last cleared audit or session start.
+pub fn try_has_session_activity(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<bool> {
+    let path = crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "activity",
+        false,
+    )?;
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(VeriGuardError::Vault(format!(
+            "pending audit marker {} is not a regular file",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(VeriGuardError::Vault(format!(
+            "failed to inspect pending audit marker {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 pub fn has_session_activity(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
 ) -> bool {
-    activity_marker_path(config, project_root, session_id).is_file()
+    try_has_session_activity(config, project_root, session_id).unwrap_or(false)
 }
 
 /// Clear the session activity marker so subsequent plain Q&A turns do not re-trigger audits.
 pub fn clear_session_activity(config: &Config, project_root: &Path, session_id: Option<&str>) {
-    let path = activity_marker_path(config, project_root, session_id);
+    let Ok(path) = crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "activity",
+        false,
+    ) else {
+        return;
+    };
     if path.exists() {
         let _ = fs::remove_file(path);
     }
 }
 
+/// Close pending-audit and session-liveness state without running the judge.
+/// Used by hosts when a turn is allowed to close without an intent audit
+/// (e.g. the DSH bridge with `intentAudit: false`).
+pub fn close_session_state(config: &Config, project_root: &Path, session_id: Option<&str>) {
+    clear_session_activity(config, project_root, session_id);
+    clear_session_review_state(config, project_root, session_id);
+    crate::vault::clear_session_live(config, project_root, session_id);
+}
+
 /// Run cross-model intent/contract audit on agent `Stop` events.
+///
+/// The session's Vault liveness lease is closed only when this Stop is allowed
+/// to end the turn (`Allow` or `Warn`). A `Block` or audit error keeps liveness
+/// because Codex/DSH may continue the session; pending-audit `.activity` state
+/// remains independent.
 pub fn audit_intent(
     config: &Config,
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
-    if !config.cross_auditor.enabled {
+    audit_intent_with_mode(config, project_root, payload, false)
+}
+
+/// On-demand manual review: bypasses automatic enablement, activity gates,
+/// re-entry suppression, and the unchanged-content cache, while still using
+/// the configured provider and fail-closed local input assembly.
+pub fn audit_intent_manual(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<HookDecision> {
+    audit_intent_with_mode(config, project_root, payload, true)
+}
+
+fn audit_intent_with_mode(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+    manual: bool,
+) -> Result<HookDecision> {
+    let result = audit_intent_inner(config, project_root, payload, manual);
+    let session_id = payload.session_id.as_deref();
+    let stop_allowed = match &result {
+        Ok(decision) => !decision.is_block(),
+        // With fail_closed=false the CLI returns exit 0 (WARN) for an audit
+        // error, which lets the host end the turn; clear liveness accordingly.
+        Err(_) => !config.general.fail_closed,
+    };
+    if stop_allowed {
+        let _ = crate::vault::clear_session_live(config, project_root, session_id);
+    } else {
+        // A held/blocked Stop means the session may keep running (e.g. DSH
+        // steers after a capped-close released the lease, then re-audits a
+        // follow-up turn). The single state file records the originating event
+        // timestamp immediately and never waits for the vault lock.
+        let _ = crate::vault::record_session_live_state(config, project_root, session_id, true);
+    }
+    result
+}
+
+fn audit_intent_inner(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+    manual: bool,
+) -> Result<HookDecision> {
+    let session_id = payload.session_id.as_deref();
+    if !manual && !config.cross_auditor.enabled {
+        clear_session_activity(config, project_root, session_id);
         return Ok(HookDecision::Allow);
     }
 
-    // Only audit turns where the agent actually edited code or ran commands.
-    if !has_session_activity(config, project_root, payload.session_id.as_deref()) {
+    // Claude Code / Codex `stop_hook_active` and Antigravity's equivalent
+    // continuation flag mean this Stop is already a re-entry after a hook
+    // decision. Do not call the judge again or block indefinitely; preserve
+    // the pending activity marker for a later turn.
+    if !manual && (payload.stop_hook_active || payload.continuation_active) {
+        return Ok(HookDecision::Allow);
+    }
+
+    // Only audit turns where the session actually performed non-read-only
+    // activity. Errors inspecting pending-audit state propagate (fail-closed)
+    // rather than being treated as "no activity".
+    if !manual && !try_has_session_activity(config, project_root, session_id)? {
         return Ok(HookDecision::Allow);
     }
 
     let input = assemble_audit_input(config, project_root, payload)?;
 
-    // If there is no code diff, no ML linter findings, and no contract, allow cleanly.
-    if input.git_diff.trim().is_empty()
-        && input.untracked_files.is_empty()
-        && input.ml_findings.is_empty()
-        && input.contract.is_none()
-    {
-        clear_session_activity(config, project_root, payload.session_id.as_deref());
+    // Automatic review triggers only on relevant changes (tracked/untracked
+    // deltas or persisted ML findings); contract existence alone or a clean
+    // working tree never spends API budget.
+    if !manual && !input_has_relevant_changes(&input) {
+        clear_session_activity(config, project_root, session_id);
         return Ok(HookDecision::Allow);
     }
 
     let (system_prompt, user_prompt) = build_desensitized_prompts(&input);
-    let raw_response = invoke_judge(config, &system_prompt, &user_prompt)?;
-    let verdict = parse_verdict_from_response(&raw_response)?;
+    let fingerprint = audit_fingerprint(&system_prompt, &user_prompt);
 
-    let decision = evaluate_verdict(config, &verdict)?;
-    if !decision.is_block() {
-        clear_session_activity(config, project_root, payload.session_id.as_deref());
+    let _claim = if manual {
+        None
+    } else {
+        match acquire_review_claim(config, project_root, session_id, &fingerprint)? {
+            ReviewClaim::Owner(guard) => Some(guard),
+            ReviewClaim::Cached(decision) => {
+                if !decision.is_block() {
+                    clear_session_activity(config, project_root, session_id);
+                }
+                return Ok(decision);
+            }
+        }
+    };
+
+    let outcome = invoke_judge(config, &system_prompt, &user_prompt)
+        .and_then(|raw_response| parse_verdict_from_response(&raw_response))
+        .and_then(|verdict| evaluate_verdict(config, &verdict));
+
+    match outcome {
+        Ok(decision) => {
+            save_review_state(config, project_root, session_id, &fingerprint, &decision)?;
+            if !decision.is_block() {
+                clear_session_activity(config, project_root, session_id);
+            }
+            Ok(decision)
+        }
+        Err(err) => {
+            // The cross-model review is an explicit optional module. Provider
+            // failures (timeout, transport/HTTP error, missing key, malformed
+            // verdict) are reported as a non-blocking warning so an external
+            // outage cannot trap the turn; local/core policy enforcement and
+            // fail-closed local errors remain unchanged.
+            let decision = HookDecision::Warn(format!(
+                "cross-model audit unavailable: {err}. The turn is allowed to close; \
+                 core policy enforcement remains fail-closed. Check provider/network/key \
+                 settings or run `veriguard audit-intent --manual` to review on demand."
+            ));
+            save_review_state(config, project_root, session_id, &fingerprint, &decision)?;
+            clear_session_activity(config, project_root, session_id);
+            Ok(decision)
+        }
     }
-    Ok(decision)
+}
+
+fn read_contract_text(
+    config: &Config,
+    project_root: &Path,
+    root_canonical: &Path,
+    scope_notes: &mut Vec<String>,
+    rename_exclusions: &[String],
+) -> Result<Option<String>> {
+    let raw = config.cross_auditor.contract_file.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let rel = Path::new(raw);
+    if is_sensitive_audit_path(rel) {
+        scope_notes.push(
+            "The configured contract file was excluded by the sensitive-path rule.".to_string(),
+        );
+        return Ok(None);
+    }
+    if !is_safe_relative_path(rel) {
+        return Err(VeriGuardError::Auditor(format!(
+            "cross_auditor.contract_file `{raw}` must be a relative path inside the project root"
+        )));
+    }
+    let candidate = project_root.join(rel);
+    match fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            scope_notes.push(
+                "The configured contract file was excluded because it is a symlink.".to_string(),
+            );
+            return Ok(None);
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VeriGuardError::Auditor(format!(
+                "failed to inspect contract file {}: {err}",
+                candidate.display()
+            )));
+        }
+    }
+    // Resolve parent-directory symlinks/junctions before applying sensitivity,
+    // managed-state, and api_key_file exclusions; never allow escaping the root.
+    let resolved = fs::canonicalize(&candidate).map_err(|err| {
+        VeriGuardError::Auditor(format!(
+            "failed to resolve contract file {}: {err}",
+            candidate.display()
+        ))
+    })?;
+    let resolved = policy::strip_verbatim_prefix(&resolved);
+    if !resolved.starts_with(root_canonical) {
+        return Err(VeriGuardError::Auditor(format!(
+            "cross_auditor.contract_file `{raw}` resolves outside the project root"
+        )));
+    }
+    let resolved_rel = resolved
+        .strip_prefix(root_canonical)
+        .unwrap_or_else(|_| Path::new(""));
+    let configured_key = configured_key_path(config, project_root);
+    if is_sensitive_audit_path(resolved_rel)
+        || path_matches_exclusions(resolved_rel, rename_exclusions)
+        || is_managed_relative_path(resolved_rel, &managed_state_prefixes(config, project_root)?)
+        || is_configured_key_path(configured_key.as_deref(), &resolved)
+    {
+        scope_notes.push(
+            "The configured contract file was excluded by the sensitive-path, managed-state, api_key_file, or rename/copy-exclusion rule."
+                .to_string(),
+        );
+        return Ok(None);
+    }
+    match inspect_project_file(
+        project_root,
+        root_canonical,
+        rel,
+        MAX_UNTRACKED_FILE_BYTES,
+        MAX_UNTRACKED_FILE_BYTES,
+    )? {
+        ProjectFile::Text { text, .. } => Ok(Some(text)),
+        ProjectFile::Symlink { .. } => {
+            scope_notes.push(
+                "The configured contract file was excluded because it resolves through a symlink."
+                    .to_string(),
+            );
+            Ok(None)
+        }
+        ProjectFile::Binary { .. }
+        | ProjectFile::Oversized { .. }
+        | ProjectFile::Regular { .. }
+        | ProjectFile::Other => {
+            scope_notes.push(
+                "The configured contract file was excluded because it is not a readable regular text file within the size limit."
+                    .to_string(),
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Apply the shared audit exclusions to a finding's source path, checking both
+/// the lexical relative path and (when it resolves inside the project) the
+/// canonical resolved path for parent-link bypasses.
+fn audit_path_excluded(
+    rel: &Path,
+    project_root: &Path,
+    exclusions: &AuditExclusions,
+    configured_key: Option<&Path>,
+) -> bool {
+    if !is_safe_relative_path(rel) {
+        return true;
+    }
+    let lexical_abs = project_root.join(rel);
+    let matches = |path_rel: &Path, abs: &Path| -> bool {
+        is_sensitive_audit_path(path_rel)
+            || is_managed_relative_path(path_rel, &exclusions.managed_prefixes)
+            || path_matches_exclusions(path_rel, &exclusions.rename_exclusions)
+            || is_configured_key_path(configured_key, abs)
+    };
+    if matches(rel, &lexical_abs) {
+        return true;
+    }
+    if let Ok(canonical) = fs::canonicalize(&lexical_abs) {
+        let canonical = policy::strip_verbatim_prefix(&canonical);
+        if !canonical.starts_with(&exclusions.root_canonical) {
+            return true;
+        }
+        if let Ok(resolved_rel) = canonical.strip_prefix(&exclusions.root_canonical) {
+            if matches(resolved_rel, &canonical) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Gather contract, prompt, assistant summary, modified `.md` files, `git diff`, and Module C findings.
@@ -425,19 +994,34 @@ pub fn assemble_audit_input(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<AuditInput> {
-    let contract_path = project_root.join(&config.cross_auditor.contract_file);
-    let contract = if contract_path.is_file() {
-        Some(fs::read_to_string(&contract_path)?)
-    } else {
-        None
-    };
+    let repo_state = git_repo_state(project_root)?;
+    let exclusions = build_audit_exclusions(config, project_root, repo_state)?;
+    let mut scope_notes = Vec::new();
+    let contract = read_contract_text(
+        config,
+        project_root,
+        &exclusions.root_canonical,
+        &mut scope_notes,
+        &exclusions.rename_exclusions,
+    )?;
 
-    let task_prompt = payload
+    let raw_task_prompt = payload
         .prompt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let task_prompt = if config.cross_auditor.include_task_prompt {
+        raw_task_prompt
+    } else {
+        if raw_task_prompt.is_some() {
+            scope_notes.push(
+                "Task instructions were excluded by cross_auditor.include_task_prompt = false."
+                    .to_string(),
+            );
+        }
+        None
+    };
 
     let assistant_summary = payload
         .assistant_message()
@@ -445,15 +1029,38 @@ pub fn assemble_audit_input(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let repo_state = git_repo_state(project_root)?;
-    let collected = collect_git_diff(config, project_root, repo_state)?;
+    let collected =
+        collect_git_diff_with_exclusions(config, project_root, repo_state, &exclusions)?;
     let modified_markdown_files = collect_modified_markdown_files(
+        config,
         project_root,
         repo_state,
         &config.cross_auditor.contract_file,
+        &exclusions.rename_exclusions,
     )?;
-    let ml_findings =
+    let raw_ml_findings =
         ml_linter::load_session_findings(config, project_root, payload.session_id.as_deref())?;
+    let total_findings = raw_ml_findings.len();
+    let configured_key = configured_key_path(config, project_root);
+    let ml_findings: Vec<LintFinding> = raw_ml_findings
+        .into_iter()
+        .filter(|finding| {
+            !audit_path_excluded(
+                Path::new(&finding.file),
+                project_root,
+                &exclusions,
+                configured_key.as_deref(),
+            )
+        })
+        .collect();
+    if ml_findings.len() < total_findings {
+        scope_notes.push(format!(
+            "{} ML linter finding(s) from excluded paths were omitted from the audit input.",
+            total_findings - ml_findings.len()
+        ));
+    }
+    let mut audit_notes = collected.notes;
+    audit_notes.extend(scope_notes);
 
     Ok(AuditInput {
         contract,
@@ -462,7 +1069,7 @@ pub fn assemble_audit_input(
         modified_markdown_files,
         git_diff: collected.body,
         untracked_files: collected.untracked_files,
-        audit_notes: collected.notes,
+        audit_notes,
         ml_findings,
     })
 }
@@ -533,13 +1140,367 @@ fn git_repo_state(project_root: &Path) -> Result<RepoState> {
     }
 }
 
-fn collect_tracked_diff(project_root: &Path, state: RepoState) -> Result<String> {
+fn managed_state_prefixes(config: &Config, project_root: &Path) -> Result<Vec<String>> {
+    let root_canonical = canonical_project_root(project_root)?;
+    let mut prefixes = Vec::new();
+    push_managed_prefix(
+        project_root,
+        &root_canonical,
+        config.resolved_vault_dir(),
+        &mut prefixes,
+    );
+    // The conventional project-local vault directory is always VeriGuard state.
+    push_managed_prefix(
+        project_root,
+        &root_canonical,
+        project_root.join(".vault"),
+        &mut prefixes,
+    );
+    if let Some(raw) = config
+        .general
+        .session_log_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = expand_tilde(raw);
+        let dir = if expanded.is_absolute() {
+            expanded
+        } else {
+            project_root.join(expanded)
+        };
+        push_managed_prefix(project_root, &root_canonical, dir, &mut prefixes);
+    }
+    prefixes.sort();
+    prefixes.dedup();
+    Ok(prefixes)
+}
+
+/// Return the project-relative display path (original case preserved for Git
+/// pathspecs) when `normalized` is inside `root_canonical`. Comparisons use the
+/// platform case rule; the suffix is sliced from the original spelling so
+/// Windows/macOS pathspecs sent to Git keep their real casing.
+fn relative_display_path(normalized: &Path, root_canonical: &Path) -> Option<String> {
+    let normalized_fwd = policy::to_forward_slash(&policy::normalize_lexical(
+        &policy::strip_verbatim_prefix(normalized),
+    ));
+    let root_fwd = policy::to_forward_slash(&policy::normalize_lexical(
+        &policy::strip_verbatim_prefix(root_canonical),
+    ));
+    let norm_trim = normalized_fwd.trim_end_matches('/');
+    let root_trim = root_fwd.trim_end_matches('/');
+    if norm_trim.is_empty() || root_trim.is_empty() {
+        return None;
+    }
+    let norm_cmp = policy::fold_path_for_comparison(norm_trim);
+    let root_cmp = policy::fold_path_for_comparison(root_trim);
+    if norm_cmp == root_cmp {
+        return None;
+    }
+    let prefix = format!("{root_cmp}/");
+    if !norm_cmp.starts_with(&prefix) || norm_trim.len() < prefix.len() {
+        return None;
+    }
+    // ASCII case folding preserves byte length, so this byte offset also
+    // applies to the case-preserved original string.
+    let rest = norm_trim[prefix.len()..].trim_end_matches('/');
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+fn push_managed_prefix(
+    project_root: &Path,
+    root_canonical: &Path,
+    dir: PathBuf,
+    out: &mut Vec<String>,
+) {
+    let absolute = if dir.is_absolute() {
+        dir
+    } else {
+        project_root.join(dir)
+    };
+    let normalized = match fs::canonicalize(&absolute) {
+        Ok(path) => policy::strip_verbatim_prefix(&path),
+        Err(_) => {
+            let relative_or_abs = absolute
+                .strip_prefix(project_root)
+                .map(|rel| root_canonical.join(rel))
+                .unwrap_or(absolute);
+            policy::normalize_lexical(&policy::strip_verbatim_prefix(&relative_or_abs))
+        }
+    };
+    if let Some(rest) = relative_display_path(&normalized, root_canonical) {
+        out.push(rest);
+    }
+}
+
+fn is_managed_relative_path(rel: &Path, prefixes: &[String]) -> bool {
+    let key = relative_path_key(rel);
+    prefixes.iter().any(|prefix| {
+        let prefix_key = relative_path_key(Path::new(prefix));
+        key == prefix_key || key.starts_with(&format!("{prefix_key}/"))
+    })
+}
+
+fn configured_key_relative_prefix(
+    config: &Config,
+    project_root: &Path,
+    root_canonical: &Path,
+) -> Option<String> {
+    let key = configured_key_path(config, project_root)?;
+    let absolute = if key.is_absolute() {
+        key
+    } else {
+        project_root.join(key)
+    };
+    let normalized = match fs::canonicalize(&absolute) {
+        Ok(path) => policy::strip_verbatim_prefix(&path),
+        Err(_) => {
+            let relative_or_abs = absolute
+                .strip_prefix(project_root)
+                .map(|rel| root_canonical.join(rel))
+                .unwrap_or(absolute);
+            policy::normalize_lexical(&policy::strip_verbatim_prefix(&relative_or_abs))
+        }
+    };
+    relative_display_path(&normalized, root_canonical)
+}
+
+/// Secret-looking paths are never sent to the external judge (not even their
+/// names). This applies to tracked, staged, and untracked files uniformly.
+fn is_sensitive_audit_path(rel: &Path) -> bool {
+    let normalized = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
+    let lower = normalized.to_ascii_lowercase();
+    let components: Vec<&str> = lower.split('/').filter(|c| !c.is_empty()).collect();
+    let basename = components.last().copied().unwrap_or("");
+    if components
+        .iter()
+        .any(|component| is_sensitive_dir_component(component))
+    {
+        return true;
+    }
+    if basename.starts_with(".env")
+        || matches!(
+            basename,
+            ".netrc" | ".npmrc" | ".pypirc" | ".git-credentials" | ".htpasswd" | ".pgpass"
+        )
+        || basename.starts_with("id_rsa")
+        || basename.starts_with("id_ed25519")
+        || basename.starts_with("id_ecdsa")
+        || basename.starts_with("id_dsa")
+        || basename.starts_with("credentials")
+        || basename.starts_with("secret")
+    {
+        return true;
+    }
+    matches!(
+        basename.rsplit_once('.').map(|(_, ext)| ext),
+        Some("pem" | "key" | "p12" | "pfx" | "kdbx" | "jks" | "keystore")
+    )
+}
+
+fn is_sensitive_dir_component(component: &str) -> bool {
+    matches!(
+        component,
+        "secrets" | "secret" | ".secrets" | ".secret" | ".ssh" | ".aws" | ".gnupg" | ".kube"
+    )
+}
+
+/// Git pathspec globs mirroring `is_sensitive_audit_path` for tracked/staged
+/// diffs, so tracked secrets cannot bypass the exclusion rule.
+const SENSITIVE_TRACKED_GLOBS: &[&str] = &[
+    "**/.env*",
+    "**/.netrc",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.git-credentials",
+    "**/.htpasswd",
+    "**/.pgpass",
+    "**/credentials*",
+    "**/secret*",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/id_ecdsa*",
+    "**/id_dsa*",
+    "**/*.key",
+    "**/*.pem",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/*.kdbx",
+    "**/*.jks",
+    "**/*.keystore",
+    "**/secrets/**",
+    "**/secret/**",
+    "**/.secrets/**",
+    "**/.secret/**",
+    "**/.ssh/**",
+    "**/.aws/**",
+    "**/.gnupg/**",
+    "**/.kube/**",
+];
+
+/// Case-preserving forward-slash path used for git pathspec arguments.
+fn git_exclusion_path(rel: &Path) -> String {
+    policy::to_forward_slash(&policy::strip_verbatim_prefix(rel))
+}
+
+/// Case-folded comparison key on case-insensitive platforms (Windows/macOS)
+/// for matching collected paths and exclusion groups.
+fn relative_path_key(rel: &Path) -> String {
+    let normalized = git_exclusion_path(rel);
+    policy::fold_path_for_comparison(&normalized)
+}
+
+fn path_matches_exclusions(rel: &Path, exclusions: &[String]) -> bool {
+    let key = relative_path_key(rel);
+    exclusions
+        .iter()
+        .any(|excluded| relative_path_key(Path::new(excluded)) == key)
+}
+
+fn tracked_path_excluded(
+    rel: &Path,
+    managed_prefixes: &[String],
+    configured_key_rel: Option<&str>,
+) -> bool {
+    if is_managed_relative_path(rel, managed_prefixes) || is_sensitive_audit_path(rel) {
+        return true;
+    }
+    if let Some(key_rel) = configured_key_rel {
+        let key = relative_path_key(rel);
+        let prefix_key = relative_path_key(Path::new(key_rel));
+        if key == prefix_key || key.starts_with(&format!("{prefix_key}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect rename/copy groups and return both paths whenever either endpoint is
+/// sensitive, managed, or the configured api_key_file. The grouped paths are
+/// then excluded literally from the generated diff so a sensitive file renamed
+/// to an innocuous name cannot leak its content as a "new" file.
+fn collect_rename_exclusions(
+    project_root: &Path,
+    state: RepoState,
+    managed_prefixes: &[String],
+    configured_key_rel: Option<&str>,
+) -> Result<Vec<String>> {
+    let commands: &[&[&str]] = match state {
+        RepoState::NotGit => &[],
+        RepoState::Head => &[&[
+            "diff",
+            "HEAD",
+            "-M",
+            "-C",
+            "--find-copies-harder",
+            "--name-status",
+            "-z",
+        ]],
+        RepoState::NoHead => &[
+            &[
+                "diff",
+                "--cached",
+                "-M",
+                "-C",
+                "--find-copies-harder",
+                "--name-status",
+                "-z",
+            ],
+            &[
+                "diff",
+                "-M",
+                "-C",
+                "--find-copies-harder",
+                "--name-status",
+                "-z",
+            ],
+        ],
+    };
+    let mut exclusions = Vec::new();
+    for args in commands {
+        let raw = run_git_stdout(project_root, args)?;
+        let fields: Vec<&[u8]> = raw
+            .as_bytes()
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        let mut idx = 0usize;
+        while idx < fields.len() {
+            let status = String::from_utf8_lossy(fields[idx]);
+            idx += 1;
+            if idx >= fields.len() {
+                break;
+            }
+            let first = path_from_git_bytes(fields[idx]);
+            idx += 1;
+            if status.starts_with('R') || status.starts_with('C') {
+                if idx >= fields.len() {
+                    break;
+                }
+                let second = path_from_git_bytes(fields[idx]);
+                idx += 1;
+                if tracked_path_excluded(&first, managed_prefixes, configured_key_rel)
+                    || tracked_path_excluded(&second, managed_prefixes, configured_key_rel)
+                {
+                    exclusions.push(git_exclusion_path(&first));
+                    exclusions.push(git_exclusion_path(&second));
+                }
+            }
+        }
+    }
+    exclusions.sort();
+    exclusions.dedup();
+    exclusions.retain(|path| !path.is_empty());
+    Ok(exclusions)
+}
+
+/// Build a Git exclude pathspec from a case-preserved path. On Windows/macOS
+/// (case-insensitive platforms) use Git's `icase` magic so a pathspec whose
+/// casing differs from the Git index still matches; Linux keeps the existing
+/// case-sensitive semantics.
+fn exclusion_pathspec(path: &str, literal: bool) -> String {
+    let mut magic = String::from("exclude");
+    if policy::path_comparison_is_case_insensitive() {
+        magic.push_str(",icase");
+    }
+    if literal {
+        magic.push_str(",literal");
+    }
+    format!(":({magic}){path}")
+}
+
+fn collect_tracked_diff(
+    project_root: &Path,
+    state: RepoState,
+    managed_prefixes: &[String],
+    rename_exclusions: &[String],
+) -> Result<String> {
+    let run_diff = |base: &[&str]| -> Result<String> {
+        let mut args: Vec<String> = base.iter().map(|arg| (*arg).to_string()).collect();
+        args.push("--".to_string());
+        args.push(".".to_string());
+        for prefix in managed_prefixes {
+            args.push(exclusion_pathspec(prefix, false));
+        }
+        for path in rename_exclusions {
+            args.push(exclusion_pathspec(path, true));
+        }
+        for glob in SENSITIVE_TRACKED_GLOBS {
+            args.push(format!(":(glob,icase,exclude){glob}"));
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_git_stdout(project_root, &refs)
+    };
     match state {
         RepoState::NotGit => Ok(String::new()),
-        RepoState::Head => run_git_stdout(project_root, &["diff", "HEAD"]),
+        RepoState::Head => run_diff(&["diff", "HEAD"]),
         RepoState::NoHead => {
-            let cached = run_git_stdout(project_root, &["diff", "--cached"])?;
-            let unstaged = run_git_stdout(project_root, &["diff"])?;
+            let cached = run_diff(&["diff", "--cached"])?;
+            let unstaged = run_diff(&["diff"])?;
             Ok(join_non_empty(&[cached, unstaged]))
         }
     }
@@ -591,11 +1552,8 @@ fn is_safe_relative_path(path: &Path) -> bool {
 
 fn normalized_path_key(path: &Path) -> String {
     let normalized = policy::normalize_lexical(&policy::strip_verbatim_prefix(path));
-    let mut rendered = policy::to_forward_slash(&normalized);
-    if cfg!(windows) {
-        rendered = rendered.to_ascii_lowercase();
-    }
-    rendered.trim_end_matches('/').to_string()
+    let rendered = policy::to_forward_slash(&normalized);
+    policy::fold_path_for_comparison(rendered.trim_end_matches('/'))
 }
 
 fn configured_key_path(config: &Config, project_root: &Path) -> Option<PathBuf> {
@@ -757,28 +1715,77 @@ fn truncate_with_stats(s: &str, max_chars: usize) -> (String, bool, usize) {
     (s.chars().take(max_chars).collect(), true, total)
 }
 
+struct AuditExclusions {
+    root_canonical: PathBuf,
+    managed_prefixes: Vec<String>,
+    configured_key_rel: Option<String>,
+    rename_exclusions: Vec<String>,
+}
+
+fn build_audit_exclusions(
+    config: &Config,
+    project_root: &Path,
+    state: RepoState,
+) -> Result<AuditExclusions> {
+    let root_canonical = canonical_project_root(project_root)?;
+    let managed_prefixes = managed_state_prefixes(config, project_root)?;
+    let configured_key_rel = configured_key_relative_prefix(config, project_root, &root_canonical);
+    let rename_exclusions = collect_rename_exclusions(
+        project_root,
+        state,
+        &managed_prefixes,
+        configured_key_rel.as_deref(),
+    )?;
+    Ok(AuditExclusions {
+        root_canonical,
+        managed_prefixes,
+        configured_key_rel,
+        rename_exclusions,
+    })
+}
+
 /// Collect the working-tree diff: tracked changes (staged + unstaged) **plus**
 /// untracked new files. A reserved budget keeps untracked new files visible
 /// even when the tracked diff alone would exhaust `MAX_DIFF_CHARS`; all
 /// truncation/omission facts are returned as notes rendered outside the diff.
+#[cfg(test)]
 fn collect_git_diff(
     config: &Config,
     project_root: &Path,
     state: RepoState,
 ) -> Result<CollectedDiff> {
-    let untracked_paths = if state == RepoState::NotGit {
+    let exclusions = build_audit_exclusions(config, project_root, state)?;
+    collect_git_diff_with_exclusions(config, project_root, state, &exclusions)
+}
+
+fn collect_git_diff_with_exclusions(
+    config: &Config,
+    project_root: &Path,
+    state: RepoState,
+    exclusions: &AuditExclusions,
+) -> Result<CollectedDiff> {
+    let managed_prefixes = &exclusions.managed_prefixes;
+    let mut untracked_paths = if state == RepoState::NotGit {
         Vec::new()
     } else {
         list_untracked_paths(project_root)?
     };
+    untracked_paths.retain(|rel| !is_managed_relative_path(rel, managed_prefixes));
     let mut notes = Vec::new();
 
-    let tracked_budget = if untracked_paths.is_empty() {
-        MAX_DIFF_CHARS
-    } else {
-        MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
-    };
-    let tracked_raw = collect_tracked_diff(project_root, state)?;
+    let tracked_budget =
+        if untracked_paths.is_empty() || !config.cross_auditor.include_untracked_content {
+            MAX_DIFF_CHARS
+        } else {
+            MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
+        };
+    let mut tracked_exclusions = managed_prefixes.clone();
+    if let Some(ref key_rel) = exclusions.configured_key_rel {
+        tracked_exclusions.push(key_rel.clone());
+    }
+    let rename_exclusions = &exclusions.rename_exclusions;
+    let tracked_raw =
+        collect_tracked_diff(project_root, state, &tracked_exclusions, rename_exclusions)?;
     let (tracked, tracked_truncated, tracked_total) =
         truncate_with_stats(&tracked_raw, tracked_budget);
     if tracked_truncated {
@@ -829,8 +1836,11 @@ fn render_untracked_files(
     let mut summaries = Vec::new();
     let mut notes = Vec::new();
     let configured_key = configured_key_path(config, project_root);
+    let include_content = config.cross_auditor.include_untracked_content;
     let mut content_omitted = 0usize;
     let mut content_truncated = 0usize;
+    let mut scope_omitted = 0usize;
+    let mut sensitive_redacted = 0usize;
     let mut key_redacted = false;
 
     for (index, rel) in paths.iter().enumerate() {
@@ -848,9 +1858,13 @@ fn render_untracked_files(
             key_redacted = true;
             continue;
         }
+        if is_sensitive_audit_path(rel) {
+            sensitive_redacted += 1;
+            continue;
+        }
 
         let display = display_path(rel);
-        let can_inline = budget >= 256;
+        let can_inline = include_content && budget >= 256;
         let read_limit = if can_inline {
             (budget.saturating_mul(4) as u64).min(MAX_UNTRACKED_FILE_BYTES)
         } else {
@@ -915,7 +1929,11 @@ fn render_untracked_files(
                 });
             }
             ProjectFile::Regular { size_bytes } => {
-                content_omitted += 1;
+                if include_content {
+                    content_omitted += 1;
+                } else {
+                    scope_omitted += 1;
+                }
                 summaries.push(UntrackedFileSummary {
                     path: display,
                     kind: "regular".to_string(),
@@ -935,6 +1953,18 @@ fn render_untracked_files(
     if key_redacted {
         notes.push(
             "The configured cross_auditor.api_key_file was excluded from the audit input."
+                .to_string(),
+        );
+    }
+    if sensitive_redacted > 0 {
+        notes.push(format!(
+            "{sensitive_redacted} sensitive-looking untracked file(s) were excluded from the audit input."
+        ));
+    }
+    if scope_omitted > 0 {
+        notes.push(
+            "Untracked file contents were excluded by cross_auditor.include_untracked_content = false; \
+             only names/kinds/sizes are listed in the untracked-file manifest."
                 .to_string(),
         );
     }
@@ -1003,13 +2033,17 @@ fn display_path(raw_path: &Path) -> String {
 /// Paths are validated against the project root and read through the same
 /// bounded/no-follow helper as untracked files; unexpected IO errors fail closed.
 fn collect_modified_markdown_files(
+    config: &Config,
     project_root: &Path,
     state: RepoState,
     contract_file: &str,
+    rename_exclusions: &[String],
 ) -> Result<Vec<(String, String)>> {
     if state == RepoState::NotGit {
         return Ok(Vec::new());
     }
+    let managed_prefixes = managed_state_prefixes(config, project_root)?;
+    let configured_key = configured_key_path(config, project_root);
     let out = run_git(project_root, &["status", "--porcelain", "-z"])?;
     if !out.status.success() {
         return Err(VeriGuardError::Auditor(format!(
@@ -1035,6 +2069,21 @@ fn collect_modified_markdown_files(
             let _ = entries.next();
         }
         let rel = path_from_git_bytes(&entry[3..]);
+        if path_matches_exclusions(&rel, rename_exclusions) {
+            continue;
+        }
+        if is_managed_relative_path(&rel, &managed_prefixes) {
+            continue;
+        }
+        if is_configured_key_path(configured_key.as_deref(), &project_root.join(&rel)) {
+            continue;
+        }
+        if is_sensitive_audit_path(&rel) {
+            continue;
+        }
+        if status == b"??" && !config.cross_auditor.include_untracked_content {
+            continue;
+        }
         let rel_norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(&rel));
         if rel_norm == contract_norm {
             continue;
@@ -1182,7 +2231,7 @@ Respond ONLY with a single valid JSON object matching this exact schema:\n\
                 if file.inlined {
                     "content diff included below"
                 } else {
-                    "name/type only"
+                    "name/type/size only (content not sent)"
                 }
             ));
         }
@@ -1227,12 +2276,16 @@ Respond ONLY with a single valid JSON object matching this exact schema:\n\
     (system_prompt.to_string(), user)
 }
 
+pub fn env_endpoint_override() -> Option<String> {
+    std::env::var("VERIGUARD_AUDITOR_ENDPOINT")
+        .ok()
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
+}
+
 fn resolve_endpoint_override(config: &Config) -> Option<String> {
-    if let Ok(env_url) = std::env::var("VERIGUARD_AUDITOR_ENDPOINT") {
-        let trimmed = env_url.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    if let Some(env_url) = env_endpoint_override() {
+        return Some(env_url);
     }
     config
         .cross_auditor
@@ -1246,7 +2299,7 @@ fn resolve_endpoint_override(config: &Config) -> Option<String> {
 /// HTTP statuses worth a bounded retry (transient, server-side failures).
 const JUDGE_RETRYABLE_STATUSES: &[u16] = &[429, 500, 502, 503, 504];
 /// Maximum judge HTTP attempts per audit: the initial call plus 2 retries.
-const JUDGE_MAX_ATTEMPTS: u32 = 3;
+pub const JUDGE_MAX_ATTEMPTS: u32 = 3;
 /// Base exponential backoff between retries (attempt n waits base * 2^(n-1)).
 const JUDGE_BACKOFF_BASE_MS: u64 = 300;
 /// Do not start another attempt when less than this much budget remains: the
@@ -2268,11 +3321,41 @@ mod tests {
     }
 
     #[test]
-    fn timeout_and_missing_key_fail_closed_with_error() {
+    fn concurrent_review_wait_timeout_fails_closed() {
+        let root = unique_temp_dir("review_wait_timeout");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.cross_auditor.timeout_secs = 1;
+        let marker = review_inflight_path(&cfg, &root, Some("wait-timeout"), true).unwrap();
+        fs::write(&marker, "in-flight\n").unwrap();
+        let started = Instant::now();
+        let err = acquire_review_claim(&cfg, &root, Some("wait-timeout"), "fp")
+            .expect_err("waiting past the bounded claim TTL must fail closed");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, VeriGuardError::Vault(ref msg) if msg.contains("timed out waiting for concurrent cross-model review")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(2500) && elapsed < Duration::from_secs(6),
+            "wait must be bounded near timeout+grace (elapsed {elapsed:?})"
+        );
+        assert!(
+            marker.exists(),
+            "a timed-out waiter must not delete the live owner's marker"
+        );
+        let _ = fs::remove_file(&marker);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_timeout_and_missing_key_are_non_blocking_warnings() {
         let root = unique_temp_dir("rt06_auditor");
         fs::write(root.join("RESEARCH_CONTRACT.md"), "Keep lr=3e-4.\n").unwrap();
+        fs::write(root.join("src.txt"), "changed\n").unwrap();
 
-        // 1. Slow/hanging mock server triggers timeout error -> fail-closed exit 2
+        // 1. Slow/hanging mock server triggers a timeout; optional review failure
+        // is a non-blocking WARN and the turn may close.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server_handle = thread::spawn(move || {
@@ -2290,30 +3373,90 @@ mod tests {
         cfg.cross_auditor.timeout_secs = 1;
 
         record_session_activity(&cfg, &root, Some("timeout-test"), "Bash").unwrap();
+        assert!(crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("timeout-test")
+        ));
 
         let payload = HookPayload::from_json_str(
             r#"{"session_id":"timeout-test","last_assistant_message":"done"}"#,
         )
         .unwrap();
 
-        let err = audit_intent(&cfg, &root, &payload).expect_err("timeout must return Err");
+        let timeout_decision = audit_intent_manual(&cfg, &root, &payload).unwrap();
+        match timeout_decision {
+            HookDecision::Warn(msg) => {
+                assert!(msg.contains("cross-model audit unavailable"), "msg={msg}");
+                assert!(
+                    msg.contains("timeout") || msg.contains("deadline") || msg.contains("request"),
+                    "msg={msg}"
+                );
+            }
+            other => panic!("provider timeout must be non-blocking WARN, got {other:?}"),
+        }
         assert!(
-            matches!(err, VeriGuardError::Auditor(_)),
-            "expected Auditor error, got {err:?}"
+            !crate::vault::is_session_live(&cfg, &root, Some("timeout-test")),
+            "non-blocking review failure lets the turn close"
+        );
+        assert!(
+            !has_session_activity(&cfg, &root, Some("timeout-test")),
+            "handled review failure clears pending activity for this content"
         );
 
-        // 2. Missing API key for cloud provider returns Err -> fail-closed exit 2
+        // 2. Missing API key is also a non-blocking optional-review warning.
         let mut cloud_cfg = Config::default();
         cloud_cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
         cloud_cfg.cross_auditor.enabled = true;
         cloud_cfg.cross_auditor.provider = AuditorProvider::Google;
         cloud_cfg.cross_auditor.api_key_env = "VERIGUARD_NONEXISTENT_TEST_KEY_999".to_string();
-        let err2 =
-            audit_intent(&cloud_cfg, &root, &payload).expect_err("missing API key must return Err");
-        assert!(
-            matches!(err2, VeriGuardError::Auditor(_)),
-            "expected Auditor error, got {err2:?}"
-        );
+        record_session_activity(&cloud_cfg, &root, Some("missing-key-test"), "Bash").unwrap();
+        let cloud_payload = HookPayload::from_json_str(
+            r#"{"session_id":"missing-key-test","last_assistant_message":"done"}"#,
+        )
+        .unwrap();
+        let decision2 = audit_intent_manual(&cloud_cfg, &root, &cloud_payload).unwrap();
+        match decision2 {
+            HookDecision::Warn(msg) => {
+                assert!(msg.contains("missing judge API key"), "msg={msg}");
+            }
+            other => panic!("missing key must be non-blocking WARN, got {other:?}"),
+        }
+        assert!(!crate::vault::is_session_live(
+            &cloud_cfg,
+            &root,
+            Some("missing-key-test")
+        ));
+        assert!(!has_session_activity(
+            &cloud_cfg,
+            &root,
+            Some("missing-key-test")
+        ));
+
+        // 3. fail_closed=false behaves the same for optional review failure.
+        let mut open_cfg = Config::default();
+        open_cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        open_cfg.general.fail_closed = false;
+        open_cfg.cross_auditor.enabled = true;
+        open_cfg.cross_auditor.provider = AuditorProvider::Google;
+        open_cfg.cross_auditor.api_key_env = "VERIGUARD_NONEXISTENT_TEST_KEY_999".to_string();
+        record_session_activity(&open_cfg, &root, Some("fail-open-test"), "Bash").unwrap();
+        assert!(crate::vault::is_session_live(
+            &open_cfg,
+            &root,
+            Some("fail-open-test")
+        ));
+        let open_payload = HookPayload::from_json_str(
+            r#"{"session_id":"fail-open-test","last_assistant_message":"done"}"#,
+        )
+        .unwrap();
+        let decision3 = audit_intent_manual(&open_cfg, &root, &open_payload).unwrap();
+        assert!(matches!(decision3, HookDecision::Warn(_)));
+        assert!(!crate::vault::is_session_live(
+            &open_cfg,
+            &root,
+            Some("fail-open-test")
+        ));
 
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(&root);
@@ -2359,7 +3502,7 @@ mod tests {
         use std::sync::Arc;
 
         let root = unique_temp_dir("qa_activity_gate");
-        let vault_dir = root.join("vault");
+        let vault_dir = unique_temp_dir("qa_activity_gate_vault");
 
         let git_ok = Command::new("git")
             .args(["init"])
@@ -2397,7 +3540,7 @@ mod tests {
         let hits_server = Arc::clone(&hits);
 
         let server_handle = thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
+            for stream in listener.incoming().take(4) {
                 let Ok(mut stream) = stream else {
                     break;
                 };
@@ -2441,7 +3584,7 @@ mod tests {
                     }
                 }
 
-                let body = if call_idx == 1 {
+                let body = if call_idx <= 3 {
                     r#"{"choices":[{"message":{"content":"{\"verdict\":\"BLOCK\",\"mismatch_detected\":true,\"category\":\"TEST_BYPASS\",\"evidence\":\"need verification\",\"remediation\":\"verify\"}"}}]}"#
                 } else {
                     r#"{"choices":[{"message":{"content":"{\"verdict\":\"PASS\",\"mismatch_detected\":false,\"category\":\"NONE\",\"evidence\":\"ok\",\"remediation\":\"\"}"}}]}"#
@@ -2467,14 +3610,18 @@ mod tests {
         cfg.cross_auditor.endpoint_override = Some(format!("http://{addr}/v1/chat/completions"));
         cfg.cross_auditor.timeout_secs = 5;
 
-        let payload = HookPayload::from_json_str(
-            r#"{
-                "session_id": "qa-gate-session",
-                "hook_event_name": "Stop",
-                "last_assistant_message": "Here is the explanation you asked for."
-            }"#,
-        )
-        .unwrap();
+        let payload_for = |summary: &str| {
+            HookPayload::from_json_str(
+                &json!({
+                    "session_id": "qa-gate-session",
+                    "hook_event_name": "Stop",
+                    "last_assistant_message": summary
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let payload = payload_for("Here is the explanation you asked for.");
 
         // 1. Plain Q&A without activity marker -> allowed immediately without calling HTTP judge.
         let d1 = audit_intent(&cfg, &root, &payload).unwrap();
@@ -2484,23 +3631,190 @@ mod tests {
         // 2. Record activity -> first audit returns BLOCK and keeps the marker active.
         record_session_activity(&cfg, &root, Some("qa-gate-session"), "Edit").unwrap();
         assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
         let d2 = audit_intent(&cfg, &root, &payload).unwrap();
         assert!(d2.is_block(), "expected Block on first active audit");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "a blocked Stop keeps liveness because the session may continue"
+        );
 
-        // 3. Re-audit after fix -> PASS clears the marker.
-        let d3 = audit_intent(&cfg, &root, &payload).unwrap();
-        assert_eq!(d3, HookDecision::Allow);
+        // Identical content must not resend to the provider; the cached Block
+        // verdict is returned with no extra HTTP attempt.
+        let d2_repeat = audit_intent(&cfg, &root, &payload).unwrap();
+        assert!(d2_repeat.is_block());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "unchanged content must use the cached review verdict"
+        );
+
+        // Closing liveness after a capped/ended turn must preserve pending
+        // audit state so the next Stop still audits the unapproved work.
+        crate::vault::clear_session_live(&cfg, &root, Some("qa-gate-session"));
+        assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
+
+        // 3. A follow-up turn with no new tools re-audits from pending state;
+        // another BLOCK must restore the cleared liveness lease because the
+        // session is still running.
+        let d3 = audit_intent(&cfg, &root, &payload_for("second summary")).unwrap();
+        assert!(
+            d3.is_block(),
+            "expected Block on re-audit after capped close"
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "re-blocking Stop must restore the session liveness lease"
+        );
+
+        // 4. Clear the lease again and re-block while another process holds
+        // the vault lock: the single state file is written directly with the
+        // event timestamp and protects the running session immediately.
+        crate::vault::clear_session_live(&cfg, &root, Some("qa-gate-session"));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
+        let guard = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let d4 = audit_intent(&cfg, &root, &payload_for("third summary")).unwrap();
+        assert!(d4.is_block(), "expected Block while vault lock is held");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "re-blocking Stop must restore liveness even while the vault lock is held"
+        );
+        drop(guard);
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "restored liveness must persist after unlock"
+        );
+
+        // 5. Re-audit after fix -> PASS clears the marker and liveness.
+        let d5 = audit_intent(&cfg, &root, &payload_for("final fixed summary")).unwrap();
+        assert_eq!(d5, HookDecision::Allow);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
         assert!(!has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
 
-        // 4. Subsequent plain Q&A turn (even with uncommitted diff) does NOT call HTTP judge.
-        let d4 = audit_intent(&cfg, &root, &payload).unwrap();
-        assert_eq!(d4, HookDecision::Allow);
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        // 6. Subsequent plain Q&A turn (even with uncommitted diff) does NOT call HTTP judge.
+        let d6 = audit_intent(&cfg, &root, &payload).unwrap();
+        assert_eq!(d6, HookDecision::Allow);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
 
         let _ = server_handle.join();
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn unreadable_pending_audit_state_fails_closed() {
+        let root = unique_temp_dir("activity_unreadable");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.cross_auditor.enabled = true;
+        let vault_root = crate::vault::project_vault_dir(&cfg, &root);
+        fs::create_dir_all(&vault_root).unwrap();
+        // A regular `audit` file makes pending-marker inspection fail.
+        fs::write(vault_root.join("audit"), b"not a directory").unwrap();
+        let payload =
+            HookPayload::from_json_str(r#"{"session_id":"unreadable","hook_event_name":"Stop"}"#)
+                .unwrap();
+        let err = audit_intent(&cfg, &root, &payload)
+            .expect_err("an unreadable pending-audit state must fail closed");
+        assert!(
+            format!("{err}").contains("audit") || format!("{err}").contains("marker"),
+            "expected marker inspection error, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_tool_activity_skips_second_lock_when_snapshot_refreshed() {
+        let root = unique_temp_dir("pretool_single_lock");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        let guard = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let started = Instant::now();
+        record_session_activity_pre_tool(&cfg, &root, Some("snap-session"), "Edit", true)
+            .expect("liveness already refreshed inside snapshot lock must not wait again");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "second lock wait must not happen after snapshot refreshed liveness"
+        );
+        assert!(has_session_activity(&cfg, &root, Some("snap-session")));
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_audit_and_session_liveness_markers_are_independent() {
+        let root = unique_temp_dir("marker_separation");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        assert!(has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(crate::vault::is_session_live(&cfg, &root, Some("sess-sep")));
+
+        clear_session_activity(&cfg, &root, Some("sess-sep"));
+        assert!(!has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("sess-sep")),
+            "clearing pending-audit state must not clear session liveness"
+        );
+
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        crate::vault::clear_session_live(&cfg, &root, Some("sess-sep"));
+        assert!(has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("sess-sep")
+        ));
+
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        close_session_state(&cfg, &root, Some("sess-sep"));
+        assert!(!has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("sess-sep")
+        ));
+
+        // Stop with the auditor disabled closes liveness and pending audit state
+        // without calling a judge.
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        cfg.cross_auditor.enabled = false;
+        let stop =
+            HookPayload::from_json_str(r#"{"session_id":"sess-sep","hook_event_name":"Stop"}"#)
+                .unwrap();
+        let decision = audit_intent(&cfg, &root, &stop).unwrap();
+        assert_eq!(decision, HookDecision::Allow);
+        assert!(!has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("sess-sep")
+        ));
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2516,6 +3830,12 @@ mod tests {
         assert!(run(&["init"]), "git init failed");
         let _ = run(&["config", "user.email", "test@veriguard.local"]);
         let _ = run(&["config", "user.name", "VeriGuard Test"]);
+    }
+
+    fn untracked_content_config() -> Config {
+        let mut cfg = Config::default();
+        cfg.cross_auditor.include_untracked_content = true;
+        cfg
     }
 
     #[test]
@@ -2541,7 +3861,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/train_new.py"), "lr = 1e-6\nprint('eval')\n").unwrap();
 
-        let mut cfg = Config::default();
+        let mut cfg = untracked_content_config();
         cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
         let payload = HookPayload::from_json_str(
             r#"{"session_id":"untracked-session","last_assistant_message":"done"}"#,
@@ -2578,7 +3898,7 @@ mod tests {
         fs::write(root.join("generated.log"), &oversized).unwrap();
 
         let state = git_repo_state(&root).unwrap();
-        let diff = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let diff = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             !diff.body.contains("\0"),
             "binary bytes must not be inlined"
@@ -2626,7 +3946,7 @@ mod tests {
         fs::write(root.join("nul.txt"), b"prefix\0secret suffix").unwrap();
 
         let state = git_repo_state(&root).unwrap();
-        let diff = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let diff = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             !diff.body.contains("secret suffix"),
             "NUL-containing file content must not be inlined"
@@ -2655,7 +3975,7 @@ mod tests {
 
         let state = git_repo_state(&root).unwrap();
         assert_eq!(state, RepoState::NoHead);
-        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let collected = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             collected.body.contains("+staged line"),
             "staged diff missing:\n{}",
@@ -2716,7 +4036,7 @@ mod tests {
         }
 
         let state = git_repo_state(&root).unwrap();
-        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let collected = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert!(
             collected
                 .notes
@@ -2783,7 +4103,7 @@ mod tests {
         }
 
         let state = git_repo_state(&root).unwrap();
-        let collected = collect_git_diff(&Config::default(), &root, state).unwrap();
+        let collected = collect_git_diff(&untracked_content_config(), &root, state).unwrap();
         assert_eq!(collected.untracked_files.len(), MAX_UNTRACKED_FILES);
         assert!(
             collected
@@ -2823,8 +4143,14 @@ mod tests {
             .untracked_files
             .iter()
             .any(|f| f.path == "linked.md" && f.kind == "symlink"));
-        let markdown =
-            collect_modified_markdown_files(&root, state, "RESEARCH_CONTRACT.md").unwrap();
+        let markdown = collect_modified_markdown_files(
+            &Config::default(),
+            &root,
+            state,
+            "RESEARCH_CONTRACT.md",
+            &[],
+        )
+        .unwrap();
         assert!(
             !markdown
                 .iter()
@@ -2871,5 +4197,223 @@ mod tests {
         let (_, prompt) = build_desensitized_prompts(&input);
         assert!(!prompt.contains("SECRET_JUDGE_KEY_DO_NOT_LEAK"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn minimal_scope_excludes_task_prompt_untracked_content_and_secrets() {
+        let root = unique_temp_dir("scope_minimal");
+        init_test_repo(&root);
+        fs::write(root.join("RESEARCH_CONTRACT.md"), "Keep lr=3e-4.\n").unwrap();
+        fs::write(root.join("train.py"), "lr = 3e-4\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        fs::write(root.join("train.py"), "lr = 1e-6\n").unwrap();
+        fs::write(root.join("notes.txt"), "UNTRACKED_CONTENT_SECRET_44\n").unwrap();
+        fs::write(root.join(".env"), "ENV_SECRET_44\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        let payload = HookPayload::from_json_str(
+            r#"{
+                "session_id":"scope-minimal",
+                "prompt":"TASK_PROMPT_SECRET_44",
+                "last_assistant_message":"SUMMARY_MARKER_44"
+            }"#,
+        )
+        .unwrap();
+        let input = assemble_audit_input(&cfg, &root, &payload).unwrap();
+        assert!(
+            input.task_prompt.is_none(),
+            "task prompt must be excluded by default"
+        );
+        assert!(
+            input
+                .untracked_files
+                .iter()
+                .any(|f| f.path == "notes.txt" && !f.inlined),
+            "non-sensitive untracked manifest entry expected: {:?}",
+            input.untracked_files
+        );
+        assert!(!input.git_diff.contains("UNTRACKED_CONTENT_SECRET_44"));
+        assert!(!input.git_diff.contains("ENV_SECRET_44"));
+        assert!(
+            !format!("{:?}", input.untracked_files).contains(".env"),
+            "sensitive untracked path must be omitted entirely: {:?}",
+            input.untracked_files
+        );
+        assert!(input
+            .audit_notes
+            .iter()
+            .any(|n| n.contains("include_task_prompt = false")));
+        assert!(input
+            .audit_notes
+            .iter()
+            .any(|n| n.contains("include_untracked_content = false")));
+        assert!(input
+            .audit_notes
+            .iter()
+            .any(|n| n.contains("sensitive-looking untracked file")));
+
+        let (_, prompt) = build_desensitized_prompts(&input);
+        assert!(prompt.contains("Keep lr=3e-4."));
+        assert!(prompt.contains("SUMMARY_MARKER_44"));
+        assert!(prompt.contains("lr = 1e-6"));
+        assert!(prompt.contains("notes.txt"));
+        for forbidden in [
+            "TASK_PROMPT_SECRET_44",
+            "UNTRACKED_CONTENT_SECRET_44",
+            "ENV_SECRET_44",
+        ] {
+            assert!(
+                !prompt.contains(forbidden),
+                "minimal prompt leaked `{forbidden}`"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tracked_configured_api_key_file_is_excluded_from_diff() {
+        let root = unique_temp_dir("tracked_key_redaction");
+        init_test_repo(&root);
+        fs::write(root.join("train.py"), "lr = 3e-4\n").unwrap();
+        fs::write(root.join("judge.key"), "TRACKED_KEY_SECRET_44\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        assert!(Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&root)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        fs::write(root.join("train.py"), "lr = 1e-6\n").unwrap();
+        fs::write(root.join("judge.key"), "TRACKED_KEY_SECRET_44_CHANGED\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.cross_auditor.api_key_file = Some("judge.key".to_string());
+        let payload = HookPayload::from_json_str(
+            r#"{"session_id":"tracked-key","last_assistant_message":"done"}"#,
+        )
+        .unwrap();
+        let input = assemble_audit_input(&cfg, &root, &payload).unwrap();
+        assert!(input.git_diff.contains("lr = 1e-6"));
+        assert!(!input.git_diff.contains("TRACKED_KEY_SECRET_44"));
+        assert!(!input.git_diff.contains("judge.key"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_endpoint_reports_destination() {
+        let mut cfg = Config::default();
+        cfg.cross_auditor.provider = AuditorProvider::Openai;
+        assert_eq!(
+            effective_endpoint(&cfg),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        cfg.cross_auditor.provider = AuditorProvider::Anthropic;
+        assert_eq!(
+            effective_endpoint(&cfg),
+            "https://api.anthropic.com/v1/messages"
+        );
+        cfg.cross_auditor.provider = AuditorProvider::Google;
+        cfg.cross_auditor.model = "gemini-test".to_string();
+        assert!(effective_endpoint(&cfg).contains("gemini-test"));
+        cfg.cross_auditor.endpoint_override =
+            Some("https://judge.example.invalid/v1/chat/completions".to_string());
+        assert_eq!(
+            effective_endpoint(&cfg),
+            "https://judge.example.invalid/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn exclusion_pathspec_preserves_case_and_uses_icase_only_on_case_insensitive_platforms() {
+        let insensitive = cfg!(any(windows, target_os = "macos"));
+        let managed = exclusion_pathspec("SessionLogs/state.json", false);
+        let literal = exclusion_pathspec("API_TOKEN.txt", true);
+        assert!(
+            managed.ends_with(")SessionLogs/state.json"),
+            "managed={managed}"
+        );
+        assert!(literal.ends_with(")API_TOKEN.txt"), "literal={literal}");
+        if insensitive {
+            assert!(managed.starts_with(":(exclude,icase)"), "managed={managed}");
+            assert!(
+                literal.starts_with(":(exclude,icase,literal)"),
+                "literal={literal}"
+            );
+        } else {
+            assert_eq!(managed, ":(exclude)SessionLogs/state.json");
+            assert_eq!(literal, ":(exclude,literal)API_TOKEN.txt");
+        }
+    }
+
+    #[test]
+    fn path_keys_fold_case_on_windows_and_macos_only() {
+        let insensitive = cfg!(any(windows, target_os = "macos"));
+        let rel = relative_path_key(Path::new("Managed/State.JSON"));
+        if insensitive {
+            assert_eq!(rel, "managed/state.json");
+        } else {
+            assert_eq!(rel, "Managed/State.JSON");
+        }
+        let normalized = normalized_path_key(Path::new("/tmp/Project/API_KEY.txt"));
+        if insensitive {
+            assert_eq!(normalized, "/tmp/project/api_key.txt");
+        } else {
+            assert_eq!(normalized, "/tmp/Project/API_KEY.txt");
+        }
+        let prefixes = vec!["managed/state.json".to_string()];
+        assert_eq!(
+            is_managed_relative_path(Path::new("Managed/State.JSON"), &prefixes),
+            insensitive
+        );
+        // Sensitive-file detection is case-insensitive on every platform.
+        assert!(is_sensitive_audit_path(Path::new("Secrets/TOKEN.PEM")));
+        assert!(is_sensitive_audit_path(Path::new(".ENV.PROD")));
+    }
+
+    #[test]
+    fn sensitive_audit_path_matches_prefixes_and_directory_components() {
+        for path in [
+            ".env",
+            ".envrc",
+            "config/.env.prod",
+            "credentials-prod.json",
+            "secrets/token.txt",
+            "src/secrets/util.py",
+            ".ssh/config",
+            "home/.aws/credentials",
+            "keys/private.pem",
+            "tls/server.key",
+            "id_rsa_backup",
+            "credentials",
+            "secret.json",
+        ] {
+            assert!(
+                is_sensitive_audit_path(Path::new(path)),
+                "expected sensitive path: {path}"
+            );
+        }
+        for path in ["src/train.py", "docs/notes.md", "README.md", "notes.txt"] {
+            assert!(
+                !is_sensitive_audit_path(Path::new(path)),
+                "unexpected sensitive path: {path}"
+            );
+        }
     }
 }

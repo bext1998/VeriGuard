@@ -1,0 +1,18 @@
+{
+  "session_id": "claude-powershell-post",
+  "transcript_path": "C:\\Users\\demo\\.claude\\projects\\project\\session.jsonl",
+  "cwd": "C:\\workspace\\project",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "PowerShell",
+  "tool_use_id": "toolu_powershell_post",
+  "tool_input": {
+    "command": "Set-Content -Path src\\train.py -Value 'lr=3e-4'",
+    "description": "Write training script"
+  },
+  "tool_response": {
+    "stdout": "",
+    "stderr": "",
+    "interrupted": false
+  }
+}

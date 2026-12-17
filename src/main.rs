@@ -1,6 +1,6 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use veriguard::config::Config;
@@ -29,14 +29,19 @@ enum OutputFormat {
 const AFTER_HELP: &str = "\
 EXIT CODES:
   0  allow / warn (warnings are printed to stderr)
-  2  deterministic block (policy violation, fail-closed infrastructure error,
-     malformed config, corrupt hook JSON, or auditor timeout)
+  2  deterministic block (policy violation, fail-closed core/infrastructure error,
+     malformed config, corrupt hook JSON, or local audit-input failure; optional
+     cross-model provider failures are non-blocking WARN exit 0)
 
 AGENT NOTES:
   * Hook subcommands (session-init, pre-tool, post-ml-lint, post-tool,
     audit-intent) read one Hook JSON object from stdin.
   * --format antigravity only applies to those hook subcommands; human/CLI
     subcommands ignore it and print a warning.
+  * Hook commands are inert unless a project veriguard.toml is found, an
+    explicit --config is supplied, or global protection is explicitly enabled
+    with --global-protection or VERIGUARD_GLOBAL_PROTECTION=1. A corrupt or
+    unexpected missing explicit config still fails closed (exit 2).
   * On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line
     in stderr. If present, give that id to a human (never self-approve). If the
     message says the path is sealed (完全封死) and has no approve line, there is
@@ -66,8 +71,40 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Default)]
     format: OutputFormat,
 
+    /// Apply VeriGuard defaults in projects without veriguard.toml (explicit global protection; hook commands)
+    #[arg(long, global = true, alias = "global")]
+    global_protection: bool,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Truthy environment flag parser (used for the explicit global-protection opt-in).
+fn env_flag_enabled(name: &str) -> bool {
+    let raw = match std::env::var(name) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let value = raw.trim().to_ascii_lowercase();
+    matches!(value.as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn global_protection_enabled(cli: &Cli) -> bool {
+    cli.global_protection || env_flag_enabled("VERIGUARD_GLOBAL_PROTECTION")
+}
+
+fn project_config_exists(project_root: &std::path::Path) -> bool {
+    project_root.join("veriguard.toml").exists()
+}
+
+fn missing_config_for_active_project_error(
+    project_root: &std::path::Path,
+) -> veriguard::VeriGuardError {
+    veriguard::VeriGuardError::Config(format!(
+        "veriguard.toml is missing at {} for a project with existing VeriGuard activity markers; \
+         restore the project config or remove the stale vault state (fail-closed)",
+        project_root.join("veriguard.toml").display()
+    ))
 }
 
 #[derive(Debug, Subcommand)]
@@ -81,8 +118,12 @@ enum Commands {
     /// Hook: run the post-edit ML/Python AST linter (stdin Hook JSON; writes session findings)
     PostMlLint,
 
-    /// Hook: ML lint + grant finalize + baseline update (stdin Hook JSON; writes vault/baseline)
-    PostTool,
+    /// Hook: ML lint (unless --skip-lint) + grant finalize + baseline update (stdin Hook JSON; writes vault/baseline)
+    PostTool {
+        /// Skip the ML linter but still finalize single-shot grants and update the baseline
+        #[arg(long)]
+        skip_lint: bool,
+    },
 
     /// Human: approve one pending single-shot release (TTY or approval token required)
     Approve {
@@ -131,7 +172,9 @@ enum Commands {
         apply: bool,
         /// Write the preset's explicit rules into veriguard.toml.
         /// `ml-research` locks eval/**, tests/**, benchmarks/**, data/raw/**,
-        /// RESEARCH_CONTRACT.md and golden/** as visible [[protection.rules]].
+        /// RESEARCH_CONTRACT.md and golden/** as visible [[protection.rules]],
+        /// and enables the research ML linter while preserving explicit detector
+        /// settings (external model review stays explicit).
         #[arg(long)]
         preset: Option<String>,
     },
@@ -154,7 +197,17 @@ enum Commands {
     },
 
     /// Hook: cross-model intent/contract audit on Stop (stdin Hook JSON; may call the auditor; exit 2 on block)
-    AuditIntent,
+    AuditIntent {
+        /// Close session liveness without running the cross-model judge
+        #[arg(long)]
+        close_only: bool,
+        /// With --close-only, also clear pending-audit state (preserved by default)
+        #[arg(long, requires = "close_only")]
+        clear_pending: bool,
+        /// Run an on-demand manual review (bypasses automatic triggers/dedupe/reentry)
+        #[arg(long, conflicts_with = "close_only")]
+        manual: bool,
+    },
 
     /// Human: inspect, prune, or restore pre-edit vault snapshots
     Vault {
@@ -388,6 +441,17 @@ fn run_entrypoint() -> i32 {
     }
 }
 
+/// Take the hook payload read before project-root discovery, preserving the
+/// existing fail-closed error handling for malformed hook JSON.
+fn take_hook_payload(slot: &mut Option<Result<HookPayload>>) -> Result<HookPayload> {
+    match slot.take() {
+        Some(result) => result,
+        None => Err(veriguard::VeriGuardError::Protocol(
+            "internal error: hook payload was not read".to_string(),
+        )),
+    }
+}
+
 /// Subcommands that speak the hook protocol on stdin/stdout. Everything else is
 /// a human/CLI command and must never be routed through `run_antigravity`.
 fn is_hook_command(command: &Commands) -> bool {
@@ -396,8 +460,8 @@ fn is_hook_command(command: &Commands) -> bool {
         Commands::SessionInit
             | Commands::PreTool
             | Commands::PostMlLint
-            | Commands::PostTool
-            | Commands::AuditIntent
+            | Commands::PostTool { .. }
+            | Commands::AuditIntent { .. }
     )
 }
 
@@ -406,8 +470,8 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::SessionInit => "session-init",
         Commands::PreTool => "pre-tool",
         Commands::PostMlLint => "post-ml-lint",
-        Commands::PostTool => "post-tool",
-        Commands::AuditIntent => "audit-intent",
+        Commands::PostTool { .. } => "post-tool",
+        Commands::AuditIntent { .. } => "audit-intent",
         Commands::Approve { .. } => "approve",
         Commands::Grants { .. } => "grants",
         Commands::Scan { .. } => "scan",
@@ -527,7 +591,8 @@ fn help_schema() -> Value {
             "3": "grants request/grants wait pending human approval"
         },
         "notes": [
-            "Hook subcommands read one Hook JSON object from stdin.",
+            "Hook subcommands read one Hook JSON object from stdin and are inert unless a project veriguard.toml is discovered (or an explicit --config is supplied); enable global protection explicitly with --global-protection or VERIGUARD_GLOBAL_PROTECTION=1. Corrupt or unexpectedly missing explicit configs still fail closed.",
+            "Cross-model review is explicit opt-in; automatic review triggers only on relevant changes, dedupes unchanged input, skips stop_hook_active/continuation_active re-entries, and reports provider failures as non-blocking warnings. Use `veriguard audit-intent --manual` for on-demand review.",
             "--format antigravity only changes hook subcommands; other commands ignore it with a warning.",
             "On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line; if present give that id to a human (never self-approve). A sealed path (完全封死) has no approve line and no request id: ask the user to change veriguard.toml. delegated/audit tiers do not block.",
             "`approve` and `grants revoke` require an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN; bash_guard blocks shell execution of both. The token file is a mandatory-floor secret; its path is not exposed by status (status reports approve_token_configured only) and it is never included in block stderr. Same-user local file tokens are a boundary, not a strong isolation boundary; use a TTY or the in-memory Web UI token for strong isolation.",
@@ -539,15 +604,15 @@ fn help_schema() -> Value {
             hook("session-init", "Initialize session baselines and vault state.", vec!["veriguard session-init < hook.json"]),
             hook("pre-tool", "Enforce tiered protection, bash AST guard, and pre-edit vault snapshots.", vec!["veriguard pre-tool < tool-call.json"]),
             hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
-            hook("post-tool", "Run ML lint, finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json"]),
-            hook("audit-intent", "Run the cross-model contract audit on Stop.", vec!["veriguard audit-intent < stop.json"]),
+            hook("post-tool", "Run ML lint (unless --skip-lint), finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json", "veriguard post-tool --skip-lint < tool-result.json"]),
+            hook("audit-intent", "Run the cross-model contract audit on Stop, --manual for an on-demand review, or --close-only to close session liveness without a judge call (--clear-pending also clears pending audit state).", vec!["veriguard audit-intent < stop.json", "veriguard audit-intent --manual < stop.json", "veriguard audit-intent --close-only < stop.json", "veriguard audit-intent --close-only --clear-pending < stop.json"]),
             command_codes("approve", true, vec![0, 2, 3], "Human-only single-shot approval (TTY/token gate; content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\"", "veriguard approve --last --dry-run --json", "veriguard approve --index 1 --yes --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command("grants list", false, true, "List grant records (--pending/--limit/--json).", vec!["veriguard grants list --pending --json", "veriguard grants list --limit 10"]),
             command_codes("grants request", true, vec![0, 2, 3], "Ask for a temporary release; self-approves only when agent_self_grant=capped and the rule opts in.", vec!["veriguard grants request --path eval/metrics.py --ttl 300 --uses 1 --reason \"fix metric\" --session-id abc --json"]),
             command_codes("grants revoke", true, vec![0, 2], "Revoke a grant (TTY/token gate).", vec!["veriguard grants revoke <request_id> --json", "veriguard grants revoke --last --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command_codes("grants wait", true, vec![0, 2, 3], "Wait for a human to approve a request (3 = still pending/timeout).", vec!["veriguard grants wait <request_id> --timeout 120 --json"]),
             command("grants watch", false, false, "Watch pending requests (Ctrl+C to stop).", vec!["veriguard grants watch --interval 2"]),
-            command("scan", false, true, "Suggest tiered protection rules; --apply merges suggestions; --preset ml-research writes explicit research rules.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply", "veriguard scan --preset ml-research"]),
+            command("scan", false, true, "Suggest tiered protection rules; --apply merges suggestions; --preset ml-research writes explicit research rules and enables research ML lint.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply", "veriguard scan --preset ml-research"]),
             command("status", false, true, "Show protection tiers, pending grants, self-grant counts, and the audit tail.", vec!["veriguard status --json", "veriguard status --pending"]),
             command("doctor", false, true, "Read-only installation diagnostics: PATH binary, host plugin versions (Claude/Codex/Antigravity/DSH), DSH profile snapshots, and project config compatibility. Problems are reported in the output (exit 0).", vec!["veriguard doctor", "veriguard doctor --json"]),
             command("vault log", false, true, "Show snapshots plus snapshot/CAS disk usage.", vec!["veriguard vault log --limit 20 --json"]),
@@ -562,7 +627,11 @@ fn help_schema() -> Value {
 
 fn discover_antigravity_root(cli: &Cli, payload: &HookPayload) -> Option<PathBuf> {
     if let Some(ref p) = cli.project_root {
-        return Some(p.clone());
+        return if project_config_exists(p) {
+            Some(p.clone())
+        } else {
+            None
+        };
     }
     if let Some(ref cwd) = payload.cwd {
         let trimmed = cwd.trim();
@@ -588,6 +657,27 @@ fn discover_antigravity_root(cli: &Cli, payload: &HookPayload) -> Option<PathBuf
     None
 }
 
+/// Pick the project root for an explicitly activated Antigravity hook when no
+/// `veriguard.toml` was discovered (global protection or explicit --config).
+fn antigravity_default_root(cli: &Cli, payload: &HookPayload) -> PathBuf {
+    if let Some(ref p) = cli.project_root {
+        return p.clone();
+    }
+    if let Some(ref cwd) = payload.cwd {
+        let trimmed = cwd.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    for ws in &payload.workspace_paths {
+        let trimmed = ws.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn run_antigravity(cli: Cli) -> i32 {
     let payload = match HookPayload::from_reader(std::io::stdin().lock()) {
         Ok(p) => p,
@@ -601,22 +691,51 @@ fn run_antigravity(cli: Cli) -> i32 {
         }
     };
 
-    // Global Antigravity plugin stays inert in workspaces without `veriguard.toml`
-    // unless `--config` or `--project-root` was explicitly provided.
+    // Shared project-activation rule: hooks are inert without a project config
+    // unless an explicit --config or global protection was supplied.
+    let global_protection = global_protection_enabled(&cli);
     let project_root = match discover_antigravity_root(&cli, &payload) {
         Some(root) => root,
-        None if cli.config.is_none() => {
-            emit_antigravity_decision(
-                &cli.command,
-                &HookDecision::Allow,
-                payload.continuation_active,
-            );
+        None if cli.config.is_none() && !global_protection => {
+            let probe_root = antigravity_default_root(&cli, &payload);
+            match vault::find_previously_initialized_project(&probe_root) {
+                Ok(None) => {
+                    emit_antigravity_decision(
+                        &cli.command,
+                        &HookDecision::Allow,
+                        payload.continuation_active,
+                    );
+                }
+                Ok(Some(active_root)) => {
+                    emit_antigravity_error(
+                        &cli.command,
+                        &format!(
+                            "[VeriGuard FAIL-CLOSED] {}",
+                            missing_config_for_active_project_error(&active_root)
+                        ),
+                        payload.continuation_active,
+                    );
+                }
+                Err(err) => {
+                    emit_antigravity_error(
+                        &cli.command,
+                        &format!("[VeriGuard FAIL-CLOSED] {err}"),
+                        payload.continuation_active,
+                    );
+                }
+            }
             return 0;
         }
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        None => antigravity_default_root(&cli, &payload),
     };
 
-    let config = match Config::load(cli.config.as_deref(), &project_root) {
+    let config_path = project_root.join("veriguard.toml");
+    let loaded_config = if cli.config.is_none() && config_path.exists() {
+        Config::load(Some(&config_path), &project_root)
+    } else {
+        Config::load(cli.config.as_deref(), &project_root)
+    };
+    let config = match loaded_config {
         Ok(c) => c,
         Err(err) => {
             emit_antigravity_error(
@@ -632,6 +751,11 @@ fn run_antigravity(cli: Cli) -> i32 {
     let result: Result<HookDecision> = match &cli.command {
         Commands::SessionInit => {
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
+            auditor::clear_session_review_state(
+                &config,
+                &project_root,
+                payload.session_id.as_deref(),
+            );
             let d = vault::init_session(&config, &project_root, &payload);
             if let Ok(ref dec) = d {
                 maybe_alert(&config, "Session Init Blocked", dec);
@@ -658,12 +782,35 @@ fn run_antigravity(cli: Cli) -> i32 {
                 d
             }
         }
-        Commands::PostTool => run_post_tool(&config, &project_root, &payload),
-        Commands::AuditIntent => {
-            if !config.cross_auditor.enabled {
+        Commands::PostTool { skip_lint } => {
+            run_post_tool(&config, &project_root, &payload, *skip_lint)
+        }
+        Commands::AuditIntent {
+            close_only,
+            clear_pending,
+            manual,
+        } => {
+            if *close_only {
+                if *clear_pending {
+                    auditor::close_session_state(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                } else {
+                    vault::clear_session_live(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                }
                 Ok(HookDecision::Allow)
             } else {
-                let d = auditor::audit_intent(&config, &project_root, &payload);
+                let d = if *manual {
+                    auditor::audit_intent_manual(&config, &project_root, &payload)
+                } else {
+                    auditor::audit_intent(&config, &project_root, &payload)
+                };
                 if let Ok(ref dec) = d {
                     maybe_alert(&config, "Cross-Auditor Blocked", dec);
                 }
@@ -680,6 +827,12 @@ fn run_antigravity(cli: Cli) -> i32 {
         | Commands::Help { .. }
         | Commands::Completions { .. } => Ok(HookDecision::Allow),
     };
+
+    if payload.continuation_active && matches!(&cli.command, Commands::AuditIntent { .. }) {
+        // The host will allow this Stop despite a block/error. Close liveness
+        // but preserve pending-audit state for the next turn's audit.
+        vault::clear_session_live(&config, &project_root, payload.session_id.as_deref());
+    }
 
     match result {
         Ok(decision) => {
@@ -717,7 +870,7 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
                 "reason": format!("[VeriGuard BLOCK] {reason}")
             }),
         },
-        Commands::AuditIntent => match decision {
+        Commands::AuditIntent { .. } => match decision {
             HookDecision::Allow | HookDecision::Warn(_) => json!({ "decision": "allow" }),
             HookDecision::Block(reason) => {
                 if continuation_active {
@@ -733,7 +886,7 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
         },
         Commands::SessionInit
         | Commands::PostMlLint
-        | Commands::PostTool
+        | Commands::PostTool { .. }
         | Commands::Vault { .. }
         | Commands::Ui { .. }
         | Commands::Approve { .. }
@@ -756,7 +909,7 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
             "decision": "deny",
             "reason": reason
         }),
-        Commands::AuditIntent => {
+        Commands::AuditIntent { .. } => {
             if continuation_active {
                 json!({ "decision": "allow" })
             } else {
@@ -772,7 +925,7 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
             }]
         }),
         Commands::PostMlLint
-        | Commands::PostTool
+        | Commands::PostTool { .. }
         | Commands::Vault { .. }
         | Commands::Ui { .. }
         | Commands::Approve { .. }
@@ -794,11 +947,22 @@ fn run_pre_tool(
     let mut warnings = Vec::new();
 
     if let Some(cmd) = payload.extract_command() {
-        match bash_guard::evaluate_bash(config, project_root, &cmd, payload)? {
+        let (decision, label) = if payload.is_powershell_tool() {
+            (
+                bash_guard::evaluate_powershell(config, project_root, &cmd, payload)?,
+                "PowerShell",
+            )
+        } else {
+            (
+                bash_guard::evaluate_bash(config, project_root, &cmd, payload)?,
+                "Bash",
+            )
+        };
+        match decision {
             HookDecision::Block(reason) => {
                 notify::send_desktop_alert(
                     config.general.desktop_alert,
-                    "VeriGuard: Bash Command Blocked",
+                    &format!("VeriGuard: {label} Command Blocked"),
                     &reason,
                 );
                 return Ok(HookDecision::Block(reason));
@@ -808,7 +972,7 @@ fn run_pre_tool(
         }
     }
 
-    match policy::evaluate_pre_tool(config, project_root, payload)? {
+    match policy::evaluate_pre_tool_deferred(config, project_root, payload)? {
         HookDecision::Block(reason) => {
             notify::send_desktop_alert(
                 config.general.desktop_alert,
@@ -821,15 +985,27 @@ fn run_pre_tool(
         HookDecision::Allow => {}
     }
 
-    vault::snapshot_before_edit(config, project_root, payload)?;
+    let liveness_refreshed =
+        match vault::snapshot_before_edit_for_pre_tool(config, project_root, payload)? {
+            vault::PreToolSnapshotOutcome::Continue { liveness_refreshed } => liveness_refreshed,
+            vault::PreToolSnapshotOutcome::Blocked(reason) => {
+                notify::send_desktop_alert(
+                    config.general.desktop_alert,
+                    "VeriGuard: Policy Violation Blocked",
+                    &reason,
+                );
+                return Ok(HookDecision::Block(reason));
+            }
+        };
 
     if auditor::is_auditable_tool_payload(payload) {
-        let _ = auditor::record_session_activity(
+        auditor::record_session_activity_pre_tool(
             config,
             project_root,
             payload.session_id.as_deref(),
             payload.tool_name.as_deref().unwrap_or("tool"),
-        );
+            liveness_refreshed,
+        )?;
     }
 
     if warnings.is_empty() {
@@ -847,6 +1023,7 @@ fn run_post_tool(
     config: &Config,
     project_root: &std::path::Path,
     payload: &HookPayload,
+    skip_lint: bool,
 ) -> Result<HookDecision> {
     let mut warnings = Vec::new();
 
@@ -859,7 +1036,7 @@ fn run_post_tool(
         );
     }
 
-    if config.ml_linter.enabled {
+    if !skip_lint && config.ml_linter.enabled {
         let decision = ml_linter::lint_post_tool(config, project_root, payload)?;
         match decision {
             HookDecision::Block(ref reason) => {
@@ -942,17 +1119,82 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         return Ok(HookDecision::Allow);
     }
 
-    let project_root = match explicit_project_root {
-        Some(p) => p,
+    // Hook payloads are read before project-root discovery so a Codex event's
+    // cwd (which may be a subdirectory) drives root discovery and relative
+    // path resolution. Parse errors are deferred until fail_closed is loaded.
+    let mut hook_payload: Option<Result<HookPayload>> = None;
+    let mut payload_cwd: Option<String> = None;
+    if is_hook_command(&cli.command) {
+        let mut raw = String::new();
+        let read_result = std::io::stdin().read_to_string(&mut raw);
+        if read_result.is_ok() {
+            // Extract cwd from the raw JSON object even when validation later
+            // rejects the payload: project config discovery must always follow
+            // the event cwd, never the hook process directory.
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                payload_cwd = value
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(str::to_string);
+            }
+        }
+        let parsed = read_result
+            .map_err(veriguard::VeriGuardError::from)
+            .and_then(|_| HookPayload::from_json_str(&raw));
+        hook_payload = Some(parsed);
+    }
+    let event_cwd = payload_cwd.map(|raw_cwd| {
+        let path = PathBuf::from(raw_cwd);
+        if path.is_absolute() {
+            policy::normalize_lexical(&path)
+        } else {
+            policy::normalize_lexical(&cwd.join(path))
+        }
+    });
+
+    let global_protection = global_protection_enabled(&cli);
+    let discovered_root = match &explicit_project_root {
+        Some(p) => p.clone(),
         None => {
             let claude_dir = std::env::var_os("CLAUDE_PROJECT_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from);
-            Config::resolve_project_root(&cwd, claude_dir.as_deref())
+            Config::resolve_project_root(
+                event_cwd.as_deref().unwrap_or(&cwd),
+                claude_dir.as_deref(),
+            )
         }
     };
+    let project_root = if explicit_project_root.is_none()
+        && global_protection
+        && !project_config_exists(&discovered_root)
+    {
+        event_cwd.clone().unwrap_or_else(|| cwd.clone())
+    } else {
+        discovered_root
+    };
 
-    let config = Config::load(cli.config.as_deref(), &project_root)?;
+    let config_path = project_root.join("veriguard.toml");
+    let has_project_config = config_path.exists();
+    if is_hook_command(&cli.command)
+        && cli.config.is_none()
+        && !has_project_config
+        && !global_protection
+    {
+        if let Some(active_root) = vault::find_previously_initialized_project(&project_root)? {
+            return Err(missing_config_for_active_project_error(&active_root));
+        }
+        if !matches!(&hook_payload, Some(Err(_))) {
+            return Ok(HookDecision::Allow);
+        }
+    }
+    let config = if cli.config.is_none() && has_project_config {
+        Config::load(Some(&config_path), &project_root)?
+    } else {
+        Config::load(cli.config.as_deref(), &project_root)?
+    };
     FAIL_CLOSED.store(config.general.fail_closed, Ordering::SeqCst);
 
     match cli.command {
@@ -960,18 +1202,23 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         // configs with exit 0); this arm is unreachable in practice.
         Commands::Doctor { .. } => Ok(HookDecision::Allow),
         Commands::SessionInit => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
+            auditor::clear_session_review_state(
+                &config,
+                &project_root,
+                payload.session_id.as_deref(),
+            );
             let decision = vault::init_session(&config, &project_root, &payload)?;
             maybe_alert(&config, "Session Init Blocked", &decision);
             Ok(decision)
         }
         Commands::PreTool => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             run_pre_tool(&config, &project_root, &payload)
         }
         Commands::PostMlLint => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
+            let payload = take_hook_payload(&mut hook_payload)?;
             if auditor::is_auditable_tool_payload(&payload) {
                 let _ = auditor::record_session_activity(
                     &config,
@@ -987,9 +1234,9 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             maybe_alert(&config, "ML Linter Blocked", &decision);
             Ok(decision)
         }
-        Commands::PostTool => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
-            run_post_tool(&config, &project_root, &payload)
+        Commands::PostTool { skip_lint } => {
+            let payload = take_hook_payload(&mut hook_payload)?;
+            run_post_tool(&config, &project_root, &payload, skip_lint)
         }
         Commands::Approve {
             request_id,
@@ -1056,12 +1303,33 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             run_status(&config, &project_root, json_flag, pending)?;
             Ok(HookDecision::Allow)
         }
-        Commands::AuditIntent => {
-            let payload = HookPayload::from_reader(std::io::stdin().lock())?;
-            if !config.cross_auditor.enabled {
+        Commands::AuditIntent {
+            close_only,
+            clear_pending,
+            manual,
+        } => {
+            let payload = take_hook_payload(&mut hook_payload)?;
+            if close_only {
+                if clear_pending {
+                    auditor::close_session_state(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                } else {
+                    vault::clear_session_live(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                }
                 return Ok(HookDecision::Allow);
             }
-            let decision = auditor::audit_intent(&config, &project_root, &payload)?;
+            let decision = if manual {
+                auditor::audit_intent_manual(&config, &project_root, &payload)?
+            } else {
+                auditor::audit_intent(&config, &project_root, &payload)?
+            };
             maybe_alert(&config, "Cross-Auditor Blocked", &decision);
             Ok(decision)
         }
@@ -1857,7 +2125,9 @@ fn run_scan(
     let mut cfg = config.clone();
     let mut applied = 0usize;
     if let Some(rules) = &preset_rules {
-        applied += scanner::apply_preset(&mut cfg, rules);
+        let rules_added = scanner::apply_preset(&mut cfg, rules);
+        let lint_changed = usize::from(cfg.ml_linter.enabled != config.ml_linter.enabled);
+        applied += rules_added + lint_changed;
     }
     // General scan suggestions are a separate, opt-in action: only `--apply`
     // merges them. `--preset` alone writes the preset rules and nothing else.
@@ -1867,6 +2137,16 @@ fn run_scan(
     }
     cfg.validate()
         .map_err(|errs| veriguard::VeriGuardError::Config(errs.join("; ")))?;
+    // Only an existing, semantically valid config with no changes may skip
+    // writing. A missing config must still be created (Core initialization),
+    // even when the scanner has no new suggestions to merge.
+    if config_path.exists() && cfg == *config {
+        println!(
+            "沒有需要寫入的變更：{}（設定已是最新）",
+            config_path.display()
+        );
+        return Ok(());
+    }
     cfg.save(config_path)?;
     auditlog::try_append_event(
         config,
@@ -1942,6 +2222,9 @@ fn run_status(
                 "cross_auditor": {
                     "enabled": config.cross_auditor.enabled,
                     "timeout_secs": config.cross_auditor.timeout_secs,
+                    "destination": auditor::effective_endpoint(config),
+                    "include_task_prompt": config.cross_auditor.include_task_prompt,
+                    "include_untracked_content": config.cross_auditor.include_untracked_content,
                 },
                 "protection": entries,
                 "grants": grants_list,
@@ -1974,6 +2257,20 @@ fn run_status(
             "未啟用"
         },
         config.cross_auditor.timeout_secs,
+    );
+    println!("外送目的地：{}", auditor::effective_endpoint(config));
+    println!(
+        "外送範圍：任務指示={}；未追蹤檔案內容={}（金鑰檔/Vault 狀態/敏感未追蹤檔一律排除）",
+        if config.cross_auditor.include_task_prompt {
+            "包含"
+        } else {
+            "排除"
+        },
+        if config.cross_auditor.include_untracked_content {
+            "包含"
+        } else {
+            "排除（僅檔名/類型/大小）"
+        }
     );
     println!("\n保護規則（優先序由上至下）：");
     for entry in matcher.entries() {

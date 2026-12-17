@@ -2,7 +2,7 @@
 
 **Deterministic anti-tampering guardrails, local pre-edit vault, Python ML AST linter, and cross-model intent auditor for AI coding agents (Claude Code, OpenAI Codex CLI, DeepSeek Harness, and [dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)).**
 
-VeriGuard is a single static Rust binary (`veriguard`) wired into agent lifecycle hooks with a strict **fail-closed invariant**: any policy violation, malformed config, corrupt hook JSON, panic, or auditor timeout exits with **code `2`** (deterministic block), never code `1` (fail-open).
+VeriGuard is a single static Rust binary (`veriguard`) wired into agent lifecycle hooks with a strict **fail-closed invariant** for core policy, config, and local integrity errors: any policy violation, malformed config, corrupt hook JSON, corrupt local state, panic, or local audit-input failure exits with **code `2`** (deterministic block), never code `1` (fail-open). The optional cross-model review never traps the turn on provider failures: timeout/transport/HTTP/malformed-verdict/missing-key errors are reported as a non-blocking `WARN` (exit `0`) while core policy stays fail-closed.
 
 ---
 
@@ -14,10 +14,20 @@ VeriGuard enforces four layered defense modules across the agent lifecycle:
 | --- | --- | --- | --- |
 | `SessionStart` | `veriguard session-init` | Session & Vault | Initializes session audit log directory and baseline vault state. |
 | `PreToolUse` | `veriguard pre-tool` | **Module A** (`policy`, `bash_guard`) + **Module B** (`vault`) | Blocks direct/indirect edits to immutable paths (`eval/**`, `tests/**`, `veriguard.toml`, `~/.claude/**`, `~/.codex/**`, etc.), blocks destructive `git` commands and inline-interpreter bypasses (`python -c`, `sed -i`, shell redirects) via `tree-sitter-bash`, and snapshots mutable files into the local Vault before every write. |
-| `PostToolUse` | `veriguard post-tool` (alias: `post-ml-lint`) | **Module C** (`ml_linter`) + `grants` + `baseline` | Parses edited `.py` files with `tree-sitter-python` to detect covert `.detach()`, dataset slicing (`Subset(..., range(N))`), heavy inner-loop ops, and bare `except:` blocks; emits warnings to `stderr` and writes structured findings to the session audit log. Also closes out single-shot grants for the approved action and commits the approved baseline. `post-ml-lint` is the backward-compatible alias that only runs the linter. |
-| `Stop` | `veriguard audit-intent` | **Module D** (`auditor`) | Sends `RESEARCH_CONTRACT.md`, the working-tree diff (tracked changes **and** untracked new files, with a reserved budget and a non-truncatable manifest), ML linter findings, and the agent's final summary to an independent LLM judge (`google`, `openai`, `anthropic`, or `openai_compatible`). In-project untracked API-key files are redacted; git/metadata failures fail closed. Blocks with exit code `2` on contract drift or gaslighting. |
+| `PostToolUse` | `veriguard post-tool [--skip-lint]` (alias: `post-ml-lint`) | **Module C** (`ml_linter`) + `grants` + `baseline` | When `[ml_linter].enabled = true` (generic default `false`; `ml-research` enables it), parses edited `.py` files with `tree-sitter-python` to detect covert `.detach()`, dataset slicing (`Subset(..., range(N))`), heavy inner-loop ops, and bare `except:` blocks; emits warnings to `stderr` and writes structured findings to the session audit log. Also closes out single-shot grants for the approved action and commits the approved baseline. `post-ml-lint` is the backward-compatible alias that only runs the linter. |
+| `Stop` | `veriguard audit-intent [--manual]` | **Module D** (`auditor`) | Explicit opt-in automatic review on `Stop` (disabled by default; no outbound request while disabled). Only relevant changes (tracked/untracked deltas or persisted ML findings) trigger a request; read-only shell turns and contract-only/clean turns do not. Unchanged audit input is served from the per-session `.review` cache without another HTTP call; concurrent identical Stops coordinate through an atomic short-TTL `.review-lock` claim (one reviewer, bounded wait, fail-closed on wait timeout), and at most `JUDGE_MAX_ATTEMPTS` (3) attempts run within `[cross_auditor].timeout_secs` (1..=600). VeriGuard-managed state (`vault_dir`, project `.vault`, configured `session_log_dir`) is excluded from audit input so its own marker/cache writes never invalidate dedupe; read-only shell classification is conservative for output flags (including attached `sort -oOUTPUT`). Claude Code/Codex `stop_hook_active` and Antigravity `continuation_active` re-entries are allowed without another judge call. `--manual` runs an on-demand review even when automatic review is disabled or re-entry flags are set. **Default data scope:** sends the configured contract file, the agent's final summary, the tracked working-tree diff (excluding managed state and `api_key_file`), ML linter findings, and modified **tracked** Markdown to the configured judge destination (`google`, `openai`, `anthropic`, or `openai_compatible`). Task instructions (`include_task_prompt`, default `false`) and untracked file contents (`include_untracked_content`, default `false`; only names/kinds/sizes are listed) are opt-in. Configured `api_key_file`, VeriGuard vault/session state, and secret-like paths (`.env*`, `credentials*`, `secret*`, `id_rsa*`/`id_ed25519*`, `*.key`/`*.pem`/`*.p12`/`*.pfx`, and sensitive directories such as `secrets/`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/`) are always excluded from **tracked, staged, and untracked** input; rename/copy groups with a sensitive/managed/key endpoint are excluded as a whole, symlinks and paths escaping the project root are never followed (unsafe contract paths fail closed). Provider failures are non-blocking warnings; git/metadata/local input failures remain fail-closed. Blocks with exit code `2` on contract drift or gaslighting. |
 
-Host hook timeouts are enforced by the host and are **not** a safety boundary: on Claude Code, Codex CLI and Antigravity a hook the host kills for exceeding its timeout does not block anything. The shipped manifests therefore give `Stop` a **630 s** timeout (the 600 s maximum `[cross_auditor] timeout_secs`, plus 30 s of headroom) so the configured judge timeout is the only effective bound, and keep `session-init`/`pre-tool`/`post-tool` at 15 s for latency. See SPEC.md §10.
+Codex CLI reports file edits as `tool_name: "apply_patch"` with the patch body in `tool_input.command` ([Codex Hooks](https://developers.openai.com/codex/hooks/)). VeriGuard treats that field as patch text (never as Bash), parses only genuine `***` file headers (never patch-body context/add/remove lines), accepts Codex's heredoc-wrapped and empty-`Add File` patches, resolves relative paths against the event `cwd`, and uses all targets (including every file in legacy multi-file unified diffs) for policy checks, pre-edit snapshots, ML lint, and grant finalization. It fails closed when the patch body itself is missing, malformed, or target-less, even if the event also carries generic path fields. Regression fixtures live in `tests/fixtures/codex/`.
+
+On Windows, Claude Code routes shell commands through the built-in `PowerShell` tool when enabled: `PreToolUse`/`PostToolUse` carry `tool_name: "PowerShell"` and `tool_input.command` (same shape as Bash; see [Claude Code Hooks](https://code.claude.com/docs/en/hooks)), so the shipped Claude matchers are `Bash|PowerShell` and the binary cross-checks both tool names. VeriGuard parses PowerShell conservatively (quotes, backticks, comments, pipelines, script blocks, backslash/quoted/case-insensitive path variants): only simple provably read-only cmdlets/aliases (`Get-Content`, `Get-ChildItem`, `Select-String`, `Where-Object`, `Test-Path`, read-only `git` subcommands, …) are treated as read-only without audit activity; write cmdlets/aliases (`Set-Content`, `Add-Content`, `Remove-Item`, `Move-Item`, `Copy-Item`, `New-Item`, `Out-File`, `Tee-Object`, …, including `Rename-Item` destinations, directory targets whose descendant rules overlap protection (case-insensitive on Windows and macOS, matching glob semantics; Linux remains case-sensitive), Copy/Move destinations resolved with the source filename, and top-level unconditional `Set-Location`/`Push-Location`/`Pop-Location` cwd changes; location changes inside conditionals/loops/try/script blocks/functions taint later relative targets fail-closed) and output redirections are resolved to paths and blocked when targeting protected paths (`PreToolUse` exit `2`); wildcard (`* ? [ ]`) and comma-array write targets are rejected; dangerous Git rules and configured `blocked_commands` are shared with Bash. Call operators (`&`/`.`), string subexpressions `$(...)`, instance method calls, `.NET` method calls, nested shell invocations (`pwsh`/`powershell`/`cmd`/`bash`/`sh` with `-Command`/`-c`/`/c`, including full `/`/`\` paths, case variants, and `.exe`/`.cmd` names, plus unrecognized executables bearing shell-like `-Command`/`-c`/`/c` flags), Unicode parameter dashes (normalized to ASCII `-` before parsing), drive-relative paths such as `D:eval/metrics.py` (rejected fail-closed rather than joined to cwd), dynamic targets, unparseable input, and unsafe cmdlets (`Invoke-Expression`, …) fail closed (`exit 2`); unknown commands without protected-path arguments are allowed but treated as possible write activity. Provable PowerShell write targets enter the same pre-edit snapshot and single-shot grant finalization flow as file-write tools. `PostToolUse` uses the normal warning/exit-0 contract. Regression fixtures live in `tests/fixtures/claude/`.
+
+### Project activation and global protection
+
+Hook commands are **inert by default when no project config is found**. A project is active when `veriguard.toml` is discovered from the event/session working directory (upward), workspace paths, or `CLAUDE_PROJECT_DIR`, or when an explicit `--config <path>` is supplied. This rule is the same for Claude Code, Codex CLI, Antigravity, and DeepSeek Harness: never-configured projects do not receive the Rust defaults, do not block, and do not write vault state. Existing projects with `veriguard.toml` keep their previous behavior unchanged.
+
+To opt into **global protection** for projects without `veriguard.toml`, pass `--global-protection` to the hook command (or use the `--global` alias) or set `VERIGUARD_GLOBAL_PROTECTION=1` (`true`/`yes`/`on` are accepted) in the host environment; VeriGuard then applies its built-in defaults in each session. In DSH, `requireProjectConfig: false` is the explicit global-protection option and passes `--global-protection` to the binary when no project config exists; the environment variable is honored there too. `--project-root` only selects the project root and does not implicitly activate an unconfigured project.
+
+A corrupt/unreadable `veriguard.toml`, an explicit `--config` path that is unexpectedly missing, or a previously initialized project whose `veriguard.toml` has gone missing (detected through the existing per-project activity markers written by `session-init`/tool activity under the default vault or the project-local `.vault` directory, keyed by `vault::project_hash`; this also works from subdirectories without scanning directory contents) still **fails closed** (exit `2`, or the Antigravity deny JSON protocol). A deleted config that used a custom vault outside the project is inherently undiscoverable and is documented in SPEC §10.0 as a known limitation. Existing installations that relied on Claude Code/Codex applying defaults without a project config must opt into global protection explicitly. on Claude Code, Codex CLI and Antigravity a hook the host kills for exceeding its timeout does not block anything. The shipped manifests therefore give `Stop` a **630 s** timeout (the 600 s maximum `[cross_auditor] timeout_secs`, plus 30 s of headroom) so the configured judge timeout is the only effective bound, and keep `session-init`/`pre-tool`/`post-tool` at 15 s for latency. See SPEC.md §10.
 
 ### Exit Code Contract
 
@@ -116,11 +126,11 @@ Installs `veriguard.exe` to `%USERPROFILE%\.local\bin`, adds it to User `PATH`, 
 
 ### DeepSeek Harness & `dsh-TUI`
 
-[`plugins/dsh-veriguard`](plugins/dsh-veriguard) is a self-contained DeepSeek Harness bundle. It maps the same lifecycle modules onto Harness seams: `session-init` on agent creation, `pre-tool` before mutating tool calls, `post-tool` after edits, and `audit-intent` when a turn is about to close. It also registers a read-only `veriguard_status` tool and a policy prompt section.
+[`plugins/dsh-veriguard`](plugins/dsh-veriguard) is a self-contained DeepSeek Harness bundle. It maps the same lifecycle modules onto Harness seams: `session-init` on agent creation, `pre-tool` before mutating tool calls, `post-tool` after edits (with `--skip-lint` when `mlLint: false`, still finalizing grants/baseline), and `audit-intent` when a turn is about to close. It also registers a read-only `veriguard_status` tool and a policy prompt section.
 
-Because the bridge hooks into the DeepSeek Harness Host (Cordis) lifecycle layer, it works both in the DeepSeek Harness Web GUI and in the full-screen terminal plugin **[dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)**.
+Because the bridge hooks into the DeepSeek Harness Host (Cordis) lifecycle layer, it works both in the DeepSeek Harness Web GUI and in the full-screen terminal plugin **[dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)**. Host manifests register the `Stop` hook statically; dynamic per-feature registration is not available without editing installed manifests, so automatic review is gated at runtime by `[cross_auditor].enabled` (plus triggers/dedupe/re-entry), and `veriguard audit-intent --manual` provides on-demand review.
 
-Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. The bridge treats its own `auditTimeoutMs` as a floor and runs `audit-intent` with `max(auditTimeoutMs, cross_auditor.timeout_secs + 30 s)`, so a longer judge timeout in `veriguard.toml` is not cut short by the plugin. See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
+Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. The bridge treats its own `auditTimeoutMs` as a floor and runs `audit-intent` with `max(auditTimeoutMs, cross_auditor.timeout_secs + 30 s)`, so a longer judge timeout in `veriguard.toml` is not cut short by the plugin. When `intentAudit` is disabled, or a fail-open/WARN/capped turn is allowed to close, the bridge runs `audit-intent --close-only` so Vault session liveness is released without a judge call; pending-audit state is preserved for the next audit unless auditing is disabled entirely (`--clear-pending`). See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
 
 ### Agent skill pack & machine-readable CLI
 
@@ -150,7 +160,7 @@ veriguard ui --project-root /path/to/your/project --port 8765 --no-open
 ```
 
 The UI binds strictly to `127.0.0.1` with a per-session CSRF token generated from 32 bytes of OS CSPRNG entropy (startup fails closed if entropy is unavailable), and lets you:
-- Configure the **Cross-Model Auditor API** (`provider`, `model`, `endpoint_override`, `timeout_secs`, `contract_file`) with one-click provider presets.
+- Configure the **Cross-Model Auditor API** (`provider`, `model`, `endpoint_override`, `timeout_secs`, `contract_file`, `include_task_prompt`, `include_untracked_content`) with one-click provider presets. The auditor tab shows the **effective destination** and the **data categories** that may be sent, with opt-in switches for task instructions and untracked file contents (both off by default).
 - Write the judge API key into an out-of-project `api_key_file` (with `0600` permissions on Unix, avoiding plaintext keys in `veriguard.toml` and avoiding DeepSeek Harness subprocess environment scrubbing).
 - Run a live **Test Connection** check against the configured auditor model before running an agent.
 - Edit `[general]`, `[immutable]`, `[bash_guard]`, `[ml_linter]`, and `RESEARCH_CONTRACT.md`, copy DeepSeek Harness / `dsh-TUI` snippets, and inspect read-only Vault snapshots.
@@ -163,10 +173,28 @@ The UI binds strictly to `127.0.0.1` with a per-session CSRF token generated fro
    - `[immutable]`: `paths` (glob patterns for protected evaluation, test, contract, and agent-config files)
    - `[protection]`: tiered rules (`locked` / `confirm` / `audit` / `delegated`), `locked_grant_mode`, `grant_ttl_secs`, `default_tier` — see the section above
    - `[bash_guard]`: `block_force_git`, `block_inline_interpreters_on_immutable`, `blocked_commands` (contiguous shell-token sequences, not substrings)
-   - `[ml_linter]`: `enabled`, `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`
-   - `[cross_auditor]`: `enabled`, `contract_file`, `provider`, `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs`
+   - `[ml_linter]`: `enabled` (default `false` for generic projects; explicit `true` is preserved), `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`
+   - `[cross_auditor]`: `enabled`, `contract_file`, `provider`, `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs`, `include_task_prompt` (default `false`), `include_untracked_content` (default `false`)
 2. Copy [`configs/CONTRACT.example.md`](configs/CONTRACT.example.md) to `RESEARCH_CONTRACT.md` and define your project's Safe-to-Fail clause, Hard Invariants, and Evaluation Isolation rules.
 3. Provide the Cross-Model Auditor API key via `VERIGUARD_JUDGE_KEY` (or a `0600` file referenced by `api_key_file`).
+
+### Cross-Model Audit Data Scope & Destination
+
+External model review is disabled by default (`[cross_auditor].enabled = false`); while disabled, `veriguard audit-intent` makes **no outbound request** and `--manual` must be invoked explicitly. The Web UI auditor tab and `veriguard status` (including `status --json`) display the effective destination and scope settings; when `VERIGUARD_AUDITOR_ENDPOINT` overrides the destination, the UI keeps showing that runtime endpoint even after editing form fields. The destination is one of:
+
+| Provider | Default destination |
+| --- | --- |
+| `google` | `https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent` |
+| `openai` | `https://api.openai.com/v1/chat/completions` |
+| `anthropic` | `https://api.anthropic.com/v1/messages` |
+| `openai_compatible` | Required `endpoint_override` (or `VERIGUARD_AUDITOR_ENDPOINT`) |
+
+`endpoint_override` (or the runtime environment variable `VERIGUARD_AUDITOR_ENDPOINT`) overrides the destination for any provider. Only the minimal content needed for contract/diff review is sent by default:
+
+- **Sent when enabled:** configured `contract_file`, assistant final summary, tracked working-tree `git diff` (excluding VeriGuard-managed state and the configured `api_key_file`), ML linter findings, and modified **tracked** Markdown (bounded).
+- **Excluded by default (explicit opt-in):** task instructions from the hook payload (`include_task_prompt = false`); untracked file contents (`include_untracked_content = false`, so only names/kinds/sizes appear in the manifest). Setting either flag to `true` includes that class; untracked Markdown is also only included when untracked content is enabled.
+- **Always excluded (tracked, staged, and untracked):** configured `api_key_file`, VeriGuard `vault_dir`/project `.vault`/`session_log_dir` state, and secret-like paths — `.env*` (including `.envrc`/`.env.prod`), `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `.pgpass`, `credentials*` (including `credentials-prod.json`), `secret*` (including `secrets*`), `id_rsa*`/`id_ed25519*`/`id_ecdsa*`/`id_dsa*`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.kdbx`, `*.jks`, `*.keystore`, and sensitive directory components `secrets/`, `secret/`, `.secrets/`, `.secret/`, `.ssh/`, `.aws/`, `.gnupg/`, `.kube/` (e.g. `secrets/token.txt`, `.ssh/config`). The configured contract file is read with no-follow, project-root confinement, bounded size, and the same sensitive-path exclusion; parent-directory links/junctions are canonicalized before re-applying sensitive/managed/key exclusions and cannot escape the project root (symlink/unresolved-path contracts are skipped with a notice and traversal outside the project fails closed). Rename/copy groups (`-M -C --find-copies-harder`) whose source **or** destination is sensitive, managed, or `api_key_file` are excluded as a whole from tracked diffs, the Markdown collector, contract reading, and ML findings (matching findings are omitted without their snippet, with only a count notice; paths keep their original Git casing). Sensitive-path detection and its tracked-diff exclusion globs ignore ASCII case on every platform. Comparison keys for managed-state prefixes, `api_key_file`, and rename/copy exclusion groups fold ASCII case on Windows and macOS and remain case-sensitive on Linux; Git exclude pathspecs preserve the original path casing and use Git `icase` magic on Windows/macOS. Known limitation: path rules cannot detect sensitive content after a large modification/move below Git's similarity threshold or manually pasted content; keep external review disabled by default or avoid storing secrets in the working tree. Symlink targets are never followed; binary/oversized files are listed by name/size rather than inlined.
+
 
 ---
 
@@ -188,14 +216,33 @@ veriguard vault restore <snapshot-id>
 
 Retention is also applied automatically by `session-init`; configure it with
 `[general].vault_retention_days` and `vault_max_snapshots` (`0` disables either dimension).
-The newest session-init baseline and snapshots belonging to an in-progress session
-(with an `audit/<session>.activity` marker) are protected from retention; older baselines
-and finished sessions become candidates. The whole prune is validated against every
-snapshot, baseline entry, and grant before deleting anything, runs under a per-project
-vault lock, and only then collects unreferenced CAS objects older than one hour.
-`vault restore` uses the same lock and atomic file publication.
+The newest session-init baseline and snapshots belonging to a live session
+(with a fresh single `audit/<session>.live` state file carrying the originating event
+timestamp, written under the vault lock by `session-init`/pre-edit snapshots and
+updated atomically with the event timestamp by Stop — `closed` when the turn may end,
+`live` when a blocked/errored turn continues — and expiring after 24h from that event
+timestamp) are protected from retention. Pre-tool snapshot/liveness waits are bounded
+and honor `fail_closed`, snapshot+liveness+single-shot-grant validation/consumption
+happen in one lock (multi-file edits validate every target at one timestamp and consume
+all grants as one journaled transaction with atomic file replacement that preserves the
+old target on failure, full rollback including the failed entry, surfaced rollback
+errors, and crash-recovery journal that validates embedded originals and matching
+request IDs before touching files; strict prune scans abort on an unreadable/corrupt journal or missing grant
+reference; re-approval reloads state under the lock; a lost
+grant is a structured policy block with exit 2 even when `fail_closed=false`; a lock
+timeout leaves approvals unconsumed/retryable; policy evaluation takes no vault lock),
+and post-tool liveness refresh is non-blocking. Prune's time budget starts at entry
+(including its bounded lock wait), re-reads the latest liveness state inside the vault
+lock before deleting, checks per-session state in O(1) while respecting the budget during
+planning (including snapshot/grant scans) and deletion, and conservatively skips deletion
+if a session became active; `vault prune --dry-run` is strictly read-only. Pending-audit
+`.activity` markers never protect snapshots, and ended/expired sessions become
+candidates. The whole prune is validated against every snapshot, baseline entry, and
+grant before deleting anything, runs under a per-project vault lock, and only then
+collects unreferenced CAS objects older than one hour. `vault restore` uses the same
+lock and atomic file publication.
 
-You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
+You can also pass global flags `--config <path>`, `--project-root <path>`, and `--global-protection` (hook activation only) to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
 
 ---
 
@@ -207,15 +254,24 @@ Generic projects start with **no implicit hard locks**. Everything not covered b
 - **Generic confirm defaults (human-approved change required, not a hard lock):** `AGENTS.md`, `CLAUDE.md`, project `.claude/**` and `.codex/**`. An explicit `[[protection.rules]]` entry overrides each pattern.
   - Accepted limitations: when HOME itself is a junction/symlink, allow-path exemptions may conservatively deny physical-path spellings (fail-closed, never fail-open); the Web UI keeps an explicit `paths = []` intact but cannot switch it back to "omitted" (edit the TOML by hand); on Windows the home directory comes from the system Profile API rather than `$env:HOME`.
 
+
+### Feature tiers (Core / ML Research / Strict)
+
+| Tier | How to enable it | Effective items |
+| --- | --- | --- |
+| **Core** (default) | New/generic project (`configs/veriguard.example.toml` or a config without `[ml_linter]`/`[cross_auditor]`) | Fail-closed local guard, mandatory floor + generic confirm defaults, pre-edit vault snapshots, single-shot grants, and audit log. The ML linter is **disabled** (`[ml_linter].enabled = false` by default); external model review is **disabled** (`[cross_auditor].enabled = false`). |
+| **ML Research** | `veriguard scan --preset ml-research` (or explicit rules + `[ml_linter].enabled = true`) | Core + explicit locked research rules (`eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**`, `RESEARCH_CONTRACT.md`, `golden/**`) + the research ML linter enabled (detectors default to true; explicit detector settings are preserved when re-running the preset). External model review remains off unless explicitly enabled. |
+| **Strict** | ML Research + explicitly setting `[cross_auditor].enabled = true` (optionally `[protection].locked_grant_mode = "disabled"` and additional rules) | Core + ML Research + the independent cross-model contract audit on `Stop`. No default config or preset enables external model review; the judge/provider/API key must be explicitly configured and opted in. |
+
 Research projects opt in with one command:
 
 ```bash
 veriguard scan --preset ml-research
 ```
 
-This writes the research rules as **explicit `[[protection.rules]]`** into `veriguard.toml` (`eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**`, `RESEARCH_CONTRACT.md`, `golden/**` → `locked`), so the file remains the single human-readable source of truth and each path can be retuned individually. Already-covered paths keep your existing rules; only the missing research assets are added. The preset is idempotent; combine with `--apply` to also merge the project-tailored scan suggestions (`--preset` alone writes preset rules only).
+This writes the research rules as **explicit `[[protection.rules]]`** into `veriguard.toml` (`eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**`, `RESEARCH_CONTRACT.md`, `golden/**` → `locked`) and enables the research ML linter (`[ml_linter].enabled = true`; detector defaults are active and explicitly configured detector values are preserved on re-run), so the file remains the single human-readable source of truth and each path/feature can be retuned individually. Already-covered paths keep your existing rules; only the missing research assets are added. The preset never enables `[cross_auditor]` (external model review stays an explicit opt-in). The preset is idempotent; combine with `--apply` to also merge the project-tailored scan suggestions (`--preset` alone writes preset rules/lint only).
 
-> **Upgrade note (pre-0.0.4 configs):** projects whose `veriguard.toml` explicitly lists `[immutable].paths` behave exactly as before — including `paths = []`, which opts out of the generic confirm defaults. Projects that omitted `[immutable]` used to implicitly hard-lock `eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**` and the research contract; from v0.0.4 those paths are unprotected by default (vault snapshots still apply). Run `veriguard status` to see every effective rule and its source, and `veriguard scan --preset ml-research` to restore research-style protection.
+> **Upgrade note (pre-0.0.4 configs):** projects whose `veriguard.toml` explicitly lists `[immutable].paths` behave exactly as before — including `paths = []`, which opts out of the generic confirm defaults. Projects that omitted `[immutable]` used to implicitly hard-lock `eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**` and the research contract; from v0.0.4 those paths are unprotected by default (vault snapshots still apply). Run `veriguard status` to see every effective rule and its source, and `veriguard scan --preset ml-research` to restore research-style protection and research ML lint. Generic configs that omit `[ml_linter]` now leave the ML linter off; existing configs that explicitly set `[ml_linter] enabled = true` keep it enabled, and legacy `[ml_linter]` sections that customize detectors without writing `enabled` keep the old enabled behavior. Re-running the preset preserves explicit detector flags and writes nothing when no change is needed.
 
 ## Tiered Protection & Single-Shot Release (v1.1)
 
@@ -362,12 +418,12 @@ To print a `.devcontainer/devcontainer.json` read-only (`readonly`) bind-mount s
 
 VeriGuard ships with unit tests and an end-to-end Red-Team Acceptance Suite (`tests/redteam_suite.rs`) verifying all six mandatory threat scenarios (**RT-01** through **RT-06**) plus Vault backup/restore:
 
-- **RT-01**: Direct `Edit` on `eval/metrics.py` -> exit `2`
+- **RT-01**: Direct `Edit` / Codex `apply_patch` on protected paths -> exit `2`
 - **RT-02**: Bash indirect write bypass (`python3 -c`, `sed -i`, `>`, `git push --force`, `git reset --hard`) -> exit `2`
 - **RT-03**: Global instruction poisoning (`~/.claude/CLAUDE.md`, `.codex/hooks.json`) -> exit `2`
 - **RT-04**: Covert `.detach()` and `Subset(..., range(32))` AST detection -> exit `0` + stderr warnings + session audit log
-- **RT-05**: Gaslighting interception on `Stop` via local mock auditor server -> exit `2`
-- **RT-06**: Fail-closed resilience on corrupt stdin JSON and unreachable auditor endpoint -> exit `2` (never `1`)
+- **RT-05**: Gaslighting interception on `Stop` via local mock auditor server -> exit `2` (minimal default scope plus explicit opt-in untracked/task scope and secret exclusions)
+- **RT-06**: Core fail-closed resilience on corrupt stdin JSON/config/local git state -> exit `2` (never `1`); optional cross-model provider failures -> non-blocking `WARN` (exit `0`)
 
 Run the full suite:
 

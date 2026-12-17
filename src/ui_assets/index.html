@@ -139,6 +139,35 @@
             </label>
           </div>
 
+          <div class="card" id="auditor-egress-card">
+            <div class="card-header">
+              <h3>資料外送目的地與範圍</h3>
+              <p class="card-desc">只有啟用後、且 Stop 觸發自動審查或手動執行 <code>audit-intent --manual</code> 時才會外送；停用或無相關變更時不發出請求。</p>
+            </div>
+            <div class="card-content">
+              <p><strong>目前目的地：</strong><code id="auditor-destination">—</code></p>
+              <p class="muted-text">官方目的地：Google <code>generativelanguage.googleapis.com</code>、OpenAI <code>api.openai.com</code>、Anthropic <code>api.anthropic.com</code>；OpenAI 相容必填 <code>endpoint_override</code>。執行環境變數 <code>VERIGUARD_AUDITOR_ENDPOINT</code> 若設定，會在執行期覆寫目的地。</p>
+              <p><strong>啟用後會傳送：</strong>設定的契約檔（<code>contract_file</code>）、最終變更摘要、已追蹤工作樹 diff、ML linter 靜態發現、已修改的已追蹤 Markdown（皆受長度上限限制）。</p>
+              <p><strong>預設排除：</strong>人類任務指示（<code>include_task_prompt = false</code>）、未追蹤檔案內容（<code>include_untracked_content = false</code>；僅傳檔名／類型／大小）。一律排除 <code>api_key_file</code>、VeriGuard 的 vault/session 狀態，以及敏感路徑（已追蹤／已暫存／未追蹤皆同：<code>.env*</code>、<code>credentials*</code>、<code>secret*</code>／<code>secrets*</code>、<code>*.key</code>、<code>*.pem</code>、<code>id_rsa*</code>，與 <code>secrets/</code>、<code>.ssh/</code> 等目錄，連檔名也不傳）；契約檔不跟隨符號連結且限制在專案內。</p>
+              <div class="switch-list">
+                <div class="switch-row">
+                  <div class="switch-copy">
+                    <label for="auditor-include-task-prompt">傳送任務指示（include_task_prompt）</label>
+                    <span class="muted-text">預設關閉；開啟後會把 Hook payload 的 <code>prompt</code> 欄位送去外部模型。</span>
+                  </div>
+                  <input type="checkbox" role="switch" class="switch-input" id="auditor-include-task-prompt" name="include_task_prompt">
+                </div>
+                <div class="switch-row">
+                  <div class="switch-copy">
+                    <label for="auditor-include-untracked-content">傳送未追蹤檔案內容（include_untracked_content）</label>
+                    <span class="muted-text">預設關閉；開啟後僅傳送非敏感的未追蹤文字內容，敏感檔名仍完全排除。</span>
+                  </div>
+                  <input type="checkbox" role="switch" class="switch-input" id="auditor-include-untracked-content" name="include_untracked_content">
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-header">
               <h3>快速範本</h3>
@@ -485,7 +514,7 @@
                   <div class="switch-row">
                     <div class="switch-copy">
                       <label for="ml-enabled">啟用 Python ML AST 審查（enabled）</label>
-                      <span class="muted-text">總開關；關閉後將略過所有 post-ml-lint 檢查。</span>
+                      <span class="muted-text">總開關；一般專案預設停用，`veriguard scan --preset ml-research` 會啟用研究 lint；關閉後將略過所有 post-ml-lint 檢查。</span>
                     </div>
                     <input type="checkbox" role="switch" class="switch-input" id="ml-enabled" name="ml_enabled">
                   </div>

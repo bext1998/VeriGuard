@@ -12,14 +12,16 @@
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Config, DEFAULTS, normalizeConfig } from './lib/config.js'
 import {
   absolutizeToolInput,
   buildHookPayload,
   effectiveAuditTimeout,
   extractPowerShellWriteTargets,
+  findPreviouslyInitializedProject,
   findProjectRoot,
+  globalProtectionEnabled,
   isLikelyMutatingTool,
   lastTexts,
   parseDecision,
@@ -159,19 +161,58 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Resolve a project for actual guard hooks. When no config is discovered,
+   * still give the binary a chance to inspect existing per-project activity
+   * markers: a previously initialized project fails closed on missing config,
+   * while a never-enabled project gets the binary's inert allow (exit 0).
+   * Status/prompt resolution keeps using resolveProject() so unconfigured
+   * sessions remain visibly inactive.
+   * @param {object | undefined} agent - calling agent.
+   * @returns {{ root: string, configFile: string, cwd: string, probeMissingConfig?: boolean } | null} hook project.
+   */
+  function resolveHookProject(agent) {
+    if (!config.enabled) return null
+    const cwd = sessionWorkingDirectory(ctx, agent)
+    if (cwd === undefined) return null
+    const project = findProjectRoot(cwd, config)
+    if (project !== null) return { ...project, cwd }
+    const fileName = config.projectConfigFile ?? 'veriguard.toml'
+    const pinned = typeof config.projectRoot === 'string' && config.projectRoot.trim() !== ''
+    const searchRoot = pinned ? resolve(config.projectRoot) : resolve(cwd)
+    const previouslyInitializedRoot = findPreviouslyInitializedProject(searchRoot)
+    if (previouslyInitializedRoot === null) return null
+    return {
+      root: previouslyInitializedRoot,
+      configFile: join(previouslyInitializedRoot, fileName),
+      cwd,
+      probeMissingConfig: true,
+    }
+  }
+
+  /**
    * Run one VeriGuard subcommand for a payload.
    * @param {string} command - subcommand.
    * @param {object} payload - hook JSON.
    * @param {{ root: string, configFile: string }} project - active project.
    * @param {number} timeoutMs - bounded runtime.
    * @param {AbortSignal | undefined} signal - caller cancellation.
+   * @param {string[]} [extraArgs] - extra CLI arguments after the subcommand.
    * @returns {Promise<object>} runner result.
    */
-  function runHook(command, payload, project, timeoutMs, signal) {
+  function runHook(command, payload, project, timeoutMs, signal, extraArgs = []) {
+    const configExists = existsSync(project.configFile)
+    const globalProtection = !configExists
+      && (config.requireProjectConfig === false || globalProtectionEnabled())
     return runVeriguard({
       subprocess: ctx.subprocess,
       binary: config.binary,
-      args: veriguardArgs(project.root, command, [], existsSync(project.configFile) ? project.configFile : undefined),
+      args: veriguardArgs(
+        project.root,
+        command,
+        extraArgs,
+        configExists ? project.configFile : undefined,
+        globalProtection,
+      ),
       cwd: project.root,
       stdin: JSON.stringify(payload),
       timeoutMs,
@@ -192,6 +233,38 @@ export function apply(ctx, rawConfig) {
       return { kind: 'warn', message: 'VeriGuard output exceeded maxOutputBytes; the full stream stayed in the Host log.' }
     }
     return decision
+  }
+
+  /**
+   * Close Vault session liveness and pending-audit state without calling the
+   * judge. Used when the turn is allowed to end outside a successful audit
+   * (intentAudit disabled, fail-open, or the steer cap reached).
+   * @param {object} agent - session agent.
+   * @param {{ root: string, configFile: string }} project - active project.
+   * @param {AbortSignal | undefined} signal - caller cancellation.
+   * @param {boolean} [clearPending] - also clear pending-audit state (when auditing is disabled entirely).
+   * @returns {Promise<void>} after the close hook settles.
+   */
+  async function closeSessionTurn(agent, project, signal, clearPending = false) {
+    const payload = buildHookPayload({
+      sessionId: agent.id,
+      cwd: project.root,
+      eventName: 'Stop',
+    })
+    const args = clearPending ? ['--close-only', '--clear-pending'] : ['--close-only']
+    const run = await runHook(
+      'audit-intent',
+      payload,
+      project,
+      config.postToolTimeoutMs,
+      signal,
+      args,
+    )
+    if (run.aborted) return
+    const decision = decisionOf(run)
+    if (decision.kind === 'block' || decision.kind === 'error') {
+      log('warn', `could not close VeriGuard session state for ${project.root}: ${decision.message}`)
+    }
   }
 
   /**
@@ -254,6 +327,25 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Extract PowerShell write targets using the same workdir resolution as the
+   * pre-check so post-tool grant finalization can resolve the identical paths.
+   * @param {object} exec - tool call.
+   * @param {{ root: string, configFile: string, cwd: string }} project - active project.
+   * @returns {{ base: string, targets: string[] } | null} write info, or null.
+   */
+  function powerShellWriteInfo(exec, project) {
+    const command = exec.arguments?.command
+    if (typeof command !== 'string' || command.trim() === '') return null
+    const workdir = exec.arguments?.workdir
+    const base = typeof workdir === 'string' && workdir.trim() !== ''
+      ? (isAbsolute(workdir) ? workdir : resolve(project.cwd, workdir))
+      : project.cwd
+    const targets = extractPowerShellWriteTargets(command, base)
+    if (targets.length === 0) return null
+    return { base, targets }
+  }
+
+  /**
    * Supplement VeriGuard's POSIX shell parser with a PowerShell write-target
    * check. VeriGuard remains the immutable-path authority: this only extracts
    * likely targets and asks `pre-tool` about them as a synthetic write.
@@ -263,20 +355,14 @@ export function apply(ctx, rawConfig) {
    * @returns {Promise<object | null>} a denial/cancel decision, or null to continue.
    */
   async function checkPowerShellWrites(exec, project, signal) {
-    const command = exec.arguments?.command
-    if (typeof command !== 'string' || command.trim() === '') return null
-    const workdir = exec.arguments?.workdir
-    const base = typeof workdir === 'string' && workdir.trim() !== ''
-      ? (isAbsolute(workdir) ? workdir : resolve(project.cwd, workdir))
-      : project.cwd
-    const targets = extractPowerShellWriteTargets(command, base)
-    if (targets.length === 0) return null
+    const info = powerShellWriteInfo(exec, project)
+    if (info === null) return null
     const payload = buildHookPayload({
       sessionId: exec.agent?.id,
-      cwd: base,
+      cwd: info.base,
       eventName: 'PreToolUse',
       toolName: 'Write',
-      toolInput: { files: targets.map(file_path => ({ file_path })) },
+      toolInput: { files: info.targets.map(file_path => ({ file_path })) },
     })
     const run = await runHook('pre-tool', payload, project, config.preToolTimeoutMs, signal)
     if (run.aborted) return { kind: 'cancel' }
@@ -301,7 +387,7 @@ export function apply(ctx, rawConfig) {
     const header = agent.session?.header
     if (header?.origin === 'subagent' || (header?.delegationDepth ?? 0) > 0) return
     if (initializedSessions.has(agent.id)) return
-    const project = resolveProject(agent)
+    const project = resolveHookProject(agent)
     if (project === null) return
     initializedSessions.add(agent.id)
     const payload = buildHookPayload({
@@ -329,10 +415,10 @@ export function apply(ctx, rawConfig) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (!config.preTool || !config.enabled) return next()
     if (!isLikelyMutatingTool(exec.name, exec.arguments)) return next()
-    const project = resolveProject(exec.agent)
+    const project = resolveHookProject(exec.agent)
     if (project === null) return next()
     if (exec.signal?.aborted === true) return { kind: 'cancel' }
-    if (exec.name.toLowerCase() === 'pwsh') {
+    if (exec.name.toLowerCase() === 'pwsh' && project.probeMissingConfig !== true) {
       const powershellDenial = await checkPowerShellWrites(exec, project, exec.signal)
       if (powershellDenial !== null) return powershellDenial
     }
@@ -362,15 +448,30 @@ export function apply(ctx, rawConfig) {
   })
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
-    if (!config.mlLint || !config.enabled) return next()
+    if (!config.enabled) return next()
     if (result.isError || !isLikelyMutatingTool(exec.name, exec.arguments)) return next()
-    const project = resolveProject(exec.agent)
+    const project = resolveHookProject(exec.agent)
     if (project === null) return next()
     if (exec.signal?.aborted === true) return next()
-    const toolInput = absolutizeToolInput(exec.arguments, project.cwd)
+    let toolInput = absolutizeToolInput(exec.arguments, project.cwd)
+    if (exec.name.toLowerCase() === 'pwsh') {
+      const info = powerShellWriteInfo(exec, project)
+      if (info !== null) {
+        const baseInput = toolInput !== null && typeof toolInput === 'object' ? toolInput : {}
+        const existingFiles = Array.isArray(baseInput.files) ? baseInput.files : []
+        toolInput = {
+          ...baseInput,
+          files: [
+            ...existingFiles,
+            ...info.targets.map(file_path => ({ file_path })),
+          ],
+        }
+      }
+    }
     // post-tool is a superset of post-ml-lint: it also finalizes single-shot
     // grants and updates the approved baseline. The binary itself decides when
-    // the Python linter applies (`.py` targets only).
+    // the Python linter applies (`.py` targets only). When mlLint is false,
+    // --skip-lint disables only the linter; grant/baseline finalization still runs.
     const payload = buildHookPayload({
       sessionId: exec.agent?.id,
       cwd: project.cwd,
@@ -379,7 +480,15 @@ export function apply(ctx, rawConfig) {
       toolInput,
       toolResponse: result.value === undefined ? undefined : { value: result.value },
     })
-    const run = await runHook('post-tool', payload, project, config.postToolTimeoutMs, exec.signal)
+    const args = config.mlLint ? [] : ['--skip-lint']
+    const run = await runHook(
+      'post-tool',
+      payload,
+      project,
+      config.postToolTimeoutMs,
+      exec.signal,
+      args,
+    )
     if (run.aborted) return next()
     const decision = decisionOf(run)
     if (decision.kind === 'block') {
@@ -392,9 +501,10 @@ export function apply(ctx, rawConfig) {
     }
     if (decision.kind !== 'warn' && decision.kind !== 'error') return next()
 
+    const label = config.mlLint ? 'ML linter' : 'post-tool'
     const note = decision.kind === 'warn'
-      ? `[VeriGuard] ML linter warning:\n${decision.message}`
-      : `[VeriGuard] ML linter could not run: ${decision.message}. The edit already applied; do not assume the lint passed.`
+      ? `[VeriGuard] ${label} warning:\n${decision.message}`
+      : `[VeriGuard] ${label} could not run: ${decision.message}. The edit already applied; do not assume the post-tool step passed.`
     log('warn', note)
     const downstream = await next()
     if (downstream.kind !== 'accept') return downstream
@@ -410,10 +520,14 @@ export function apply(ctx, rawConfig) {
   })
 
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
-    if (!config.intentAudit || !config.enabled) return
-    const project = resolveProject(agent)
+    if (!config.enabled) return
+    const project = resolveHookProject(agent)
     if (project === null) return
     if (signal?.aborted === true) return
+    if (!config.intentAudit && project.probeMissingConfig !== true) {
+      await closeSessionTurn(agent, project, signal, true)
+      return
+    }
     let texts = {}
     try {
       texts = lastTexts(agent.session.deriveMessages())
@@ -440,16 +554,19 @@ export function apply(ctx, rawConfig) {
     if (decision.kind === 'warn') {
       lastAudits.set(agent.id, { turn, verdict: 'warn', message: decision.message, steered: false })
       log('warn', `audit-intent for ${project.root}: ${decision.message}`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     if (decision.kind === 'error' && !config.failClosed) {
       lastAudits.set(agent.id, { turn, verdict: 'error', message: decision.message, steered: false })
       log('warn', `audit-intent failed open for ${project.root}: ${decision.message}`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     if (config.maxAuditSteers === 0) {
       lastAudits.set(agent.id, { turn, verdict: decision.kind, message: decision.message, steered: false, capped: true })
       log('warn', `audit-intent blocked turn ${turn} in ${project.root}, but steering is disabled: ${decision.message}`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     const previous = auditTurns.get(agent.id)
@@ -457,7 +574,8 @@ export function apply(ctx, rawConfig) {
     if (state.steers >= config.maxAuditSteers) {
       auditTurns.set(agent.id, state)
       lastAudits.set(agent.id, { turn, verdict: decision.kind, message: decision.message, steered: false, capped: true })
-      log('warn', `audit-intent blocked turn ${turn} again after ${state.steers} steer(s); allowing the turn to close`)
+      log('warn', `audit-intent blocked turn ${turn} in ${project.root} again after ${state.steers} steer(s); allowing the turn to close`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     const body = decision.kind === 'block'
@@ -473,6 +591,7 @@ export function apply(ctx, rawConfig) {
     } catch (error) {
       lastAudits.set(agent.id, { turn, verdict: decision.kind, message: decision.message, steered: false, error: String(error) })
       log('warn', `could not steer the audit finding into the session: ${String(error)}`)
+      await closeSessionTurn(agent, project, signal)
     }
   })
 
@@ -614,7 +733,9 @@ export function apply(ctx, rawConfig) {
       let reason
       const healthy = version !== undefined && vaultWorked
       if (!configExists) {
-        reason = `no ${config.projectConfigFile} at this root; using VeriGuard defaults because requireProjectConfig is false`
+        reason = config.requireProjectConfig === false
+          ? `no ${config.projectConfigFile} at this root; using VeriGuard defaults because requireProjectConfig is false`
+          : `no ${config.projectConfigFile} at this root; using VeriGuard defaults because VERIGUARD_GLOBAL_PROTECTION is enabled`
       }
       if (version === undefined) {
         reason = `the VeriGuard binary could not be run: ${runErrorText(versionRun)}`
