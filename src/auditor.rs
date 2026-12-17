@@ -1142,12 +1142,10 @@ fn git_repo_state(project_root: &Path) -> Result<RepoState> {
 
 fn managed_state_prefixes(config: &Config, project_root: &Path) -> Result<Vec<String>> {
     let root_canonical = canonical_project_root(project_root)?;
-    let root_key = normalized_path_key(&root_canonical);
     let mut prefixes = Vec::new();
     push_managed_prefix(
         project_root,
         &root_canonical,
-        &root_key,
         config.resolved_vault_dir(),
         &mut prefixes,
     );
@@ -1155,7 +1153,6 @@ fn managed_state_prefixes(config: &Config, project_root: &Path) -> Result<Vec<St
     push_managed_prefix(
         project_root,
         &root_canonical,
-        &root_key,
         project_root.join(".vault"),
         &mut prefixes,
     );
@@ -1172,17 +1169,51 @@ fn managed_state_prefixes(config: &Config, project_root: &Path) -> Result<Vec<St
         } else {
             project_root.join(expanded)
         };
-        push_managed_prefix(project_root, &root_canonical, &root_key, dir, &mut prefixes);
+        push_managed_prefix(project_root, &root_canonical, dir, &mut prefixes);
     }
     prefixes.sort();
     prefixes.dedup();
     Ok(prefixes)
 }
 
+/// Return the project-relative display path (original case preserved for Git
+/// pathspecs) when `normalized` is inside `root_canonical`. Comparisons use the
+/// platform case rule; the suffix is sliced from the original spelling so
+/// Windows/macOS pathspecs sent to Git keep their real casing.
+fn relative_display_path(normalized: &Path, root_canonical: &Path) -> Option<String> {
+    let normalized_fwd = policy::to_forward_slash(&policy::normalize_lexical(
+        &policy::strip_verbatim_prefix(normalized),
+    ));
+    let root_fwd = policy::to_forward_slash(&policy::normalize_lexical(
+        &policy::strip_verbatim_prefix(root_canonical),
+    ));
+    let norm_trim = normalized_fwd.trim_end_matches('/');
+    let root_trim = root_fwd.trim_end_matches('/');
+    if norm_trim.is_empty() || root_trim.is_empty() {
+        return None;
+    }
+    let norm_cmp = policy::fold_path_for_comparison(norm_trim);
+    let root_cmp = policy::fold_path_for_comparison(root_trim);
+    if norm_cmp == root_cmp {
+        return None;
+    }
+    let prefix = format!("{root_cmp}/");
+    if !norm_cmp.starts_with(&prefix) || norm_trim.len() < prefix.len() {
+        return None;
+    }
+    // ASCII case folding preserves byte length, so this byte offset also
+    // applies to the case-preserved original string.
+    let rest = norm_trim[prefix.len()..].trim_end_matches('/');
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
 fn push_managed_prefix(
     project_root: &Path,
     root_canonical: &Path,
-    root_key: &str,
     dir: PathBuf,
     out: &mut Vec<String>,
 ) {
@@ -1201,21 +1232,17 @@ fn push_managed_prefix(
             policy::normalize_lexical(&policy::strip_verbatim_prefix(&relative_or_abs))
         }
     };
-    let key = normalized_path_key(&normalized);
-    if let Some(rest) = key.strip_prefix(&format!("{root_key}/")) {
-        let rest = rest.trim_end_matches('/');
-        if !rest.is_empty() {
-            out.push(rest.to_string());
-        }
+    if let Some(rest) = relative_display_path(&normalized, root_canonical) {
+        out.push(rest);
     }
 }
 
 fn is_managed_relative_path(rel: &Path, prefixes: &[String]) -> bool {
-    let norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
-    let key = policy::fold_path_for_comparison(&norm);
-    prefixes
-        .iter()
-        .any(|prefix| key == *prefix || key.starts_with(&format!("{prefix}/")))
+    let key = relative_path_key(rel);
+    prefixes.iter().any(|prefix| {
+        let prefix_key = relative_path_key(Path::new(prefix));
+        key == prefix_key || key.starts_with(&format!("{prefix_key}/"))
+    })
 }
 
 fn configured_key_relative_prefix(
@@ -1239,12 +1266,7 @@ fn configured_key_relative_prefix(
             policy::normalize_lexical(&policy::strip_verbatim_prefix(&relative_or_abs))
         }
     };
-    let key_str = normalized_path_key(&normalized);
-    let root_key = normalized_path_key(root_canonical);
-    key_str
-        .strip_prefix(&format!("{root_key}/"))
-        .map(str::to_string)
-        .filter(|rest| !rest.is_empty())
+    relative_display_path(&normalized, root_canonical)
 }
 
 /// Secret-looking paths are never sent to the external judge (not even their
@@ -1349,7 +1371,8 @@ fn tracked_path_excluded(
     }
     if let Some(key_rel) = configured_key_rel {
         let key = relative_path_key(rel);
-        if key == key_rel || key.starts_with(&format!("{key_rel}/")) {
+        let prefix_key = relative_path_key(Path::new(key_rel));
+        if key == prefix_key || key.starts_with(&format!("{prefix_key}/")) {
             return true;
         }
     }
@@ -1435,6 +1458,21 @@ fn collect_rename_exclusions(
     Ok(exclusions)
 }
 
+/// Build a Git exclude pathspec from a case-preserved path. On Windows/macOS
+/// (case-insensitive platforms) use Git's `icase` magic so a pathspec whose
+/// casing differs from the Git index still matches; Linux keeps the existing
+/// case-sensitive semantics.
+fn exclusion_pathspec(path: &str, literal: bool) -> String {
+    let mut magic = String::from("exclude");
+    if policy::path_comparison_is_case_insensitive() {
+        magic.push_str(",icase");
+    }
+    if literal {
+        magic.push_str(",literal");
+    }
+    format!(":({magic}){path}")
+}
+
 fn collect_tracked_diff(
     project_root: &Path,
     state: RepoState,
@@ -1446,10 +1484,10 @@ fn collect_tracked_diff(
         args.push("--".to_string());
         args.push(".".to_string());
         for prefix in managed_prefixes {
-            args.push(format!(":(exclude){prefix}"));
+            args.push(exclusion_pathspec(prefix, false));
         }
         for path in rename_exclusions {
-            args.push(format!(":(exclude,literal){path}"));
+            args.push(exclusion_pathspec(path, true));
         }
         for glob in SENSITIVE_TRACKED_GLOBS {
             args.push(format!(":(glob,icase,exclude){glob}"));
@@ -4300,6 +4338,28 @@ mod tests {
             effective_endpoint(&cfg),
             "https://judge.example.invalid/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn exclusion_pathspec_preserves_case_and_uses_icase_only_on_case_insensitive_platforms() {
+        let insensitive = cfg!(any(windows, target_os = "macos"));
+        let managed = exclusion_pathspec("SessionLogs/state.json", false);
+        let literal = exclusion_pathspec("API_TOKEN.txt", true);
+        assert!(
+            managed.ends_with(")SessionLogs/state.json"),
+            "managed={managed}"
+        );
+        assert!(literal.ends_with(")API_TOKEN.txt"), "literal={literal}");
+        if insensitive {
+            assert!(managed.starts_with(":(exclude,icase)"), "managed={managed}");
+            assert!(
+                literal.starts_with(":(exclude,icase,literal)"),
+                "literal={literal}"
+            );
+        } else {
+            assert_eq!(managed, ":(exclude)SessionLogs/state.json");
+            assert_eq!(literal, ":(exclude,literal)API_TOKEN.txt");
+        }
     }
 
     #[test]

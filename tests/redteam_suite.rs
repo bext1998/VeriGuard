@@ -5131,6 +5131,83 @@ fn audit_intent_opt_in_scope_sends_allowed_content_but_never_secrets() {
 }
 
 #[test]
+fn audit_intent_mixed_case_tracked_key_and_managed_dir_are_excluded() {
+    let ws = TestWorkspace::new("audit_mixed_case_key_managed");
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nsession_log_dir = \"SessionLogs\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"RESEARCH_CONTRACT.md\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\napi_key_file = \"API_TOKEN.txt\"\ninclude_task_prompt = false\ninclude_untracked_content = false\n"
+        ),
+    );
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    // Mixed-case, non-sensitive-extension API key file (must be excluded by
+    // configured api_key_file, not by the sensitive filename patterns).
+    ws.write_file("API_TOKEN.txt", "MIXED_CASE_KEY_SECRET_CIFIX\n");
+    // Mixed-case managed session log directory tracked in Git.
+    ws.write_file(
+        "SessionLogs/state.json",
+        "MIXED_CASE_MANAGED_SECRET_CIFIX\n",
+    );
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+    ws.write_file("API_TOKEN.txt", "MIXED_CASE_KEY_SECRET_CIFIX_UPDATED\n");
+    ws.write_file(
+        "SessionLogs/state.json",
+        "MIXED_CASE_MANAGED_SECRET_CIFIX_UPDATED\n",
+    );
+    // Stage one modified key file so staged tracked diffs are exercised too.
+    ws.run_git(&["add", "API_TOKEN.txt"]);
+
+    let pre = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    // Inspect the JSON payload body, not the Authorization header (the key is
+    // legitimately used for authentication).
+    let body = request
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or("");
+    assert!(
+        body.contains("lr = 1e-6"),
+        "benign tracked change must still be sent: {body}"
+    );
+    for forbidden in [
+        "MIXED_CASE_KEY_SECRET_CIFIX",
+        "MIXED_CASE_KEY_SECRET_CIFIX_UPDATED",
+        "MIXED_CASE_MANAGED_SECRET_CIFIX",
+        "MIXED_CASE_MANAGED_SECRET_CIFIX_UPDATED",
+        "API_TOKEN.txt",
+        "SessionLogs/state.json",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "mixed-case tracked api_key_file / managed directory leaked `{forbidden}` in payload body"
+        );
+    }
+}
+
+#[test]
 fn audit_intent_tracked_sensitive_files_are_excluded_from_diff() {
     let ws = TestWorkspace::new("audit_tracked_sensitive");
     ws.init_git_repo();
