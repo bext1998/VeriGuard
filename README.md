@@ -198,8 +198,10 @@ updated atomically with the event timestamp by Stop — `closed` when the turn m
 timestamp) are protected from retention. Pre-tool snapshot/liveness waits are bounded
 and honor `fail_closed`, snapshot+liveness+single-shot-grant validation/consumption
 happen in one lock (multi-file edits validate every target at one timestamp and consume
-all grants as one journaled transaction with atomic file replacement, full rollback
-including the failed entry, surfaced rollback errors, and crash-recovery journal; a lost
+all grants as one journaled transaction with atomic file replacement that preserves the
+old target on failure, full rollback including the failed entry, surfaced rollback
+errors, and crash-recovery journal; strict prune scans abort on an unreadable/corrupt
+journal or missing grant reference; re-approval reloads state under the lock; a lost
 grant is a structured policy block with exit 2 even when `fail_closed=false`; a lock
 timeout leaves approvals unconsumed/retryable; policy evaluation takes no vault lock),
 and post-tool liveness refresh is non-blocking. Prune's time budget starts at entry

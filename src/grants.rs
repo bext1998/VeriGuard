@@ -232,6 +232,56 @@ fn journal_overrides(config: &Config, project_root: &Path) -> HashMap<String, Gr
     overrides
 }
 
+fn read_consume_journal_strict(
+    config: &Config,
+    project_root: &Path,
+) -> std::result::Result<Option<GrantConsumeJournal>, crate::VeriGuardError> {
+    let path = consume_journal_path(config, project_root);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(crate::VeriGuardError::Vault(format!(
+                "failed to read pending grant transaction journal {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let journal = serde_json::from_str::<GrantConsumeJournal>(&raw).map_err(|err| {
+        crate::VeriGuardError::Vault(format!(
+            "corrupt pending grant transaction journal {}: {err}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(journal))
+}
+
+fn journal_overrides_strict(
+    config: &Config,
+    project_root: &Path,
+) -> std::result::Result<HashMap<String, GrantRecord>, crate::VeriGuardError> {
+    let mut overrides = HashMap::new();
+    if let Some(journal) = read_consume_journal_strict(config, project_root)? {
+        for entry in journal.entries {
+            if !valid_request_id(&entry.request_id) {
+                return Err(crate::VeriGuardError::Vault(format!(
+                    "corrupt pending grant transaction journal: invalid request id '{}'",
+                    entry.request_id
+                )));
+            }
+            let record =
+                serde_json::from_str::<GrantRecord>(&entry.original_json).map_err(|err| {
+                    crate::VeriGuardError::Vault(format!(
+                        "corrupt grant record in pending journal for {}: {err}",
+                        entry.request_id
+                    ))
+                })?;
+            overrides.insert(entry.request_id, record);
+        }
+    }
+    Ok(overrides)
+}
+
 fn write_consume_journal(
     config: &Config,
     project_root: &Path,
@@ -562,6 +612,13 @@ fn approve_with_caller_impl(
     caller: &str,
     lock_held: bool,
 ) -> std::result::Result<GrantRecord, crate::VeriGuardError> {
+    let _lock = if lock_held {
+        None
+    } else {
+        Some(vault::lock_project_vault(config, project_root)?)
+    };
+    recover_grant_transactions_locked(config, project_root)
+        .map_err(crate::VeriGuardError::Vault)?;
     let now = Utc::now();
     let mut record = load_grant(config, project_root, request_id).ok_or_else(|| {
         crate::VeriGuardError::Vault(format!("grant request '{request_id}' not found"))
@@ -581,7 +638,7 @@ fn approve_with_caller_impl(
 
     if record.is_expired(now) {
         record.state = GrantState::Expired;
-        let _ = write_grant(config, project_root, &record);
+        let _ = write_grant_locked(config, project_root, &record);
         return Err(crate::VeriGuardError::Vault(
             "grant request expired; ask the agent to retry the edit and approve the new request"
                 .to_string(),
@@ -607,12 +664,7 @@ fn approve_with_caller_impl(
         .unwrap_or(config.protection.grant_ttl_secs)
         .min(config.protection.grant_ttl_secs);
     record.expires_at = Some(now + Duration::seconds(ttl as i64));
-    let write_result = if lock_held {
-        write_grant_locked(config, project_root, &record)
-    } else {
-        write_grant(config, project_root, &record)
-    };
-    write_result.map_err(|e| {
+    write_grant_locked(config, project_root, &record).map_err(|e| {
         crate::VeriGuardError::Vault(format!("failed to persist approved grant: {e}"))
     })?;
 
@@ -1131,7 +1183,7 @@ pub fn list_strict_bounded(
     if expired() {
         return Err(grants_list_deadline_error());
     }
-    let overrides = journal_overrides(config, project_root);
+    let overrides = journal_overrides_strict(config, project_root)?;
     let dir = grants_dir(config, project_root);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -1833,6 +1885,146 @@ mod tests {
         );
         recover_grant_transactions_locked(&cfg, &project).expect("later recovery succeeds");
         assert!(!consume_journal_path(&cfg, &project).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn approve_reloads_under_lock_after_concurrent_consume_commit() {
+        let (cfg, project, base) = setup("approve_reload_lock");
+        let file = project.join("tests/golden.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "acc = 0.9\n").unwrap();
+        let resolved = file.to_string_lossy().replace('\\', "/");
+        let sha = current_file_sha(&resolved).unwrap();
+        let pending = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/golden.json",
+                resolved_path: &resolved,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "Edit",
+                old_sha256: Some(&sha),
+                session_id: Some("race"),
+            },
+        )
+        .unwrap();
+        let approved = approve(
+            &cfg,
+            &project,
+            &pending.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        assert_eq!(approved.state, GrantState::Approved);
+        let path = grant_path(&cfg, &project, &pending.request_id);
+        let original_json = fs::read_to_string(&path).unwrap();
+        let mut consumed = approved.clone();
+        consumed.state = GrantState::Consumed;
+        consumed.consumed_at = Some(Utc::now());
+        let consumed_json = serde_json::to_string_pretty(&consumed).unwrap();
+        let journal = GrantConsumeJournal {
+            entries: vec![GrantConsumeJournalEntry {
+                request_id: pending.request_id.clone(),
+                original_json,
+                consumed_json: consumed_json.clone(),
+            }],
+        };
+        write_consume_journal(&cfg, &project, &journal).unwrap();
+        vault::write_file_atomic(&path, consumed_json.as_bytes()).unwrap();
+
+        let guard = vault::lock_project_vault(&cfg, &project).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg.clone();
+        let project_thread = project.clone();
+        let request_id = pending.request_id.clone();
+        let handle = std::thread::spawn(move || {
+            let result = approve(
+                &cfg_thread,
+                &project_thread,
+                &request_id,
+                Some("reapprove"),
+                Some("alice"),
+            );
+            let _ = tx.send(result);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Simulate the in-flight consume transaction committing while approve
+        // is waiting for the vault lock: journal removed, grant stays Consumed.
+        fs::remove_file(consume_journal_path(&cfg, &project)).unwrap();
+        drop(guard);
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("approve must finish after lock release");
+        handle.join().unwrap();
+        assert!(
+            result.is_err(),
+            "re-approval must not revive an already-consumed grant"
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending.request_id).unwrap().state,
+            GrantState::Consumed,
+            "concurrently committed Consumed state must win"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_strict_bounded_fails_on_unreadable_or_corrupt_grant_journal() {
+        let (cfg, project, base) = setup("grant_journal_strict");
+        let dir = grants_dir(&cfg, &project);
+        fs::create_dir_all(&dir).unwrap();
+        let journal_path = consume_journal_path(&cfg, &project);
+        fs::write(&journal_path, b"not json").unwrap();
+        let err = list_strict_bounded(&cfg, &project, None)
+            .expect_err("corrupt journal must abort strict scan");
+        assert!(
+            format!("{err}").contains("journal"),
+            "expected journal error, got {err:?}"
+        );
+        fs::remove_file(&journal_path).unwrap();
+        fs::create_dir_all(&journal_path).unwrap();
+        let err = list_strict_bounded(&cfg, &project, None)
+            .expect_err("unreadable journal must abort strict scan");
+        assert!(
+            format!("{err}").contains("journal"),
+            "expected journal error, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_strict_includes_original_grant_only_present_in_journal() {
+        let (cfg, project, base) = setup("grant_journal_ref");
+        let dir = grants_dir(&cfg, &project);
+        fs::create_dir_all(&dir).unwrap();
+        let hash = "a".repeat(64);
+        let original = GrantRecord {
+            request_id: "0123456789abcdef".to_string(),
+            rel_path: "tests/golden.json".to_string(),
+            path: "C:/workspace/tests/golden.json".to_string(),
+            rule: "tests/**".to_string(),
+            tier: "locked".to_string(),
+            tool: "Edit".to_string(),
+            old_sha256: Some(hash.clone()),
+            state: GrantState::Approved,
+            ..Default::default()
+        };
+        let journal = GrantConsumeJournal {
+            entries: vec![GrantConsumeJournalEntry {
+                request_id: original.request_id.clone(),
+                original_json: serde_json::to_string_pretty(&original).unwrap(),
+                consumed_json: "{}".to_string(),
+            }],
+        };
+        write_consume_journal(&cfg, &project, &journal).unwrap();
+        let records = list_strict_bounded(&cfg, &project, None).unwrap();
+        let found = records
+            .iter()
+            .find(|record| record.request_id == original.request_id)
+            .expect("journal-only original grant must be included in strict scan");
+        assert_eq!(found.old_sha256.as_deref(), Some(hash.as_str()));
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -535,32 +535,12 @@ fn windows_long_path(path: &Path) -> std::io::Result<PathBuf> {
 
 #[cfg(windows)]
 fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    // std::fs::rename uses atomic replace semantics on Windows; normalize both
+    // paths to extended-length form so deep paths work too. Never delete the
+    // old target first: if replacement fails, the existing file must remain.
     let tmp_long = windows_long_path(tmp)?;
     let path_long = windows_long_path(path)?;
-    match fs::rename(&tmp_long, &path_long) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            // Windows rename cannot replace an existing target directly; remove
-            // the existing file and retry, matching the previous compatible
-            // fallback (works when another process holds a shared read handle).
-            if path_long.exists() {
-                match fs::remove_file(&path_long) {
-                    Ok(()) => fs::rename(&tmp_long, &path_long),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        fs::rename(&tmp_long, &path_long)
-                    }
-                    Err(remove_err) => Err(std::io::Error::new(
-                        rename_err.kind(),
-                        format!(
-                            "rename failed: {rename_err}; remove existing target failed: {remove_err}"
-                        ),
-                    )),
-                }
-            } else {
-                Err(rename_err)
-            }
-        }
-    }
+    fs::rename(&tmp_long, &path_long)
 }
 
 #[cfg(not(windows))]
@@ -3461,6 +3441,189 @@ mod tests {
         assert!(!is_session_live(&cfg, &project, Some("open-session")));
         let content = fs::read_to_string(&live_path).unwrap();
         assert!(content.contains("closed"), "content={content:?}");
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_atomic_replace_preserves_existing_target() {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileW(
+                lp_file_name: *const u16,
+                dw_desired_access: u32,
+                dw_share_mode: u32,
+                lp_security_attributes: *mut c_void,
+                dw_creation_disposition: u32,
+                dw_flags_and_attributes: u32,
+                h_template_file: *mut c_void,
+            ) -> *mut c_void;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        let project = make_temp_dir("replace_fail_proj");
+        let target = project.join("target.txt");
+        fs::write(&target, "OLD_CONTENT\n").unwrap();
+        let wide: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // GENERIC_READ + FILE_SHARE_READ only: deny delete/replace.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000,
+                0x0000_0001,
+                std::ptr::null_mut(),
+                3, // OPEN_EXISTING
+                0x80,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(
+            handle,
+            (-1isize) as *mut c_void,
+            "CreateFileW failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let result = write_file_atomic(&target, b"NEW_CONTENT\n");
+        unsafe {
+            CloseHandle(handle);
+        }
+        assert!(
+            result.is_err(),
+            "replacement must fail while target is open without delete sharing"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "OLD_CONTENT\n",
+            "failed replacement must leave the existing target intact"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&project)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+        let _ = fs::remove_dir_all(&project);
+    }
+
+    fn write_original_grant_journal(config: &Config, project: &Path, hash: &str) {
+        let grants_dir = project_vault_dir(config, project).join("grants");
+        fs::create_dir_all(&grants_dir).unwrap();
+        let original = crate::grants::GrantRecord {
+            request_id: "0123456789abcdef".to_string(),
+            rel_path: "tests/golden.json".to_string(),
+            path: "C:/workspace/tests/golden.json".to_string(),
+            rule: "tests/**".to_string(),
+            tier: "locked".to_string(),
+            tool: "Edit".to_string(),
+            old_sha256: Some(hash.to_string()),
+            state: crate::grants::GrantState::Approved,
+            ..Default::default()
+        };
+        let journal = serde_json::json!({
+            "entries": [{
+                "request_id": original.request_id,
+                "original_json": serde_json::to_string_pretty(&original).unwrap(),
+                "consumed_json": "{}"
+            }]
+        });
+        fs::write(
+            grants_dir.join(".consume-transaction"),
+            serde_json::to_string_pretty(&journal).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn prune_aborts_before_deletion_when_grant_journal_is_corrupt() {
+        let project = make_temp_dir("prune_bad_journal_proj");
+        let vault_base = make_temp_dir("prune_bad_journal_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            let payload = HookPayload {
+                session_id: Some("bad-journal".to_string()),
+                tool_name: Some("Edit".to_string()),
+                tool_input: serde_json::json!({"file_path": "train.py"}),
+                ..Default::default()
+            };
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        let grants_dir = project_vault_dir(&cfg, &project).join("grants");
+        fs::create_dir_all(&grants_dir).unwrap();
+        fs::write(grants_dir.join(".consume-transaction"), b"not json").unwrap();
+        let before = list_snapshots(&cfg, &project).unwrap().len();
+        let err = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .expect_err("corrupt transaction journal must abort prune");
+        assert!(
+            format!("{err}").contains("journal"),
+            "expected journal error, got {err:?}"
+        );
+        assert_eq!(
+            list_snapshots(&cfg, &project).unwrap().len(),
+            before,
+            "prune must delete nothing when references cannot be confirmed"
+        );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_keeps_object_referenced_only_by_journal_original_grant() {
+        let project = make_temp_dir("prune_journal_ref_proj");
+        let vault_base = make_temp_dir("prune_journal_ref_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 100;
+        let vault_root = project_vault_dir(&cfg, &project);
+        let objects_dir = vault_root.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let hash = sha256_hex(b"grant-referenced content");
+        let object_path = objects_dir.join(&hash);
+        fs::write(&object_path, b"grant-referenced content").unwrap();
+        age_file(&object_path, Duration::from_secs(7200));
+        // Only the journal holds the original approved grant (the official
+        // grant file is missing after an interrupted transaction).
+        write_original_grant_journal(&cfg, &project, &hash);
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 100,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            object_path.exists(),
+            "CAS object referenced only by journal original grant must be kept"
+        );
+        assert_eq!(report.removed_objects, 0, "report={report:?}");
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
     }
