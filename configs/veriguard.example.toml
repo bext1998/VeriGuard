@@ -255,7 +255,8 @@ detect_benchmark_gaming = true
 # .ssh/, .aws/, .gnupg/, .kube/ directories) are excluded from tracked, staged, and
 # untracked input; rename/copy groups with either endpoint excluded are dropped
 # whole (-M -C --find-copies-harder), using original Git path casing, and the
-# same exclusion set covers the modified-Markdown collector and contract reader. Path rules cannot
+# same exclusion set covers the modified-Markdown collector, contract reader, and ML findings
+# (matching findings/snippets are omitted with only a count notice). Path rules cannot
 # detect sensitive content after a large modification/move below Git's similarity
 # threshold; keep external review disabled or avoid storing secrets in the working
 # tree. Symlinks are never followed; the configured contract file is canonicalized

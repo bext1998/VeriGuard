@@ -4172,6 +4172,74 @@ fn audit_intent_sensitive_copy_to_contract_is_not_sent() {
     );
 }
 
+#[test]
+fn audit_intent_excludes_ml_finding_snippet_from_renamed_sensitive_file() {
+    let ws = TestWorkspace::new("audit_ml_finding_rename");
+    ws.init_git_repo();
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"RESEARCH_CONTRACT.md\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\n\n[ml_linter]\nenabled = true\n"
+        ),
+    );
+    ws.write_file(
+        ".env",
+        "import torch\n\ndef train(x):\n    return x.detach(\"ML_SNIPPET_SECRET_44\")\n",
+    );
+    ws.write_file("src/model.py", "def train(x):\n    return x\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.run_git(&["mv", ".env", "train.py"]);
+    ws.write_file("src/model.py", "def train(x):\n    return x * 2\n");
+
+    let post_payload = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "train.py" }
+    })
+    .to_string();
+    let post = ws.run_veriguard(&["post-tool"], Some(&post_payload));
+    assert_eq!(
+        exit_code(&post),
+        0,
+        "post-tool linter must warn without blocking. stderr={}",
+        stderr_str(&post)
+    );
+    assert!(
+        stderr_str(&post).contains("detach") || stderr_str(&post).contains("gradient"),
+        "expected an ML finding for the renamed file: {}",
+        stderr_str(&post)
+    );
+
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request for the remaining safe diff");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(
+        request.contains("x * 2") && request.contains("src/model.py"),
+        "remaining safe diff should still be audited"
+    );
+    assert!(
+        !request.contains("ML_SNIPPET_SECRET_44"),
+        "ML finding snippet from a rename-excluded sensitive file leaked"
+    );
+    assert!(
+        request.contains("ML linter finding(s) from excluded paths were omitted")
+            && !request.contains("Static AST Linter Findings"),
+        "excluded ML findings should be omitted entirely with only a count notice"
+    );
+}
+
 // ============================================================================
 // #44: external audit data scope, destination visibility, minimal egress
 // ============================================================================

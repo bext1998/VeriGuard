@@ -946,6 +946,42 @@ fn read_contract_text(
     }
 }
 
+/// Apply the shared audit exclusions to a finding's source path, checking both
+/// the lexical relative path and (when it resolves inside the project) the
+/// canonical resolved path for parent-link bypasses.
+fn audit_path_excluded(
+    rel: &Path,
+    project_root: &Path,
+    exclusions: &AuditExclusions,
+    configured_key: Option<&Path>,
+) -> bool {
+    if !is_safe_relative_path(rel) {
+        return true;
+    }
+    let lexical_abs = project_root.join(rel);
+    let matches = |path_rel: &Path, abs: &Path| -> bool {
+        is_sensitive_audit_path(path_rel)
+            || is_managed_relative_path(path_rel, &exclusions.managed_prefixes)
+            || path_matches_exclusions(path_rel, &exclusions.rename_exclusions)
+            || is_configured_key_path(configured_key, abs)
+    };
+    if matches(rel, &lexical_abs) {
+        return true;
+    }
+    if let Ok(canonical) = fs::canonicalize(&lexical_abs) {
+        let canonical = policy::strip_verbatim_prefix(&canonical);
+        if !canonical.starts_with(&exclusions.root_canonical) {
+            return true;
+        }
+        if let Ok(resolved_rel) = canonical.strip_prefix(&exclusions.root_canonical) {
+            if matches(resolved_rel, &canonical) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Gather contract, prompt, assistant summary, modified `.md` files, `git diff`, and Module C findings.
 pub fn assemble_audit_input(
     config: &Config,
@@ -996,8 +1032,27 @@ pub fn assemble_audit_input(
         &config.cross_auditor.contract_file,
         &exclusions.rename_exclusions,
     )?;
-    let ml_findings =
+    let raw_ml_findings =
         ml_linter::load_session_findings(config, project_root, payload.session_id.as_deref())?;
+    let total_findings = raw_ml_findings.len();
+    let configured_key = configured_key_path(config, project_root);
+    let ml_findings: Vec<LintFinding> = raw_ml_findings
+        .into_iter()
+        .filter(|finding| {
+            !audit_path_excluded(
+                Path::new(&finding.file),
+                project_root,
+                &exclusions,
+                configured_key.as_deref(),
+            )
+        })
+        .collect();
+    if ml_findings.len() < total_findings {
+        scope_notes.push(format!(
+            "{} ML linter finding(s) from excluded paths were omitted from the audit input.",
+            total_findings - ml_findings.len()
+        ));
+    }
     let mut audit_notes = collected.notes;
     audit_notes.extend(scope_notes);
 
