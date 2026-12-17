@@ -224,7 +224,9 @@ export function projectHash(projectRoot) {
   if (text.startsWith('\\\\?\\UNC\\')) text = `\\\\${text.slice(8)}`
   else if (text.startsWith('\\\\?\\')) text = text.slice(4)
   let normalized = text.replaceAll('\\', '/')
-  if (process.platform === 'win32') normalized = normalized.toLowerCase()
+  // Match Rust `str::to_ascii_lowercase()`: only ASCII A-Z are folded;
+  // non-ASCII code points (e.g. `É`) keep their exact case.
+  if (process.platform === 'win32') normalized = normalized.replace(/[A-Z]/gu, ch => ch.toLowerCase())
   normalized = normalized.replace(/\/+$/u, '')
   return createHash('sha256').update(normalized, 'utf8').digest('hex')
 }
@@ -242,33 +244,20 @@ function auditHasActivityMarkers(auditDir) {
 /**
  * Find a previously initialized project root among `startDir` and its ancestors
  * using existing per-project activity markers matched by projectHash. Checks
- * the default vault root and any vault directory directly inside each project
- * root (without guessing a vault directory name). Custom vaults outside the
- * project cannot be located after config loss (documented limitation).
+ * the default vault root and the project-local `.vault` directory at each
+ * ancestor (O(ancestor depth), no directory content scan). Custom vaults
+ * elsewhere cannot be located after config loss (documented limitation).
  * @param {string} startDir - session/project directory to search upward from.
  * @returns {string | null} original project root, or null when never initialized.
  */
 export function findPreviouslyInitializedProject(startDir) {
   if (typeof startDir !== 'string' || startDir.trim() === '') return null
-  const MAX_SCAN_ENTRIES = 1024
   const defaultVaultRoot = join(homedir(), '.local', 'share', 'veriguard', 'vault')
-  let scannedEntries = 0
   let current = resolve(startDir)
   for (let depth = 0; depth < 64; depth += 1) {
     const hash = projectHash(current)
-    if (auditHasActivityMarkers(join(defaultVaultRoot, hash, 'audit'))) return current
-    if (auditHasActivityMarkers(join(current, hash, 'audit'))) return current
-    let entries = []
-    try {
-      entries = readdirSync(current, { withFileTypes: true })
-    } catch {
-      entries = []
-    }
-    for (const entry of entries) {
-      if (scannedEntries >= MAX_SCAN_ENTRIES) break
-      scannedEntries += 1
-      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
-      if (auditHasActivityMarkers(join(current, entry.name, hash, 'audit'))) return current
+    for (const vaultRoot of [defaultVaultRoot, join(current, '.vault'), current]) {
+      if (auditHasActivityMarkers(join(vaultRoot, hash, 'audit'))) return current
     }
     const parent = dirname(current)
     if (parent === current) break

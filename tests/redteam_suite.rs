@@ -5182,6 +5182,12 @@ fn hooks_fail_closed_when_previously_initialized_project_loses_config() {
             local_vault.to_string_lossy().replace('\\', "/")
         ),
     );
+    // Regression: marker discovery must not depend on the number of entries
+    // in the project root (old directory scanning skipped after 1024 entries).
+    for idx in 0..1024 {
+        fs::write(ws.project_dir.join(format!("entry-{idx:04}.txt")), b"x")
+            .expect("write project root filler");
+    }
     let init_payload = json!({
         "session_id": "config-lost-init",
         "hook_event_name": "SessionStart"

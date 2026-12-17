@@ -194,3 +194,31 @@ test('a hung hook is terminated and reported as a timeout', async () => {
   assert.equal(result.timedOut, true)
   assert.equal(result.exitCode, null)
 })
+
+test('projectHash matches Rust for non-ASCII uppercase project paths', async () => {
+  const local = createProject('VeriGuard-Évaluation-')
+  try {
+    const localSubprocess = createSubprocessDouble()
+    const result = await runVeriguard({
+      subprocess: localSubprocess,
+      binary: VERIGUARD_BIN,
+      args: ['--project-root', local.root, 'session-init'],
+      cwd: local.root,
+      stdin: JSON.stringify({
+        session_id: 'non-ascii-hash-session',
+        hook_event_name: 'SessionStart',
+        cwd: local.root,
+      }),
+      timeoutMs: 20_000,
+      maxOutputBytes: 262_144,
+    })
+    assert.equal(result.error, undefined)
+    assert.equal(result.exitCode, 0, result.stderr)
+    assert.ok(
+      readdirSync(local.vault).includes(projectHash(local.root)),
+      'JS projectHash must match Rust vault::project_hash for Évaluation paths',
+    )
+  } finally {
+    local.cleanup()
+  }
+})

@@ -867,8 +867,11 @@ test('DSH stays inert without config unless requireProjectConfig is false', asyn
 })
 
 test('DSH fails closed when a previously initialized project loses its config', async () => {
-  const local = createProject()
+  const local = createProject('VeriGuard-Évaluation-')
   try {
+    for (let idx = 0; idx < 1024; idx += 1) {
+      writeFileSync(join(local.root, `entry-${String(idx).padStart(4, '0')}.txt`), 'x')
+    }
     await mount({
       binary: VERIGUARD_BIN,
       intentAudit: false,

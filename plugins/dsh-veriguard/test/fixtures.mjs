@@ -197,10 +197,11 @@ export function createFakeHost(subprocess, workingDirectory, agentId = 'test-ses
 
 /**
  * Create an isolated project with a permissive non-auditing VeriGuard config.
+ * @param {string} [prefix] - temp directory prefix (tests can use non-ASCII paths).
  * @returns {{ root: string, vault: string, cleanup(): void }}
  */
-export function createProject() {
-  const root = mkdtempSync(join(tmpdir(), 'veriguard-dsh-'))
+export function createProject(prefix = 'veriguard-dsh-') {
+  const root = mkdtempSync(join(tmpdir(), prefix))
   const vault = join(root, '.vault')
   mkdirSync(join(root, 'eval'), { recursive: true })
   mkdirSync(join(root, 'src'), { recursive: true })
