@@ -861,7 +861,8 @@ fn run_pre_tool(
         HookDecision::Allow => {}
     }
 
-    vault::snapshot_before_edit(config, project_root, payload)?;
+    let liveness_refreshed =
+        vault::snapshot_before_edit_with_liveness(config, project_root, payload)?;
 
     if auditor::is_auditable_tool_payload(payload) {
         auditor::record_session_activity_pre_tool(
@@ -869,6 +870,7 @@ fn run_pre_tool(
             project_root,
             payload.session_id.as_deref(),
             payload.tool_name.as_deref().unwrap_or("tool"),
+            liveness_refreshed,
         )?;
     }
 

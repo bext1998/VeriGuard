@@ -205,6 +205,46 @@ note = "spec files need human confirmation"
 
         child.wait_with_output().expect("wait for veriguard")
     }
+
+    fn run_veriguard_with_timeout(
+        &self,
+        args: &[&str],
+        stdin_data: Option<&str>,
+        timeout: Duration,
+    ) -> Option<Output> {
+        let mut cmd = Command::new(veriguard_bin());
+        cmd.arg("--project-root")
+            .arg(&self.project_dir)
+            .args(args)
+            .current_dir(&self.project_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn veriguard binary with timeout");
+        if let Some(input) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(input.as_bytes())
+                    .expect("write stdin to veriguard");
+            }
+        } else {
+            drop(child.stdin.take());
+        }
+        let status = wait_for_exit(&mut child, timeout)?;
+        let mut stdout = Vec::new();
+        if let Some(mut pipe) = child.stdout.take() {
+            pipe.read_to_end(&mut stdout).expect("read stdout");
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            pipe.read_to_end(&mut stderr).expect("read stderr");
+        }
+        Some(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
 }
 
 impl Drop for TestWorkspace {
@@ -2457,7 +2497,9 @@ fn pre_tool_liveness_refresh_wait_is_bounded_and_honors_fail_closed() {
     })
     .to_string();
     let started = Instant::now();
-    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    let out = ws
+        .run_veriguard_with_timeout(&["pre-tool"], Some(&payload), Duration::from_secs(3))
+        .expect("pre-tool lock wait must be bounded before the test timeout");
     let elapsed = started.elapsed();
     let err = stderr_str(&out);
     assert_eq!(
@@ -2503,7 +2545,9 @@ fn pre_tool_liveness_refresh_wait_is_bounded_and_honors_fail_closed() {
     })
     .to_string();
     let open_started = Instant::now();
-    let open_out = ws_open.run_veriguard(&["pre-tool"], Some(&open_payload));
+    let open_out = ws_open
+        .run_veriguard_with_timeout(&["pre-tool"], Some(&open_payload), Duration::from_secs(3))
+        .expect("fail-open pre-tool lock wait must be bounded before the test timeout");
     let open_elapsed = open_started.elapsed();
     let open_err = stderr_str(&open_out);
     assert_eq!(
@@ -2609,11 +2653,84 @@ fn stop_liveness_cleanup_is_bounded_under_vault_lock() {
         stderr.trim().is_empty(),
         "allow decision diagnostic must remain unchanged: {stderr}"
     );
+    let pending_close = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir)
+        .join("audit")
+        .join(format!("{session}.live.pending"));
+    assert!(
+        pending_close.exists(),
+        "Stop lock timeout must queue pending close state"
+    );
     assert!(
         veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
-        "lock timeout skips cleanup without corrupting the decision or marker"
+        "lock timeout leaves existing marker intact until pending close is applied"
     );
     drop(guard);
+    let prune = ws.run_veriguard(&["vault", "prune", "--dry-run", "--json"], None);
+    assert_eq!(
+        exit_code(&prune),
+        0,
+        "next vault operation must succeed. stderr={}",
+        stderr_str(&prune)
+    );
+    assert!(
+        !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
+        "pending close state must be applied by the next lock holder after unlock"
+    );
+    assert!(
+        !pending_close.exists(),
+        "applied pending close marker must be removed"
+    );
+}
+
+#[test]
+fn edit_pre_tool_snapshot_lock_is_bounded_and_fail_closed() {
+    let ws = TestWorkspace::new("edit_snapshot_lock");
+    ws.write_file("src/train.py", "v1\n");
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let guard = veriguard::vault::lock_project_vault(&cfg, &ws.project_dir)
+        .expect("hold the project vault lock");
+    let payload = json!({
+        "session_id": "edit-lock-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "src/train.py",
+            "old_string": "v1",
+            "new_string": "v2"
+        }
+    })
+    .to_string();
+    let started = Instant::now();
+    let out = ws
+        .run_veriguard_with_timeout(&["pre-tool"], Some(&payload), Duration::from_secs(3))
+        .expect("Edit pre-tool snapshot lock wait must be bounded before the test timeout");
+    let elapsed = started.elapsed();
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "Edit snapshot lock timeout must fail closed with exit 2. stderr={err}"
+    );
+    assert!(
+        err.contains("FAIL-CLOSED"),
+        "expected FAIL-CLOSED diagnostic. stderr={err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "Edit snapshot lock wait must be bounded (took {elapsed:?})"
+    );
+    drop(guard);
+    assert_eq!(
+        veriguard::vault::list_snapshots(&cfg, &ws.project_dir)
+            .expect("list snapshots")
+            .len(),
+        0,
+        "no pre-edit snapshot may be published when the lock wait times out"
+    );
 }
 
 // ============================================================================

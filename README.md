@@ -195,10 +195,11 @@ The newest session-init baseline and snapshots belonging to a live session
 `session-init`/pre-edit snapshots/activity, cleared only when `Stop` is allowed to end
 the turn — Allow/Warn or `audit-intent --close-only` — and expiring after 24h)
 are protected from retention; blocked/errored Stops keep liveness for continuing
-sessions (pre-tool waits boundedly for the vault lock and honors `fail_closed`;
-post-tool liveness refresh is non-blocking, and Stop cleanup waits boundedly without
-changing the audit decision), pending-audit `.activity` markers never protect
-snapshots, and ended/expired sessions become candidates. The whole prune is validated against every
+sessions (pre-tool snapshot/liveness waits are bounded and honor `fail_closed`, with
+snapshot and liveness refreshed in one lock; post-tool liveness refresh is non-blocking;
+Stop waits are bounded and timed-out transitions are queued in `.live.pending` for the
+next lock holder, without changing the audit decision), pending-audit `.activity`
+markers never protect snapshots, and ended/expired sessions become candidates. The whole prune is validated against every
 snapshot, baseline entry, and grant before deleting anything, runs under a per-project
 vault lock, and only then collects unreferenced CAS objects older than one hour.
 `vault restore` uses the same lock and atomic file publication.

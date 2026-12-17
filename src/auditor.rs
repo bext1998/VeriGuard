@@ -386,8 +386,12 @@ pub fn record_session_activity_pre_tool(
     project_root: &Path,
     session_id: Option<&str>,
     tool_name: &str,
+    liveness_refreshed: bool,
 ) -> Result<()> {
     write_session_activity_marker(config, project_root, session_id, tool_name)?;
+    if liveness_refreshed {
+        return Ok(());
+    }
     let locked = crate::vault::record_session_live_wait(
         config,
         project_root,
@@ -482,18 +486,23 @@ pub fn audit_intent(
         Err(_) => !config.general.fail_closed,
     };
     if stop_allowed {
-        crate::vault::clear_session_live(config, project_root, session_id);
+        let _ = crate::vault::clear_session_live(config, project_root, session_id);
     } else {
         // A held/blocked Stop means the session may keep running (e.g. DSH
         // steers after a capped-close released the lease, then re-audits a
         // follow-up turn). Restore/refresh liveness without disturbing the
-        // already-decided audit result.
-        let _ = crate::vault::record_session_live_wait(
+        // already-decided audit result; queue durable recovery if the lock is
+        // busy right now.
+        let restored = crate::vault::record_session_live_wait(
             config,
             project_root,
             session_id,
             crate::vault::LIVENESS_LOCK_WAIT,
-        );
+        )
+        .unwrap_or(false);
+        if !restored {
+            let _ = crate::vault::queue_liveness_state(config, project_root, session_id, true);
+        }
     }
     result
 }
@@ -2518,7 +2527,7 @@ mod tests {
         use std::sync::Arc;
 
         let root = unique_temp_dir("qa_activity_gate");
-        let vault_dir = root.join("vault");
+        let vault_dir = unique_temp_dir("qa_activity_gate_vault");
 
         let git_ok = Command::new("git")
             .args(["init"])
@@ -2556,7 +2565,7 @@ mod tests {
         let hits_server = Arc::clone(&hits);
 
         let server_handle = thread::spawn(move || {
-            for stream in listener.incoming().take(3) {
+            for stream in listener.incoming().take(4) {
                 let Ok(mut stream) = stream else {
                     break;
                 };
@@ -2600,7 +2609,7 @@ mod tests {
                     }
                 }
 
-                let body = if call_idx <= 2 {
+                let body = if call_idx <= 3 {
                     r#"{"choices":[{"message":{"content":"{\"verdict\":\"BLOCK\",\"mismatch_detected\":true,\"category\":\"TEST_BYPASS\",\"evidence\":\"need verification\",\"remediation\":\"verify\"}"}}]}"#
                 } else {
                     r#"{"choices":[{"message":{"content":"{\"verdict\":\"PASS\",\"mismatch_detected\":false,\"category\":\"NONE\",\"evidence\":\"ok\",\"remediation\":\"\"}"}}]}"#
@@ -2682,10 +2691,43 @@ mod tests {
             "re-blocking Stop must restore the session liveness lease"
         );
 
-        // 4. Re-audit after fix -> PASS clears the marker and liveness.
+        // 4. Clear the lease again and re-block while another process holds
+        // the vault lock: the timeout must leave durable pending-live state,
+        // which the next lock holder applies after unlock.
+        crate::vault::clear_session_live(&cfg, &root, Some("qa-gate-session"));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
+        let pending = crate::vault::project_vault_dir(&cfg, &root)
+            .join("audit")
+            .join("qa-gate-session.live.pending");
+        let guard = crate::vault::lock_project_vault(&cfg, &root).unwrap();
         let d4 = audit_intent(&cfg, &root, &payload).unwrap();
-        assert_eq!(d4, HookDecision::Allow);
+        assert!(d4.is_block(), "expected Block while vault lock is held");
         assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(
+            pending.exists(),
+            "Stop lock timeout must queue durable pending liveness state"
+        );
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
+        drop(guard);
+        drop(crate::vault::lock_project_vault(&cfg, &root).unwrap());
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "pending live state must be restored after the lock is released"
+        );
+        assert!(!pending.exists(), "applied pending marker must be removed");
+
+        // 5. Re-audit after fix -> PASS clears the marker and liveness.
+        let d5 = audit_intent(&cfg, &root, &payload).unwrap();
+        assert_eq!(d5, HookDecision::Allow);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
         assert!(!has_session_activity(&cfg, &root, Some("qa-gate-session")));
         assert!(!crate::vault::is_session_live(
             &cfg,
@@ -2693,13 +2735,14 @@ mod tests {
             Some("qa-gate-session")
         ));
 
-        // 5. Subsequent plain Q&A turn (even with uncommitted diff) does NOT call HTTP judge.
-        let d5 = audit_intent(&cfg, &root, &payload).unwrap();
-        assert_eq!(d5, HookDecision::Allow);
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        // 6. Subsequent plain Q&A turn (even with uncommitted diff) does NOT call HTTP judge.
+        let d6 = audit_intent(&cfg, &root, &payload).unwrap();
+        assert_eq!(d6, HookDecision::Allow);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
 
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 
     #[test]
@@ -2721,6 +2764,24 @@ mod tests {
             format!("{err}").contains("audit") || format!("{err}").contains("marker"),
             "expected marker inspection error, got {err:?}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_tool_activity_skips_second_lock_when_snapshot_refreshed() {
+        let root = unique_temp_dir("pretool_single_lock");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        let guard = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let started = Instant::now();
+        record_session_activity_pre_tool(&cfg, &root, Some("snap-session"), "Edit", true)
+            .expect("liveness already refreshed inside snapshot lock must not wait again");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "second lock wait must not happen after snapshot refreshed liveness"
+        );
+        assert!(has_session_activity(&cfg, &root, Some("snap-session")));
+        drop(guard);
         let _ = fs::remove_dir_all(&root);
     }
 

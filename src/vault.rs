@@ -121,6 +121,8 @@ pub const SESSION_LIVENESS_TTL: Duration = Duration::from_secs(SESSION_LIVENESS_
 pub const LIVENESS_LOCK_WAIT: Duration = Duration::from_millis(250);
 /// Bounded wait for pre-tool liveness refresh before failing closed.
 pub const PRETOOL_LIVENESS_LOCK_WAIT: Duration = Duration::from_secs(1);
+/// Bounded wait for the pre-edit snapshot lock before failing closed.
+pub const PRETOOL_SNAPSHOT_LOCK_WAIT: Duration = Duration::from_secs(1);
 
 /// A single file entry recorded in a vault snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -313,8 +315,89 @@ fn clear_session_live_with_wait(
 
 /// Clear a session liveness marker when the turn/session stops. Uses a bounded
 /// lock wait and refuses unsafe symlink/junction paths before deleting anything.
-pub fn clear_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) {
-    let _ = clear_session_live_with_wait(config, project_root, session_id, LIVENESS_LOCK_WAIT);
+pub fn clear_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) -> bool {
+    let cleared =
+        clear_session_live_with_wait(config, project_root, session_id, LIVENESS_LOCK_WAIT);
+    if !cleared {
+        let _ = queue_liveness_state(config, project_root, session_id, false);
+    }
+    cleared
+}
+
+/// Queue a durable liveness transition (`close` or `live`) without waiting for
+/// the vault lock. The next lock holder (any hook, prune, or restore) applies
+/// it before doing vault work, so a timed-out Stop update is never lost.
+pub fn queue_liveness_state(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    live: bool,
+) -> Result<()> {
+    let path = checked_audit_marker_path(config, project_root, session_id, "live.pending", true)?;
+    let body = if live { "live\n" } else { "close\n" };
+    write_file_atomic(&path, body.as_bytes())
+}
+
+fn apply_pending_liveness_markers_locked(
+    config: &Config,
+    project_root: &Path,
+    vault_root: &Path,
+) -> Result<()> {
+    let audit_dir = vault_root.join("audit");
+    let entries = match fs::read_dir(&audit_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to read audit directory {} for pending liveness state: {err}",
+                audit_dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to read audit directory {}: {err}",
+                audit_dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".live.pending") else {
+            continue;
+        };
+        reject_symlink(&path, "pending session liveness marker")?;
+        let raw = fs::read_to_string(&path)?;
+        match raw.trim() {
+            "close" => {
+                let live_path =
+                    checked_audit_marker_path(config, project_root, Some(stem), "live", false)?;
+                match fs::remove_file(&live_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            "live" => {
+                write_session_live_marker_locked(config, project_root, Some(stem))?;
+            }
+            other => {
+                return Err(VeriGuardError::Vault(format!(
+                    "corrupt pending liveness marker {}: unexpected state '{}'",
+                    path.display(),
+                    other
+                )));
+            }
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 fn live_marker_is_fresh(path: &Path, meta: &fs::Metadata, now: SystemTime) -> bool {
@@ -432,7 +515,9 @@ pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<Projec
             vault_root.display()
         ))
     })?;
-    Ok(ProjectVaultLock { _file: file })
+    let lock = ProjectVaultLock { _file: file };
+    apply_pending_liveness_markers_locked(config, project_root, &vault_root)?;
+    Ok(lock)
 }
 
 /// Non-blocking lock attempt: `Ok(None)` means another process/thread holds it.
@@ -445,7 +530,11 @@ pub fn try_lock_project_vault(
     ensure_vault_layout_safe(&vault_root)?;
     let file = open_vault_lock_file(&vault_root)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(ProjectVaultLock { _file: file })),
+        Ok(()) => {
+            let lock = ProjectVaultLock { _file: file };
+            apply_pending_liveness_markers_locked(config, project_root, &vault_root)?;
+            Ok(Some(lock))
+        }
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(err)) => Err(VeriGuardError::Vault(format!(
             "failed to try-lock project vault {}: {err}",
@@ -574,17 +663,35 @@ pub fn snapshot_before_edit(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<()> {
+    let _ = snapshot_before_edit_with_liveness(config, project_root, payload)?;
+    Ok(())
+}
+
+/// Snapshot target mutable files and refresh liveness in the same vault lock.
+/// Returns `true` when this call acquired the lock and refreshed liveness, so
+/// the pre-tool hook must not wait for the lock a second time.
+pub fn snapshot_before_edit_with_liveness(
+    config: &Config,
+    project_root: &Path,
+    payload: &HookPayload,
+) -> Result<bool> {
     if !is_write_or_edit_tool(payload) {
-        return Ok(());
+        return Ok(false);
     }
 
     let raw_paths = extract_write_target_paths(payload);
     if raw_paths.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let vault_root = project_vault_dir(config, project_root);
-    let lock = lock_project_vault(config, project_root)?;
+    let Some(lock) =
+        try_lock_project_vault_until(config, project_root, PRETOOL_SNAPSHOT_LOCK_WAIT)?
+    else {
+        return Err(VeriGuardError::Vault(
+            "timed out waiting for the project vault lock to snapshot pre-edit state".to_string(),
+        ));
+    };
     let objects_dir = vault_root.join("objects");
     let snapshots_dir = vault_root.join("snapshots");
     fs::create_dir_all(&objects_dir)?;
@@ -632,7 +739,7 @@ pub fn snapshot_before_edit(
     }
 
     if entries.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
 
     let session_id = payload
@@ -648,7 +755,7 @@ pub fn snapshot_before_edit(
 
     let _meta = write_snapshot(&snapshots_dir, session_id, tool_name, entries)?;
     drop(lock);
-    Ok(())
+    Ok(true)
 }
 
 fn read_snapshots_with_paths(snapshots_dir: &Path) -> Result<Vec<(PathBuf, SnapshotMetadata)>> {
@@ -868,6 +975,18 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
             ))
         })?;
         let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if let Some(stem) = name.strip_suffix(".live.pending") {
+                reject_symlink(&path, "pending session liveness marker")?;
+                if fs::read_to_string(&path)
+                    .map(|body| body.trim() == "live")
+                    .unwrap_or(false)
+                {
+                    ids.insert(stem.to_string());
+                }
+                continue;
+            }
+        }
         if path.extension().and_then(|e| e.to_str()) != Some("live") {
             continue;
         }
@@ -2721,6 +2840,79 @@ mod tests {
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn prune_applies_pending_liveness_markers_under_lock() {
+        let project = make_temp_dir("pending_liveness_proj");
+        let vault_base = make_temp_dir("pending_liveness_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        cfg.general.vault_retention_days = 0;
+        cfg.general.vault_max_snapshots = 1;
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("pending-session".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        for content in ["v1\n", "v2\n"] {
+            fs::write(project.join("train.py"), content).unwrap();
+            snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        }
+        clear_session_live(&cfg, &project, Some("pending-session"));
+        assert!(!is_session_live(&cfg, &project, Some("pending-session")));
+        let pending = checked_audit_marker_path(
+            &cfg,
+            &project,
+            Some("pending-session"),
+            "live.pending",
+            false,
+        )
+        .unwrap();
+        queue_liveness_state(&cfg, &project, Some("pending-session"), true).unwrap();
+        assert!(pending.exists());
+
+        let report = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            is_session_live(&cfg, &project, Some("pending-session")),
+            "pending live state must be applied by the next lock holder"
+        );
+        assert!(!pending.exists(), "applied pending marker must be removed");
+        assert_eq!(report.protected_snapshots, 2, "report={report:?}");
+        assert_eq!(report.removed_snapshots, 0, "report={report:?}");
+
+        queue_liveness_state(&cfg, &project, Some("pending-session"), false).unwrap();
+        let report_close = prune_vault(
+            &cfg,
+            &project,
+            PruneOptions {
+                keep_days: 0,
+                keep_snapshots: 1,
+                dry_run: false,
+                max_duration: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            !is_session_live(&cfg, &project, Some("pending-session")),
+            "pending close state must be applied before prune planning"
+        );
+        assert_eq!(report_close.removed_snapshots, 1, "report={report_close:?}");
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
     }
 
     #[test]
