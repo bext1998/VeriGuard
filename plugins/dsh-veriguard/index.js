@@ -165,13 +165,14 @@ export function apply(ctx, rawConfig) {
    * @param {{ root: string, configFile: string }} project - active project.
    * @param {number} timeoutMs - bounded runtime.
    * @param {AbortSignal | undefined} signal - caller cancellation.
+   * @param {string[]} [extraArgs] - extra CLI arguments after the subcommand.
    * @returns {Promise<object>} runner result.
    */
-  function runHook(command, payload, project, timeoutMs, signal) {
+  function runHook(command, payload, project, timeoutMs, signal, extraArgs = []) {
     return runVeriguard({
       subprocess: ctx.subprocess,
       binary: config.binary,
-      args: veriguardArgs(project.root, command, [], existsSync(project.configFile) ? project.configFile : undefined),
+      args: veriguardArgs(project.root, command, extraArgs, existsSync(project.configFile) ? project.configFile : undefined),
       cwd: project.root,
       stdin: JSON.stringify(payload),
       timeoutMs,
@@ -192,6 +193,36 @@ export function apply(ctx, rawConfig) {
       return { kind: 'warn', message: 'VeriGuard output exceeded maxOutputBytes; the full stream stayed in the Host log.' }
     }
     return decision
+  }
+
+  /**
+   * Close Vault session liveness and pending-audit state without calling the
+   * judge. Used when the turn is allowed to end outside a successful audit
+   * (intentAudit disabled, fail-open, or the steer cap reached).
+   * @param {object} agent - session agent.
+   * @param {{ root: string, configFile: string }} project - active project.
+   * @param {AbortSignal | undefined} signal - caller cancellation.
+   * @returns {Promise<void>} after the close hook settles.
+   */
+  async function closeSessionTurn(agent, project, signal) {
+    const payload = buildHookPayload({
+      sessionId: agent.id,
+      cwd: project.root,
+      eventName: 'Stop',
+    })
+    const run = await runHook(
+      'audit-intent',
+      payload,
+      project,
+      config.postToolTimeoutMs,
+      signal,
+      ['--close-only'],
+    )
+    if (run.aborted) return
+    const decision = decisionOf(run)
+    if (decision.kind === 'block' || decision.kind === 'error') {
+      log('warn', `could not close VeriGuard session state for ${project.root}: ${decision.message}`)
+    }
   }
 
   /**
@@ -410,10 +441,14 @@ export function apply(ctx, rawConfig) {
   })
 
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
-    if (!config.intentAudit || !config.enabled) return
+    if (!config.enabled) return
     const project = resolveProject(agent)
     if (project === null) return
     if (signal?.aborted === true) return
+    if (!config.intentAudit) {
+      await closeSessionTurn(agent, project, signal)
+      return
+    }
     let texts = {}
     try {
       texts = lastTexts(agent.session.deriveMessages())
@@ -445,11 +480,13 @@ export function apply(ctx, rawConfig) {
     if (decision.kind === 'error' && !config.failClosed) {
       lastAudits.set(agent.id, { turn, verdict: 'error', message: decision.message, steered: false })
       log('warn', `audit-intent failed open for ${project.root}: ${decision.message}`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     if (config.maxAuditSteers === 0) {
       lastAudits.set(agent.id, { turn, verdict: decision.kind, message: decision.message, steered: false, capped: true })
       log('warn', `audit-intent blocked turn ${turn} in ${project.root}, but steering is disabled: ${decision.message}`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     const previous = auditTurns.get(agent.id)
@@ -457,7 +494,8 @@ export function apply(ctx, rawConfig) {
     if (state.steers >= config.maxAuditSteers) {
       auditTurns.set(agent.id, state)
       lastAudits.set(agent.id, { turn, verdict: decision.kind, message: decision.message, steered: false, capped: true })
-      log('warn', `audit-intent blocked turn ${turn} again after ${state.steers} steer(s); allowing the turn to close`)
+      log('warn', `audit-intent blocked turn ${turn} in ${project.root} again after ${state.steers} steer(s); allowing the turn to close`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     const body = decision.kind === 'block'
@@ -473,6 +511,7 @@ export function apply(ctx, rawConfig) {
     } catch (error) {
       lastAudits.set(agent.id, { turn, verdict: decision.kind, message: decision.message, steered: false, error: String(error) })
       log('warn', `could not steer the audit finding into the session: ${String(error)}`)
+      await closeSessionTurn(agent, project, signal)
     }
   })
 

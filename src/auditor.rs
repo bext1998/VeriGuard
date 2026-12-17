@@ -353,10 +353,13 @@ pub fn record_session_activity(
     session_id: Option<&str>,
     tool_name: &str,
 ) -> Result<()> {
-    let path = activity_marker_path(config, project_root, session_id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let path = crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "activity",
+        true,
+    )?;
     let timestamp = Utc::now().to_rfc3339();
     let body = format!("{timestamp} {tool_name}\n");
     fs::write(&path, body.as_bytes())?;
@@ -373,29 +376,50 @@ pub fn has_session_activity(
     project_root: &Path,
     session_id: Option<&str>,
 ) -> bool {
-    activity_marker_path(config, project_root, session_id).is_file()
+    crate::vault::checked_audit_marker_path(config, project_root, session_id, "activity", false)
+        .map(|path| path.is_file())
+        .unwrap_or(false)
 }
 
 /// Clear the session activity marker so subsequent plain Q&A turns do not re-trigger audits.
 pub fn clear_session_activity(config: &Config, project_root: &Path, session_id: Option<&str>) {
-    let path = activity_marker_path(config, project_root, session_id);
+    let Ok(path) = crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "activity",
+        false,
+    ) else {
+        return;
+    };
     if path.exists() {
         let _ = fs::remove_file(path);
     }
 }
 
+/// Close pending-audit and session-liveness state without running the judge.
+/// Used by hosts when a turn is allowed to close without an intent audit
+/// (e.g. the DSH bridge with `intentAudit: false`).
+pub fn close_session_state(config: &Config, project_root: &Path, session_id: Option<&str>) {
+    clear_session_activity(config, project_root, session_id);
+    crate::vault::clear_session_live(config, project_root, session_id);
+}
+
 /// Run cross-model intent/contract audit on agent `Stop` events.
 ///
-/// The Stop event always closes the session's Vault liveness lease (even when
-/// the cross-auditor is disabled, the audit is skipped, or it blocks/errors);
-/// pending-audit `.activity` state remains independent.
+/// The session's Vault liveness lease is closed only when this Stop is allowed
+/// to end the turn (`Allow` or `Warn`). A `Block` or audit error keeps liveness
+/// because Codex/DSH may continue the session; pending-audit `.activity` state
+/// remains independent.
 pub fn audit_intent(
     config: &Config,
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
     let result = audit_intent_inner(config, project_root, payload);
-    crate::vault::clear_session_live(config, project_root, payload.session_id.as_deref());
+    if matches!(&result, Ok(decision) if !decision.is_block()) {
+        crate::vault::clear_session_live(config, project_root, payload.session_id.as_deref());
+    }
     result
 }
 
@@ -2308,6 +2332,11 @@ mod tests {
         cfg.cross_auditor.timeout_secs = 1;
 
         record_session_activity(&cfg, &root, Some("timeout-test"), "Bash").unwrap();
+        assert!(crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("timeout-test")
+        ));
 
         let payload = HookPayload::from_json_str(
             r#"{"session_id":"timeout-test","last_assistant_message":"done"}"#,
@@ -2318,6 +2347,10 @@ mod tests {
         assert!(
             matches!(err, VeriGuardError::Auditor(_)),
             "expected Auditor error, got {err:?}"
+        );
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("timeout-test")),
+            "an audit error keeps session liveness because the turn may continue"
         );
 
         // 2. Missing API key for cloud provider returns Err -> fail-closed exit 2
@@ -2502,16 +2535,30 @@ mod tests {
         // 2. Record activity -> first audit returns BLOCK and keeps the marker active.
         record_session_activity(&cfg, &root, Some("qa-gate-session"), "Edit").unwrap();
         assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
         let d2 = audit_intent(&cfg, &root, &payload).unwrap();
         assert!(d2.is_block(), "expected Block on first active audit");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(
+            crate::vault::is_session_live(&cfg, &root, Some("qa-gate-session")),
+            "a blocked Stop keeps liveness because the session may continue"
+        );
 
-        // 3. Re-audit after fix -> PASS clears the marker.
+        // 3. Re-audit after fix -> PASS clears the marker and liveness.
         let d3 = audit_intent(&cfg, &root, &payload).unwrap();
         assert_eq!(d3, HookDecision::Allow);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(!has_session_activity(&cfg, &root, Some("qa-gate-session")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("qa-gate-session")
+        ));
 
         // 4. Subsequent plain Q&A turn (even with uncommitted diff) does NOT call HTTP judge.
         let d4 = audit_intent(&cfg, &root, &payload).unwrap();
@@ -2542,6 +2589,15 @@ mod tests {
         record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
         crate::vault::clear_session_live(&cfg, &root, Some("sess-sep"));
         assert!(has_session_activity(&cfg, &root, Some("sess-sep")));
+        assert!(!crate::vault::is_session_live(
+            &cfg,
+            &root,
+            Some("sess-sep")
+        ));
+
+        record_session_activity(&cfg, &root, Some("sess-sep"), "Edit").unwrap();
+        close_session_state(&cfg, &root, Some("sess-sep"));
+        assert!(!has_session_activity(&cfg, &root, Some("sess-sep")));
         assert!(!crate::vault::is_session_live(
             &cfg,
             &root,

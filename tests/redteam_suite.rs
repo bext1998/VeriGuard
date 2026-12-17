@@ -227,6 +227,37 @@ fn codex_fixture_for_workspace(fixture: &str, ws: &TestWorkspace) -> String {
     value.to_string()
 }
 
+#[cfg(unix)]
+fn create_dir_link(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+}
+
+#[cfg(windows)]
+fn create_dir_link(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt as _;
+    let link_arg = link.display().to_string().replace('\'', "''");
+    let target_arg = target.display().to_string().replace('\'', "''");
+    let script =
+        format!("New-Item -ItemType Junction -Path '{link_arg}' -Target '{target_arg}' | Out-Null");
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .output()
+        .expect("spawn powershell");
+    assert!(
+        out.status.success(),
+        "junction creation failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn remove_dir_link(link: &Path) {
+    #[cfg(unix)]
+    let _ = fs::remove_file(link);
+    #[cfg(windows)]
+    let _ = fs::remove_dir(link);
+}
+
 fn stdout_str(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -2136,6 +2167,110 @@ fn vault_retention_audit_disabled_stop_releases_ended_session_snapshots() {
         Some(1),
         "ended-session snapshots must obey count retention after audit-disabled Stop: {report_count}"
     );
+}
+
+#[test]
+fn audit_intent_close_only_clears_session_state_without_judge() {
+    let ws = TestWorkspace::new("audit_close_only");
+    ws.write_file("src/train.py", "v1\n");
+    let session = "close-only-session";
+    let pre_payload = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let pre_out = ws.run_veriguard(&["pre-tool"], Some(&pre_payload));
+    assert_eq!(
+        exit_code(&pre_out),
+        0,
+        "pre-tool must succeed before close-only. stderr={}",
+        stderr_str(&pre_out)
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    assert!(veriguard::vault::is_session_live(
+        &cfg,
+        &ws.project_dir,
+        Some(session)
+    ));
+    assert!(veriguard::auditor::has_session_activity(
+        &cfg,
+        &ws.project_dir,
+        Some(session)
+    ));
+
+    let stop_payload = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done"
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["audit-intent", "--close-only"], Some(&stop_payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "audit-intent --close-only must succeed without a judge call. stderr={}",
+        stderr_str(&out)
+    );
+    assert!(
+        !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
+        "close-only must clear session liveness"
+    );
+    assert!(
+        !veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, Some(session)),
+        "close-only must clear pending audit state"
+    );
+}
+
+#[test]
+fn vault_session_init_rejects_linked_audit_directory_before_liveness_write() {
+    let ws = TestWorkspace::new("vault_audit_link");
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let vault_root = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir);
+    fs::create_dir_all(&vault_root).expect("create vault root");
+    let outside = ws.root.join("outside-audit");
+    fs::create_dir_all(&outside).expect("create outside audit dir");
+    let session = "linked-session";
+    let external_live = outside.join(format!("{session}.live"));
+    let external_activity = outside.join(format!("{session}.activity"));
+    fs::write(&external_live, "EXTERNAL_LIVE\n").expect("write external live");
+    fs::write(&external_activity, "EXTERNAL_ACTIVITY\n").expect("write external activity");
+    let audit_link = vault_root.join("audit");
+    create_dir_link(&audit_link, &outside);
+
+    let init_payload = json!({
+        "session_id": session,
+        "hook_event_name": "SessionStart"
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["session-init"], Some(&init_payload));
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "session-init must fail closed when audit/ is a symlink/junction. stderr={}",
+        stderr_str(&out)
+    );
+    assert_eq!(
+        fs::read_to_string(&external_live).expect("external live file still exists"),
+        "EXTERNAL_LIVE\n",
+        "session-init must not overwrite .live through a linked audit directory"
+    );
+    assert_eq!(
+        fs::read_to_string(&external_activity).expect("external activity file still exists"),
+        "EXTERNAL_ACTIVITY\n",
+        "session-init must not delete .activity through a linked audit directory"
+    );
+
+    remove_dir_link(&audit_link);
 }
 
 // ============================================================================

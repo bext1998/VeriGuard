@@ -154,7 +154,11 @@ enum Commands {
     },
 
     /// Hook: cross-model intent/contract audit on Stop (stdin Hook JSON; may call the auditor; exit 2 on block)
-    AuditIntent,
+    AuditIntent {
+        /// Close pending-audit and session-liveness state without running the cross-model judge
+        #[arg(long)]
+        close_only: bool,
+    },
 
     /// Human: inspect, prune, or restore pre-edit vault snapshots
     Vault {
@@ -408,7 +412,7 @@ fn is_hook_command(command: &Commands) -> bool {
             | Commands::PreTool
             | Commands::PostMlLint
             | Commands::PostTool
-            | Commands::AuditIntent
+            | Commands::AuditIntent { .. }
     )
 }
 
@@ -418,7 +422,7 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::PreTool => "pre-tool",
         Commands::PostMlLint => "post-ml-lint",
         Commands::PostTool => "post-tool",
-        Commands::AuditIntent => "audit-intent",
+        Commands::AuditIntent { .. } => "audit-intent",
         Commands::Approve { .. } => "approve",
         Commands::Grants { .. } => "grants",
         Commands::Scan { .. } => "scan",
@@ -551,7 +555,7 @@ fn help_schema() -> Value {
             hook("pre-tool", "Enforce tiered protection, bash AST guard, and pre-edit vault snapshots.", vec!["veriguard pre-tool < tool-call.json"]),
             hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
             hook("post-tool", "Run ML lint, finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json"]),
-            hook("audit-intent", "Run the cross-model contract audit on Stop.", vec!["veriguard audit-intent < stop.json"]),
+            hook("audit-intent", "Run the cross-model contract audit on Stop, or --close-only to close session state without a judge call.", vec!["veriguard audit-intent < stop.json", "veriguard audit-intent --close-only < stop.json"]),
             command_codes("approve", true, vec![0, 2, 3], "Human-only single-shot approval (TTY/token gate; content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\"", "veriguard approve --last --dry-run --json", "veriguard approve --index 1 --yes --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command("grants list", false, true, "List grant records (--pending/--limit/--json).", vec!["veriguard grants list --pending --json", "veriguard grants list --limit 10"]),
             command_codes("grants request", true, vec![0, 2, 3], "Ask for a temporary release; self-approves only when agent_self_grant=capped and the rule opts in.", vec!["veriguard grants request --path eval/metrics.py --ttl 300 --uses 1 --reason \"fix metric\" --session-id abc --json"]),
@@ -643,8 +647,6 @@ fn run_antigravity(cli: Cli) -> i32 {
     let result: Result<HookDecision> = match &cli.command {
         Commands::SessionInit => {
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
-            let _ =
-                vault::record_session_live(&config, &project_root, payload.session_id.as_deref());
             let d = vault::init_session(&config, &project_root, &payload);
             if let Ok(ref dec) = d {
                 maybe_alert(&config, "Session Init Blocked", dec);
@@ -672,12 +674,17 @@ fn run_antigravity(cli: Cli) -> i32 {
             }
         }
         Commands::PostTool => run_post_tool(&config, &project_root, &payload),
-        Commands::AuditIntent => {
-            let d = auditor::audit_intent(&config, &project_root, &payload);
-            if let Ok(ref dec) = d {
-                maybe_alert(&config, "Cross-Auditor Blocked", dec);
+        Commands::AuditIntent { close_only } => {
+            if *close_only {
+                auditor::close_session_state(&config, &project_root, payload.session_id.as_deref());
+                Ok(HookDecision::Allow)
+            } else {
+                let d = auditor::audit_intent(&config, &project_root, &payload);
+                if let Ok(ref dec) = d {
+                    maybe_alert(&config, "Cross-Auditor Blocked", dec);
+                }
+                d
             }
-            d
         }
         Commands::Vault { .. }
         | Commands::Ui { .. }
@@ -689,6 +696,12 @@ fn run_antigravity(cli: Cli) -> i32 {
         | Commands::Help { .. }
         | Commands::Completions { .. } => Ok(HookDecision::Allow),
     };
+
+    if payload.continuation_active && matches!(&cli.command, Commands::AuditIntent { .. }) {
+        // The host will allow this Stop; close the session state even though
+        // fail-closed audit blocked or errored.
+        auditor::close_session_state(&config, &project_root, payload.session_id.as_deref());
+    }
 
     match result {
         Ok(decision) => {
@@ -726,7 +739,7 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
                 "reason": format!("[VeriGuard BLOCK] {reason}")
             }),
         },
-        Commands::AuditIntent => match decision {
+        Commands::AuditIntent { .. } => match decision {
             HookDecision::Allow | HookDecision::Warn(_) => json!({ "decision": "allow" }),
             HookDecision::Block(reason) => {
                 if continuation_active {
@@ -765,7 +778,7 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
             "decision": "deny",
             "reason": reason
         }),
-        Commands::AuditIntent => {
+        Commands::AuditIntent { .. } => {
             if continuation_active {
                 json!({ "decision": "allow" })
             } else {
@@ -1009,8 +1022,6 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         Commands::SessionInit => {
             let payload = take_hook_payload(&mut hook_payload)?;
             auditor::clear_session_activity(&config, &project_root, payload.session_id.as_deref());
-            let _ =
-                vault::record_session_live(&config, &project_root, payload.session_id.as_deref());
             let decision = vault::init_session(&config, &project_root, &payload)?;
             maybe_alert(&config, "Session Init Blocked", &decision);
             Ok(decision)
@@ -1105,8 +1116,12 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             run_status(&config, &project_root, json_flag, pending)?;
             Ok(HookDecision::Allow)
         }
-        Commands::AuditIntent => {
+        Commands::AuditIntent { close_only } => {
             let payload = take_hook_payload(&mut hook_payload)?;
+            if close_only {
+                auditor::close_session_state(&config, &project_root, payload.session_id.as_deref());
+                return Ok(HookDecision::Allow);
+            }
             let decision = auditor::audit_intent(&config, &project_root, &payload)?;
             maybe_alert(&config, "Cross-Auditor Blocked", &decision);
             Ok(decision)

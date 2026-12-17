@@ -169,24 +169,74 @@ pub fn session_live_marker_path(
         .join(format!("{sid}.live"))
 }
 
+fn checked_live_audit_dir(vault_root: &Path, create: bool) -> Result<PathBuf> {
+    ensure_vault_layout_safe(vault_root)?;
+    let audit_dir = vault_root.join("audit");
+    reject_symlink(&audit_dir, "audit directory")?;
+    if create {
+        fs::create_dir_all(&audit_dir)?;
+        ensure_vault_layout_safe(vault_root)?;
+        reject_symlink(&audit_dir, "audit directory")?;
+    }
+    Ok(audit_dir)
+}
+
+/// Write a `.live` heartbeat while the caller already holds the project vault
+/// lock. The audit directory and marker file are validated against
+/// symlinks/junctions before writing.
+pub(crate) fn checked_audit_marker_path(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+    extension: &str,
+    create_dir: bool,
+) -> Result<PathBuf> {
+    let vault_root = project_vault_dir(config, project_root);
+    let audit_dir = checked_live_audit_dir(&vault_root, create_dir)?;
+    let sid = crate::ml_linter::sanitize_session_id(session_id);
+    let path = audit_dir.join(format!("{sid}.{extension}"));
+    reject_symlink(&path, "session audit marker")?;
+    Ok(path)
+}
+
+fn write_session_live_marker_locked(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<()> {
+    let path = checked_audit_marker_path(config, project_root, session_id, "live", true)?;
+    let timestamp = Utc::now().to_rfc3339();
+    write_file_atomic(&path, format!("{timestamp}\n").as_bytes())?;
+    Ok(())
+}
+
 /// Mark a session live or refresh its heartbeat timestamp.
 pub fn record_session_live(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
 ) -> Result<()> {
-    let path = session_live_marker_path(config, project_root, session_id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let timestamp = Utc::now().to_rfc3339();
-    fs::write(&path, format!("{timestamp}\n").as_bytes())?;
-    Ok(())
+    let _lock = lock_project_vault(config, project_root)?;
+    write_session_live_marker_locked(config, project_root, session_id)
 }
 
-/// Clear a session liveness marker when the turn/session stops.
+/// Clear a session liveness marker when the turn/session stops. Refuses unsafe
+/// symlink/junction paths before deleting anything.
 pub fn clear_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) {
-    let path = session_live_marker_path(config, project_root, session_id);
+    let vault_root = project_vault_dir(config, project_root);
+    if !vault_root.exists() {
+        return;
+    }
+    let Ok(_lock) = lock_project_vault(config, project_root) else {
+        return;
+    };
+    if ensure_vault_layout_safe(&vault_root).is_err() {
+        return;
+    }
+    let Ok(path) = checked_audit_marker_path(config, project_root, session_id, "live", false)
+    else {
+        return;
+    };
     let _ = fs::remove_file(path);
 }
 
@@ -217,7 +267,10 @@ fn live_marker_is_fresh(path: &Path, meta: &fs::Metadata, now: SystemTime) -> bo
 
 /// Whether the session currently has a fresh liveness heartbeat.
 pub fn is_session_live(config: &Config, project_root: &Path, session_id: Option<&str>) -> bool {
-    let path = session_live_marker_path(config, project_root, session_id);
+    let Ok(path) = checked_audit_marker_path(config, project_root, session_id, "live", false)
+    else {
+        return false;
+    };
     let Ok(meta) = fs::metadata(&path) else {
         return false;
     };
@@ -350,6 +403,12 @@ pub fn init_session(
     fs::create_dir_all(&objects_dir)?;
     fs::create_dir_all(&snapshots_dir)?;
     ensure_vault_layout_safe(&vault_root)?;
+    let session_id = payload
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("default");
+    write_session_live_marker_locked(config, project_root, payload.session_id.as_deref())?;
 
     let mut entries = Vec::new();
     if project_root.exists() {
@@ -383,12 +442,6 @@ pub fn init_session(
         }
     }
     entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-    let session_id = payload
-        .session_id
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("default");
 
     let _meta = write_snapshot(&snapshots_dir, session_id, "session_init", entries)?;
     // Release the lock before pruning (prune acquires its own exclusive lock).
@@ -436,6 +489,7 @@ pub fn snapshot_before_edit(
     fs::create_dir_all(&objects_dir)?;
     fs::create_dir_all(&snapshots_dir)?;
     ensure_vault_layout_safe(&vault_root)?;
+    write_session_live_marker_locked(config, project_root, payload.session_id.as_deref())?;
 
     let root_norm = normalize_lexical(project_root);
     let root_canon = fs::canonicalize(project_root)
@@ -1488,6 +1542,38 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    fn create_dir_link(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+    }
+
+    #[cfg(windows)]
+    fn create_dir_link(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt as _;
+        let link_arg = link.display().to_string().replace('\'', "''");
+        let target_arg = target.display().to_string().replace('\'', "''");
+        let script = format!(
+            "New-Item -ItemType Junction -Path '{link_arg}' -Target '{target_arg}' | Out-Null"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .expect("spawn powershell");
+        assert!(
+            out.status.success(),
+            "junction creation failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn remove_dir_link(link: &Path) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(link);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(link);
+    }
+
     #[test]
     fn session_init_and_pre_tool_snapshot_and_restore_roundtrip() {
         let project = make_temp_dir("proj");
@@ -1702,6 +1788,7 @@ mod tests {
         let h2 = snapshot("v2\n");
         let h3 = snapshot("v3\n");
         assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), 3);
+        clear_session_live(&cfg, &project, Some("prune-session"));
 
         let objects_dir = project_vault_dir(&cfg, &project).join("objects");
         assert!(objects_dir.join(&h1).exists());
@@ -1826,6 +1913,7 @@ mod tests {
             };
             snapshot_before_edit(&cfg, &project, &payload).unwrap();
         }
+        clear_session_live(&cfg, &project, Some("dry"));
 
         // Aged orphan object: dry-run must report it but leave it untouched.
         let objects_dir = project_vault_dir(&cfg, &project).join("objects");
@@ -1872,13 +1960,16 @@ mod tests {
         cfg.general.vault_max_snapshots = 1;
 
         fs::write(project.join("train.py"), "lr = 3e-4\n").unwrap();
-        let payload = HookPayload {
-            session_id: Some("auto".to_string()),
-            hook_event_name: Some("SessionStart".to_string()),
-            ..Default::default()
-        };
-        for _ in 0..3 {
+        for idx in 0..3 {
+            let payload = HookPayload {
+                session_id: Some(format!("auto-{idx}")),
+                hook_event_name: Some("SessionStart".to_string()),
+                ..Default::default()
+            };
             init_session(&cfg, &project, &payload).unwrap();
+            if idx < 2 {
+                clear_session_live(&cfg, &project, Some(&format!("auto-{idx}")));
+            }
         }
 
         let snaps = list_snapshots(&cfg, &project).unwrap();
@@ -1927,6 +2018,9 @@ mod tests {
                 ..Default::default()
             };
             snapshot_before_edit(&cfg, &project, &payload).unwrap();
+            if session == "idle" {
+                clear_session_live(&cfg, &project, Some(session));
+            }
             let latest = list_snapshots(&cfg, &project).unwrap();
             snap_ids.push(latest[0].id.clone());
         }
@@ -2207,6 +2301,135 @@ mod tests {
 
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn snapshot_before_edit_marks_session_live_before_publishing() {
+        let project = make_temp_dir("snapshot_live_proj");
+        let vault_base = make_temp_dir("snapshot_live_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("race-session".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        assert!(!is_session_live(&cfg, &project, Some("race-session")));
+        snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        assert!(
+            is_session_live(&cfg, &project, Some("race-session")),
+            "snapshot publication must refresh liveness under the same vault lock"
+        );
+        assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), 1);
+
+        // If the liveness marker cannot be written, the snapshot must not be
+        // published while holding the lock.
+        let project2 = make_temp_dir("snapshot_live_fail_proj");
+        let vault_base2 = make_temp_dir("snapshot_live_fail_vault");
+        let mut cfg2 = Config::default();
+        cfg2.general.vault_dir = vault_base2.to_string_lossy().to_string();
+        fs::write(project2.join("train.py"), "v1\n").unwrap();
+        let vault_root = project_vault_dir(&cfg2, &project2);
+        fs::create_dir_all(&vault_root).unwrap();
+        fs::write(vault_root.join("audit"), b"not a directory").unwrap();
+        assert!(
+            snapshot_before_edit(&cfg2, &project2, &payload).is_err(),
+            "marker failure must abort snapshot publication"
+        );
+        assert_eq!(
+            list_snapshots(&cfg2, &project2).unwrap().len(),
+            0,
+            "no snapshot may be published without a liveness marker in the same lock"
+        );
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&project2);
+        let _ = fs::remove_dir_all(&vault_base2);
+    }
+
+    #[test]
+    fn session_state_markers_reject_linked_audit_directory() {
+        let project = make_temp_dir("linked_audit_proj");
+        let vault_base = make_temp_dir("linked_audit_vault");
+        let outside = make_temp_dir("linked_audit_outside");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault_root = project_vault_dir(&cfg, &project);
+        fs::create_dir_all(&vault_root).unwrap();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+
+        let external_live = outside.join("sess.live");
+        let external_activity = outside.join("sess.activity");
+        fs::write(&external_live, "EXTERNAL_LIVE\n").unwrap();
+        fs::write(&external_activity, "EXTERNAL_ACTIVITY\n").unwrap();
+        let audit_link = vault_root.join("audit");
+        create_dir_link(&audit_link, &outside);
+
+        assert!(
+            record_session_live(&cfg, &project, Some("sess")).is_err(),
+            "writing .live through a linked audit directory must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_live).unwrap(),
+            "EXTERNAL_LIVE\n"
+        );
+        clear_session_live(&cfg, &project, Some("sess"));
+        assert_eq!(
+            fs::read_to_string(&external_live).unwrap(),
+            "EXTERNAL_LIVE\n",
+            "clearing liveness must not delete an external file through a link"
+        );
+        assert!(!is_session_live(&cfg, &project, Some("sess")));
+
+        assert!(
+            crate::auditor::record_session_activity(&cfg, &project, Some("sess"), "Edit").is_err(),
+            "writing .activity through a linked audit directory must be rejected"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_activity).unwrap(),
+            "EXTERNAL_ACTIVITY\n"
+        );
+        assert!(!crate::auditor::has_session_activity(
+            &cfg,
+            &project,
+            Some("sess")
+        ));
+        crate::auditor::clear_session_activity(&cfg, &project, Some("sess"));
+        assert_eq!(
+            fs::read_to_string(&external_activity).unwrap(),
+            "EXTERNAL_ACTIVITY\n",
+            "clearing pending activity must not delete an external file through a link"
+        );
+
+        let init_payload = HookPayload {
+            session_id: Some("sess".to_string()),
+            hook_event_name: Some("SessionStart".to_string()),
+            ..Default::default()
+        };
+        assert!(init_session(&cfg, &project, &init_payload).is_err());
+        let snap_payload = HookPayload {
+            session_id: Some("sess".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        assert!(snapshot_before_edit(&cfg, &project, &snap_payload).is_err());
+        assert_eq!(
+            fs::read_to_string(&external_live).unwrap(),
+            "EXTERNAL_LIVE\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&external_activity).unwrap(),
+            "EXTERNAL_ACTIVITY\n"
+        );
+
+        remove_dir_link(&audit_link);
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

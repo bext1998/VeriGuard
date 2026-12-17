@@ -122,7 +122,7 @@ Installs `veriguard.exe` to `%USERPROFILE%\.local\bin`, adds it to User `PATH`, 
 
 Because the bridge hooks into the DeepSeek Harness Host (Cordis) lifecycle layer, it works both in the DeepSeek Harness Web GUI and in the full-screen terminal plugin **[dsh-TUI](https://github.com/ccch1mneyyy/dsh-TUI)**.
 
-Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. The bridge treats its own `auditTimeoutMs` as a floor and runs `audit-intent` with `max(auditTimeoutMs, cross_auditor.timeout_secs + 30 s)`, so a longer judge timeout in `veriguard.toml` is not cut short by the plugin. See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
+Install it through **Plugins → Add plugin** with the `plugins/dsh-veriguard` directory, or with the DSH `plugin_manager` tool. The bundle is inert until the session's project contains a `veriguard.toml`; it discovers the file from the session working directory upward. The bridge treats its own `auditTimeoutMs` as a floor and runs `audit-intent` with `max(auditTimeoutMs, cross_auditor.timeout_secs + 30 s)`, so a longer judge timeout in `veriguard.toml` is not cut short by the plugin. When `intentAudit` is disabled, or a fail-open/capped turn is allowed to close, the bridge runs `audit-intent --close-only` so Vault session liveness and pending-audit state are released without a judge call. See [`plugins/dsh-veriguard/README.md`](plugins/dsh-veriguard/README.md) for configuration, behavior, and limitations.
 
 ### Agent skill pack & machine-readable CLI
 
@@ -191,9 +191,12 @@ veriguard vault restore <snapshot-id>
 Retention is also applied automatically by `session-init`; configure it with
 `[general].vault_retention_days` and `vault_max_snapshots` (`0` disables either dimension).
 The newest session-init baseline and snapshots belonging to a live session
-(with a fresh `audit/<session>.live` heartbeat, set by `session-init`/activity, cleared at
-`Stop`, and expiring after 24h) are protected from retention; pending-audit `.activity`
-markers do not protect snapshots, and ended/expired sessions become candidates. The whole prune is validated against every
+(with a fresh `audit/<session>.live` heartbeat written under the vault lock by
+`session-init`/pre-edit snapshots/activity, cleared only when `Stop` is allowed to end
+the turn — Allow/Warn or `audit-intent --close-only` — and expiring after 24h)
+are protected from retention; blocked/errored Stops keep liveness for continuing
+sessions, pending-audit `.activity` markers never protect snapshots, and ended/expired
+sessions become candidates. The whole prune is validated against every
 snapshot, baseline entry, and grant before deleting anything, runs under a per-project
 vault lock, and only then collects unreferenced CAS objects older than one hour.
 `vault restore` uses the same lock and atomic file publication.

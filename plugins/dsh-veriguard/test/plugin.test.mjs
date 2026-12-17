@@ -3,7 +3,14 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { apply } from '../index.js'
-import { createProject, createSubprocessDouble, VERIGUARD_BIN } from './fixtures.mjs'
+import {
+  createFakeHost,
+  createFakeSubprocess,
+  createProject,
+  createSubprocessDouble,
+  statusJson,
+  VERIGUARD_BIN,
+} from './fixtures.mjs'
 
 /** @type {{ root: string, vault: string, cleanup(): void }} */
 let project
@@ -261,4 +268,84 @@ test('status explains how to activate an unconfigured session', async () => {
   const value = await status.execute({ limit: 2 }, { agent, signal: new AbortController().signal })
   assert.equal(value.active, false)
   assert.match(value.reason, /pinned project root/)
+})
+
+test('turn-stopping closes session state without a judge when intentAudit is disabled', async () => {
+  const fake = createFakeSubprocess(() => ({ exitCode: 0 }))
+  const host = createFakeHost(fake, () => project.root, 'close-only-session')
+  await apply(host.ctx, { binary: 'veriguard', intentAudit: false })
+  await host.listeners.get('agent/turn-stopping')({
+    agent: host.agent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  const close = fake.spawns.find(entry => (
+    entry.argv.includes('audit-intent') && entry.argv.includes('--close-only')
+  ))
+  assert.ok(close, 'intentAudit=false must still close the session liveness heartbeat')
+  assert.equal(host.state.steers.length, 0)
+})
+
+test('turn-stopping keeps liveness while steering and closes when the turn may end', async () => {
+  const fake = createFakeSubprocess((spec) => {
+    if (spec.argv.includes('status') && spec.argv.includes('--json')) {
+      return { exitCode: 0, stdout: statusJson({ enabled: false, timeout_secs: 5 }) }
+    }
+    if (spec.argv.includes('audit-intent') && !spec.argv.includes('--close-only')) {
+      return { exitCode: 2, stderr: 'audit blocked' }
+    }
+    return { exitCode: 0 }
+  })
+  const host = createFakeHost(fake, () => project.root, 'steer-liveness-session')
+  await apply(host.ctx, {
+    binary: 'veriguard',
+    intentAudit: true,
+    maxAuditSteers: 1,
+    sessionInit: false,
+  })
+  const turnStopping = host.listeners.get('agent/turn-stopping')
+  await turnStopping({ agent: host.agent, turn: 1, signal: new AbortController().signal })
+  assert.equal(host.state.steers.length, 1)
+  assert.equal(
+    fake.spawns.filter(entry => entry.argv.includes('--close-only')).length,
+    0,
+    'a steered turn continues, so liveness must stay until the turn truly ends',
+  )
+  await turnStopping({ agent: host.agent, turn: 1, signal: new AbortController().signal })
+  assert.equal(host.state.steers.length, 1)
+  assert.equal(
+    fake.spawns.filter(entry => entry.argv.includes('--close-only')).length,
+    1,
+    'cap reached allows the turn to close and must close liveness',
+  )
+})
+
+test('turn-stopping closes liveness when an audit error is allowed to pass open', async () => {
+  const fake = createFakeSubprocess((spec) => {
+    if (spec.argv.includes('status') && spec.argv.includes('--json')) {
+      return { exitCode: 0, stdout: statusJson({ enabled: true, timeout_secs: 5 }) }
+    }
+    if (spec.argv.includes('audit-intent') && !spec.argv.includes('--close-only')) {
+      return { exitCode: 2, stderr: '[VeriGuard FAIL-CLOSED] judge down' }
+    }
+    return { exitCode: 0 }
+  })
+  const host = createFakeHost(fake, () => project.root, 'fail-open-liveness-session')
+  await apply(host.ctx, {
+    binary: 'veriguard',
+    intentAudit: true,
+    failClosed: false,
+    sessionInit: false,
+  })
+  await host.listeners.get('agent/turn-stopping')({
+    agent: host.agent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.equal(host.state.steers.length, 0)
+  assert.equal(
+    fake.spawns.filter(entry => entry.argv.includes('--close-only')).length,
+    1,
+    'a fail-open Stop that allows the turn to close must close liveness',
+  )
 })
