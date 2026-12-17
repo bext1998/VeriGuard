@@ -197,13 +197,15 @@ updated atomically with the event timestamp by Stop — `closed` when the turn m
 `live` when a blocked/errored turn continues — and expiring after 24h from that event
 timestamp) are protected from retention. Pre-tool snapshot/liveness waits are bounded
 and honor `fail_closed`, snapshot+liveness+single-shot-grant validation/consumption
-happen in one lock (multi-file edits validate every target before consuming any grant;
-a lost grant is a structured policy block with exit 2 even when `fail_closed=false`; a
-lock timeout leaves approvals unconsumed/retryable; policy evaluation takes no vault
-lock), and post-tool liveness refresh is non-blocking. Prune re-reads the latest
-liveness state inside the vault lock before deleting, checks per-session state in O(1)
-while respecting its time budget, and conservatively skips deletion if a session became
-active; `vault prune --dry-run` is strictly read-only. Pending-audit
+happen in one lock (multi-file edits validate every target at one timestamp and consume
+all grants as one transaction with rollback on persistence errors; a lost grant is a
+structured policy block with exit 2 even when `fail_closed=false`; a lock timeout leaves
+approvals unconsumed/retryable; policy evaluation takes no vault lock), and post-tool
+liveness refresh is non-blocking. Prune's time budget starts at entry (including its
+bounded lock wait), re-reads the latest liveness state inside the vault lock before
+deleting, checks per-session state in O(1) while respecting the budget during planning
+and deletion, and conservatively skips deletion if a session became active; `vault prune
+--dry-run` is strictly read-only. Pending-audit
 `.activity` markers never protect snapshots, and ended/expired sessions become
 candidates. The whole prune is validated against every snapshot, baseline entry, and
 grant before deleting anything, runs under a per-project vault lock, and only then

@@ -144,7 +144,10 @@ fn write_grant_locked(
     fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write grant tmp: {e}"))?;
     if fs::rename(&tmp, &target).is_err() {
         // Windows fallback when the destination exists.
-        fs::write(&target, body.as_bytes()).map_err(|e| format!("write grant: {e}"))?;
+        if let Err(err) = fs::write(&target, body.as_bytes()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("write grant: {err}"));
+        }
         let _ = fs::remove_file(&tmp);
     }
     Ok(())
@@ -543,6 +546,50 @@ pub fn find_active_grant(
     find_active_grant_candidate(config, project_root, resolved_path, rel_path, current_sha)
 }
 
+/// Read-only match against a single caller-chosen timestamp so a multi-target
+/// pre-tool transaction validates every target at one linearization point.
+pub fn find_active_grant_at(
+    config: &Config,
+    project_root: &Path,
+    resolved_path: &str,
+    rel_path: &str,
+    current_sha: Option<&str>,
+    now: DateTime<Utc>,
+) -> Option<GrantRecord> {
+    let dir = grants_dir(config, project_root);
+    let entries = fs::read_dir(&dir).ok()?;
+    let mut candidates: Vec<GrantRecord> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<GrantRecord>(&raw) else {
+            continue;
+        };
+        if record.state != GrantState::Approved || record.is_expired(now) {
+            continue;
+        }
+        let path_match = if !record.rel_path.is_empty() {
+            record.rel_path == rel_path && !rel_path.is_empty()
+        } else {
+            paths_equal(&record.path, resolved_path)
+        };
+        if !path_match {
+            continue;
+        }
+        if record.old_sha256.as_deref() != current_sha {
+            continue;
+        }
+        candidates.push(record);
+    }
+    candidates.sort_by_key(|a| a.approved_at);
+    candidates.into_iter().next()
+}
+
 /// Consume a matching active grant while the caller already holds the project
 /// vault lock (used by the pre-tool snapshot transaction).
 pub fn consume_if_active_locked(
@@ -580,6 +627,109 @@ pub fn consume_if_active_locked(
         ),
     );
     Some(consumed)
+}
+
+/// Failure from transactional batch grant consumption. `failed_index` points at
+/// the target whose grant could not be committed; any earlier writes are
+/// rolled back before returning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantBatchError {
+    pub failed_index: usize,
+    pub message: String,
+}
+
+/// Consume all selected approved grants under the already-held vault lock as
+/// one transaction: verify every backing file still matches the approved
+/// snapshot, then persist consumed states; on any I/O error restore all
+/// previously written records to their original approved bytes.
+pub fn consume_grants_batch_locked(
+    config: &Config,
+    project_root: &Path,
+    records: &[GrantRecord],
+    now: DateTime<Utc>,
+) -> std::result::Result<Vec<GrantRecord>, GrantBatchError> {
+    let mut backups: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(records.len());
+    for (index, record) in records.iter().enumerate() {
+        let path = grant_path(config, project_root, &record.request_id);
+        let bytes = fs::read(&path).map_err(|err| GrantBatchError {
+            failed_index: index,
+            message: format!(
+                "failed to read grant {} for consumption: {err}",
+                record.request_id
+            ),
+        })?;
+        let current: GrantRecord =
+            serde_json::from_slice(&bytes).map_err(|err| GrantBatchError {
+                failed_index: index,
+                message: format!(
+                    "corrupt grant {} before consumption: {err}",
+                    record.request_id
+                ),
+            })?;
+        if current.state != GrantState::Approved
+            || current.request_id != record.request_id
+            || current.path != record.path
+            || current.rel_path != record.rel_path
+            || current.old_sha256 != record.old_sha256
+            || current.expires_at != record.expires_at
+        {
+            return Err(GrantBatchError {
+                failed_index: index,
+                message: format!(
+                    "grant {} changed before consumption; no grants were consumed",
+                    record.request_id
+                ),
+            });
+        }
+        backups.push((path, bytes));
+    }
+
+    let consumed_records: Vec<GrantRecord> = records
+        .iter()
+        .map(|record| {
+            let mut consumed = record.clone();
+            consumed.state = GrantState::Consumed;
+            consumed.consumed_at = Some(now);
+            consumed
+        })
+        .collect();
+
+    for (written, (index, consumed)) in consumed_records.iter().enumerate().enumerate() {
+        if let Err(err) = write_grant_locked(config, project_root, consumed) {
+            // Restore all records written earlier in this batch before returning.
+            for (path, original) in backups.iter().take(written) {
+                let _ = fs::write(path, original);
+            }
+            return Err(GrantBatchError {
+                failed_index: index,
+                message: format!(
+                    "failed to persist consumed grant {}: {err}",
+                    consumed.request_id
+                ),
+            });
+        }
+    }
+    for consumed in &consumed_records {
+        crate::auditlog::try_append_event(
+            config,
+            project_root,
+            crate::auditlog::make_event(
+                "grant_consumed",
+                json!({
+                    "request_id": consumed.request_id,
+                    "path": consumed.path,
+                    "rel_path": consumed.rel_path,
+                    "rule": consumed.rule,
+                    "tier": consumed.tier,
+                    "tool": consumed.tool,
+                    "approver": consumed.approver,
+                    "reason": consumed.reason,
+                    "old_sha256": consumed.old_sha256,
+                }),
+            ),
+        );
+    }
+    Ok(consumed_records)
 }
 
 /// Consume an approved grant when the exact blocked write is retried. Uses a
@@ -1153,6 +1303,197 @@ mod tests {
         assert!(result.is_err());
         let result = approve(&cfg, &project, "ZZZZZZZZZZZZZZZZ", None, None);
         assert!(result.is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn batch_consume_rejects_changed_second_grant_without_partial_consumption() {
+        let (cfg, project, base) = setup("batch_stale");
+        let file_a = project.join("tests/a.txt");
+        let file_b = project.join("tests/b.txt");
+        fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        fs::write(&file_a, "a-old\n").unwrap();
+        fs::write(&file_b, "b-old\n").unwrap();
+        let resolved_a = file_a.to_string_lossy().replace('\\', "/");
+        let resolved_b = file_b.to_string_lossy().replace('\\', "/");
+        let sha_a = current_file_sha(&resolved_a).unwrap();
+        let sha_b = current_file_sha(&resolved_b).unwrap();
+        let pending_a = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/a.txt",
+                resolved_path: &resolved_a,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_a),
+                session_id: Some("batch"),
+            },
+        )
+        .unwrap();
+        let pending_b = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/b.txt",
+                resolved_path: &resolved_b,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_b),
+                session_id: Some("batch"),
+            },
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending_a.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending_b.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let now = Utc::now();
+        let record_a = find_active_grant_at(
+            &cfg,
+            &project,
+            &resolved_a,
+            "tests/a.txt",
+            Some(&sha_a),
+            now,
+        )
+        .unwrap();
+        let record_b = find_active_grant_at(
+            &cfg,
+            &project,
+            &resolved_b,
+            "tests/b.txt",
+            Some(&sha_b),
+            now,
+        )
+        .unwrap();
+        // Simulate the second grant disappearing between validation and commit.
+        fs::remove_file(grants_dir(&cfg, &project).join(format!("{}.json", pending_b.request_id)))
+            .unwrap();
+        let err = consume_grants_batch_locked(&cfg, &project, &[record_a.clone(), record_b], now)
+            .expect_err("missing second grant must abort the whole transaction");
+        assert_eq!(err.failed_index, 1);
+        assert_eq!(
+            get(&cfg, &project, &pending_a.request_id).unwrap().state,
+            GrantState::Approved,
+            "first grant must remain approved when the batch fails"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    #[test]
+    fn batch_consume_rolls_back_first_grant_on_second_persistence_error() {
+        let (cfg, project, base) = setup("batch_io_rollback");
+        let file_a = project.join("tests/a.txt");
+        let file_b = project.join("tests/b.txt");
+        fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        fs::write(&file_a, "a-old\n").unwrap();
+        fs::write(&file_b, "b-old\n").unwrap();
+        let resolved_a = file_a.to_string_lossy().replace('\\', "/");
+        let resolved_b = file_b.to_string_lossy().replace('\\', "/");
+        let sha_a = current_file_sha(&resolved_a).unwrap();
+        let sha_b = current_file_sha(&resolved_b).unwrap();
+        let pending_a = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/a.txt",
+                resolved_path: &resolved_a,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_a),
+                session_id: Some("batch"),
+            },
+        )
+        .unwrap();
+        let pending_b = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/b.txt",
+                resolved_path: &resolved_b,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_b),
+                session_id: Some("batch"),
+            },
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending_a.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending_b.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let now = Utc::now();
+        let record_a = find_active_grant_at(
+            &cfg,
+            &project,
+            &resolved_a,
+            "tests/a.txt",
+            Some(&sha_a),
+            now,
+        )
+        .unwrap();
+        let record_b = find_active_grant_at(
+            &cfg,
+            &project,
+            &resolved_b,
+            "tests/b.txt",
+            Some(&sha_b),
+            now,
+        )
+        .unwrap();
+        let first_path = grants_dir(&cfg, &project).join(format!("{}.json", pending_a.request_id));
+        let second_path = grants_dir(&cfg, &project).join(format!("{}.json", pending_b.request_id));
+        let first_original = fs::read_to_string(&first_path).unwrap();
+        // Make the second grant file read-only so its replacement fails after the
+        // first grant has already been written.
+        let mut perms = fs::metadata(&second_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&second_path, perms).unwrap();
+        let err = consume_grants_batch_locked(&cfg, &project, &[record_a, record_b], now)
+            .expect_err("second write failure must abort and roll back");
+        assert_eq!(err.failed_index, 1);
+        assert_eq!(
+            get(&cfg, &project, &pending_a.request_id).unwrap().state,
+            GrantState::Approved
+        );
+        assert_eq!(
+            fs::read_to_string(&first_path).unwrap(),
+            first_original,
+            "first grant bytes must be restored on rollback"
+        );
+        let mut perms = fs::metadata(&second_path).unwrap().permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&second_path, perms);
         let _ = fs::remove_dir_all(&base);
     }
 }

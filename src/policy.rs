@@ -1053,6 +1053,7 @@ pub fn consume_deferred_grants_locked(
     let session = payload.session_id.as_deref();
     let header = format!("Tool '{tool}' attempted to modify a protected path");
     let advice = Some("改用 mutable 檔案，或依上方指令申請單次放行（僅本次修改有效）");
+    let now = chrono::Utc::now();
     let mut validated = Vec::new();
 
     for path in &target_paths {
@@ -1066,16 +1067,19 @@ pub fn consume_deferred_grants_locked(
         }
         let rel = project_relative_path(project_root, &resolved).unwrap_or_default();
         let current_sha = grants::current_file_sha(&resolved_str);
-        let active = entry.allow_single_grant
-            && grants::find_active_grant(
+        let grant = if entry.allow_single_grant {
+            grants::find_active_grant_at(
                 config,
                 project_root,
                 &resolved_str,
                 &rel,
                 current_sha.as_deref(),
+                now,
             )
-            .is_some();
-        if !active {
+        } else {
+            None
+        };
+        let Some(grant) = grant else {
             let reason = build_block_message_locked(
                 config,
                 project_root,
@@ -1089,32 +1093,38 @@ pub fn consume_deferred_grants_locked(
                 advice,
             );
             return Ok(Some(reason));
-        }
-        validated.push((resolved_str, rel, current_sha, path.clone(), pattern, entry));
+        };
+        validated.push((resolved_str, path.clone(), pattern, entry, grant));
     }
 
-    for (resolved_str, rel, current_sha, raw_path, pattern, entry) in validated {
-        let Some(grant) = grants::consume_if_active_locked(
-            config,
-            project_root,
-            &resolved_str,
-            &rel,
-            current_sha.as_deref(),
-        ) else {
-            let reason = build_block_message_locked(
+    if validated.is_empty() {
+        return Ok(None);
+    }
+    let records: Vec<_> = validated.iter().map(|entry| entry.4.clone()).collect();
+    let consumed = match grants::consume_grants_batch_locked(config, project_root, &records, now) {
+        Ok(consumed) => consumed,
+        Err(err) => {
+            let target = validated
+                .get(err.failed_index)
+                .or_else(|| validated.first())
+                .expect("validated targets is non-empty");
+            let mut reason = build_block_message_locked(
                 config,
                 project_root,
                 tool,
                 session,
-                &resolved_str,
-                &raw_path,
-                &pattern,
-                &entry,
+                &target.0,
+                &target.1,
+                &target.2,
+                &target.3,
                 &header,
                 advice,
             );
+            reason.push_str(&format!("\n  授權交易失敗：{}", err.message));
             return Ok(Some(reason));
-        };
+        }
+    };
+    for ((resolved_str, _, _, _, _), grant) in validated.iter().zip(consumed.iter()) {
         auditlog::try_append_event(
             config,
             project_root,
@@ -2949,6 +2959,98 @@ mod tests {
             grants::GrantState::Consumed
         );
         drop(lock);
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
+    #[test]
+    fn deferred_grant_io_failure_blocks_without_partial_consumption() {
+        let root = unique_test_dir("deferred_io_fail");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/a.txt"), "old\n").unwrap();
+        fs::write(root.join("tests/b.txt"), "old\n").unwrap();
+        let mut cfg = research_config();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.general.audit_log = false;
+        let resolved_a = to_forward_slash(&root.join("tests/a.txt"));
+        let sha_a = grants::current_file_sha(&resolved_a).unwrap();
+        let pending_a = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/a.txt",
+                resolved_path: &resolved_a,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_a),
+                session_id: Some("io-fail"),
+            },
+        )
+        .unwrap();
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_a.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let resolved_b = to_forward_slash(&root.join("tests/b.txt"));
+        let sha_b = grants::current_file_sha(&resolved_b).unwrap();
+        let pending_b = grants::record_pending(
+            &cfg,
+            &root,
+            &grants::PendingRequest {
+                rel_path: "tests/b.txt",
+                resolved_path: &resolved_b,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_b),
+                session_id: Some("io-fail"),
+            },
+        )
+        .unwrap();
+        grants::approve(
+            &cfg,
+            &root,
+            &pending_b.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let grants_dir = crate::vault::project_vault_dir(&cfg, &root).join("grants");
+        let second_path = grants_dir.join(format!("{}.json", pending_b.request_id));
+        let mut perms = fs::metadata(&second_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&second_path, perms).unwrap();
+
+        let patch = "*** Begin Patch\n*** Update File: tests/a.txt\n@@\n-old\n+new\n*** Update File: tests/b.txt\n@@\n-old\n+new\n*** End Patch\n";
+        let payload = make_payload("apply_patch", json!({ "command": patch }));
+        let lock = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        let result = consume_deferred_grants_locked(&cfg, &root, &payload).unwrap();
+        assert!(
+            result.is_some(),
+            "grant persistence failure must return a policy block reason, not an error"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_a.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Approved,
+            "first grant must be rolled back after second persistence failure"
+        );
+        assert_eq!(
+            grants::get(&cfg, &root, &pending_b.request_id)
+                .unwrap()
+                .state,
+            grants::GrantState::Approved
+        );
+        drop(lock);
+        let mut perms = fs::metadata(&second_path).unwrap().permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&second_path, perms);
         let _ = fs::remove_dir_all(&root);
     }
 }

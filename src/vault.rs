@@ -419,6 +419,7 @@ pub fn is_session_live(config: &Config, project_root: &Path, session_id: Option<
 
 /// Automatic snapshot pruning must not stall the session-start hook.
 const AUTO_PRUNE_TIME_BUDGET: Duration = Duration::from_secs(2);
+const PRUNE_DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(5);
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
@@ -518,6 +519,21 @@ pub fn try_lock_project_vault(
 }
 
 #[cfg(windows)]
+fn windows_long_path(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut text = absolute.to_string_lossy().replace('/', "\\");
+    if text.starts_with(r"\\?\") {
+        return Ok(PathBuf::from(text));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\") {
+        text = format!(r"\\?\UNC\{rest}");
+    } else {
+        text = format!(r"\\?\{text}");
+    }
+    Ok(PathBuf::from(text))
+}
+
+#[cfg(windows)]
 fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
@@ -533,12 +549,14 @@ fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
-    let existing: Vec<u16> = tmp
+    let tmp_long = windows_long_path(tmp)?;
+    let path_long = windows_long_path(path)?;
+    let existing: Vec<u16> = tmp_long
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let new_name: Vec<u16> = path
+    let new_name: Vec<u16> = path_long
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -867,11 +885,20 @@ fn snapshot_before_edit_inner(
 }
 
 fn read_snapshots_with_paths(snapshots_dir: &Path) -> Result<Vec<(PathBuf, SnapshotMetadata)>> {
+    read_snapshots_with_paths_bounded(snapshots_dir, None)
+}
+
+fn read_snapshots_with_paths_bounded(
+    snapshots_dir: &Path,
+    deadline: Option<Instant>,
+) -> Result<Vec<(PathBuf, SnapshotMetadata)>> {
     if !snapshots_dir.exists() {
         return Ok(Vec::new());
     }
     let mut snapshots = Vec::new();
-    for entry in fs::read_dir(snapshots_dir)? {
+    let entries = fs::read_dir(snapshots_dir)?;
+    for entry in entries {
+        check_prune_deadline(deadline, "snapshot metadata scan")?;
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -1061,7 +1088,10 @@ fn check_prune_deadline(deadline: Option<Instant>, phase: &str) -> Result<()> {
 
 /// Sanitized session ids that currently have a fresh `.live` liveness marker.
 /// Pending-audit `.activity` markers are deliberately ignored here.
-fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
+fn active_session_ids_bounded(
+    vault_root: &Path,
+    deadline: Option<Instant>,
+) -> Result<HashSet<String>> {
     let audit_dir = vault_root.join("audit");
     let entries = match fs::read_dir(&audit_dir) {
         Ok(entries) => entries,
@@ -1076,6 +1106,7 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
     let now = SystemTime::now();
     let mut ids = HashSet::new();
     for entry in entries {
+        check_prune_deadline(deadline, "active session scan")?;
         let entry = entry.map_err(|err| {
             VeriGuardError::Vault(format!(
                 "failed to read audit directory {}: {err}",
@@ -1106,6 +1137,7 @@ fn active_session_ids(vault_root: &Path) -> Result<HashSet<String>> {
     Ok(ids)
 }
 
+#[derive(Debug)]
 struct PrunePlan {
     keep_ids: HashSet<String>,
     protected_snapshots: usize,
@@ -1135,6 +1167,7 @@ fn build_prune_plan_at(
     options: PruneOptions,
     deadline: Option<Instant>,
 ) -> Result<PrunePlan> {
+    check_prune_deadline(deadline, "prune start")?;
     // Validate the effective (possibly CLI-overridden) retention parameters.
     if options.keep_days > 36_500 {
         return Err(VeriGuardError::Vault(format!(
@@ -1151,7 +1184,8 @@ fn build_prune_plan_at(
     let snapshots_dir = vault_root.join("snapshots");
     let objects_dir = vault_root.join("objects");
 
-    let mut snapshots = read_snapshots_with_paths(&snapshots_dir)?;
+    let mut snapshots = read_snapshots_with_paths_bounded(&snapshots_dir, deadline)?;
+    check_prune_deadline(deadline, "snapshot metadata sort")?;
     snapshots.sort_by(|(_, a), (_, b)| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
 
     // Validate every reference before planning any deletion.
@@ -1186,7 +1220,8 @@ fn build_prune_plan_at(
         }
     }
 
-    let active_sessions = active_session_ids(vault_root)?;
+    check_prune_deadline(deadline, "active session scan")?;
+    let active_sessions = active_session_ids_bounded(vault_root, deadline)?;
     let newest_session_init = snapshots
         .iter()
         .find(|(_, meta)| meta.tool_name == "session_init")
@@ -1319,7 +1354,8 @@ fn revalidate_prune_plan(
     mut plan: PrunePlan,
 ) -> Result<PrunePlan> {
     for _ in 0..8 {
-        let active = active_session_ids(vault_root)?;
+        check_prune_deadline(deadline, "prune revalidation")?;
+        let active = active_session_ids_bounded(vault_root, deadline)?;
         if !plan
             .remove_snapshots
             .iter()
@@ -1367,6 +1403,7 @@ struct PruneDeletionOutcome {
     budget_skipped: usize,
     removed_objects: usize,
     removed_object_bytes: u64,
+    deferred_objects: usize,
 }
 
 fn delete_prune_plan_locked(
@@ -1381,6 +1418,7 @@ fn delete_prune_plan_locked(
         budget_skipped: 0,
         removed_objects: 0,
         removed_object_bytes: 0,
+        deferred_objects: 0,
     };
     let mut stopped_early = false;
     for (index, (path, sid, meta_len)) in plan.remove_snapshots.iter().enumerate() {
@@ -1401,14 +1439,12 @@ fn delete_prune_plan_locked(
     if stopped_early {
         // Defer CAS GC to the next prune so budgeted runs stay bounded and keep
         // anything still referenced by deferred snapshots.
+        outcome.deferred_objects = plan.objects_to_delete.len();
         return Ok(outcome);
     }
     for (index, (path, bytes)) in plan.objects_to_delete.iter().enumerate() {
         if prune_deadline_expired(deadline) {
-            let _remaining: u64 = plan.objects_to_delete[index..]
-                .iter()
-                .map(|(_, bytes)| *bytes)
-                .sum();
+            outcome.deferred_objects = plan.objects_to_delete.len() - index;
             break;
         }
         fs::remove_file(path)?;
@@ -1429,15 +1465,23 @@ pub fn prune_vault(
     project_root: &Path,
     options: PruneOptions,
 ) -> Result<PruneReport> {
+    let started = Instant::now();
+    let deadline = options.max_duration.map(|duration| started + duration);
     let _lock = if options.dry_run {
         lock_project_vault_if_present(config, project_root)?
     } else {
-        Some(lock_project_vault(config, project_root)?)
+        let lock_wait = deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(PRUNE_DEFAULT_LOCK_WAIT);
+        let Some(lock) = try_lock_project_vault_until(config, project_root, lock_wait)? else {
+            return Err(VeriGuardError::Vault(
+                "timed out waiting for the project vault lock to prune; no files were deleted"
+                    .to_string(),
+            ));
+        };
+        Some(lock)
     };
     let vault_root = project_vault_dir(config, project_root);
-    let deadline = options
-        .max_duration
-        .map(|duration| Instant::now() + duration);
     let mut plan = build_prune_plan_at(config, project_root, &vault_root, options, deadline)?;
 
     // A dry run is strictly read-only: it reads the current liveness state
@@ -1464,6 +1508,7 @@ pub fn prune_vault(
         report.protected_snapshots += outcome.active_skipped;
         report.kept_snapshots += outcome.active_skipped + outcome.budget_skipped;
         report.removed_objects = outcome.removed_objects;
+        report.kept_objects += outcome.deferred_objects;
         report.reclaimed_bytes = outcome
             .removed_meta_bytes
             .saturating_add(outcome.removed_object_bytes);
@@ -3303,14 +3348,24 @@ mod tests {
             dry_run: false,
             max_duration: None,
         };
+        let objects_dir = vault_root.join("objects");
+        fs::create_dir_all(&objects_dir).unwrap();
+        let aged_object = objects_dir.join("a".repeat(64));
+        fs::write(&aged_object, b"unreferenced aged").unwrap();
+        age_file(&aged_object, Duration::from_secs(7200));
         let plan = build_prune_plan(&cfg, &project, &vault_root, options).unwrap();
         assert_eq!(plan.remove_snapshots.len(), 1);
+        assert_eq!(plan.objects_to_delete.len(), 1);
         let expired = Some(Instant::now() - Duration::from_secs(1));
         let outcome = delete_prune_plan_locked(&vault_root, &plan, expired).unwrap();
         assert_eq!(outcome.removed_snapshots, 0);
         assert_eq!(outcome.active_skipped, 0);
         assert_eq!(outcome.budget_skipped, 1);
         assert_eq!(outcome.removed_objects, 0);
+        assert_eq!(
+            outcome.deferred_objects, 1,
+            "skipped CAS GC objects must be reported as kept"
+        );
         assert_eq!(
             list_snapshots(&cfg, &project).unwrap().len(),
             2,
@@ -3320,6 +3375,84 @@ mod tests {
         let report = prune_vault(&cfg, &project, options).unwrap();
         assert_eq!(report.removed_snapshots, 1);
         assert_eq!(list_snapshots(&cfg, &project).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn prune_lock_wait_respects_time_budget() {
+        let project = make_temp_dir("prune_lock_budget_proj");
+        let vault_base = make_temp_dir("prune_lock_budget_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::write(project.join("train.py"), "v1\n").unwrap();
+        let payload = HookPayload {
+            session_id: Some("lock-budget".to_string()),
+            tool_name: Some("Edit".to_string()),
+            tool_input: serde_json::json!({"file_path": "train.py"}),
+            ..Default::default()
+        };
+        snapshot_before_edit(&cfg, &project, &payload).unwrap();
+        let before = list_snapshots(&cfg, &project).unwrap().len();
+        let guard = lock_project_vault(&cfg, &project).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg.clone();
+        let project_thread = project.clone();
+        let handle = std::thread::spawn(move || {
+            let result = prune_vault(
+                &cfg_thread,
+                &project_thread,
+                PruneOptions {
+                    keep_days: 0,
+                    keep_snapshots: 0,
+                    dry_run: false,
+                    max_duration: Some(Duration::from_millis(150)),
+                },
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            drop(guard);
+            let _ = handle.join();
+            panic!("prune must bound its lock wait by the remaining time budget");
+        }
+        let result = result.unwrap();
+        assert!(result.is_err(), "lock timeout must abort prune safely");
+        drop(guard);
+        handle.join().unwrap();
+        assert_eq!(
+            list_snapshots(&cfg, &project).unwrap().len(),
+            before,
+            "timed-out prune must not delete snapshots"
+        );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn build_prune_plan_checks_deadline_before_reading_snapshot_directory() {
+        let project = make_temp_dir("prune_plan_deadline_proj");
+        let vault_base = make_temp_dir("prune_plan_deadline_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault_root = project_vault_dir(&cfg, &project);
+        let snapshots_dir = vault_root.join("snapshots");
+        fs::create_dir_all(&snapshots_dir).unwrap();
+        fs::write(snapshots_dir.join("corrupt.json"), b"not json").unwrap();
+        let options = PruneOptions {
+            keep_days: 0,
+            keep_snapshots: 0,
+            dry_run: false,
+            max_duration: None,
+        };
+        let expired = Some(Instant::now() - Duration::from_secs(1));
+        let err = build_prune_plan_at(&cfg, &project, &vault_root, options, expired)
+            .expect_err("expired planning deadline must abort before scanning snapshots");
+        assert!(
+            format!("{err}").contains("time budget"),
+            "expected time-budget error, got {err:?}"
+        );
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
     }

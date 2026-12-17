@@ -3004,6 +3004,61 @@ fn protected_edit_grant_lost_before_snapshot_consume_blocks_even_fail_open() {
         "snapshot transaction must have run and blocked at locked grant revalidation"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_restore_publishes_snapshot_to_deep_long_path() {
+    let ws = TestWorkspace::new("deep_restore");
+    let mut parts: Vec<String> = (0..14).map(|i| format!("deep_segment_{i:02}")).collect();
+    parts.push("train.py".to_string());
+    let rel = parts.join("/");
+    let target = ws.project_dir.join(&rel);
+    assert!(
+        target.to_string_lossy().len() > 260,
+        "test path must exceed MAX_PATH: {} chars",
+        target.to_string_lossy().len()
+    );
+    fs::create_dir_all(target.parent().unwrap()).expect("create deep directories");
+    fs::write(&target, "lr = 1e-3\n").expect("write deep file");
+    let payload = json!({
+        "session_id": "deep-path-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": rel,
+            "old_string": "1e-3",
+            "new_string": "3e-4"
+        }
+    })
+    .to_string();
+    let pre = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&pre),
+        0,
+        "deep path pre-tool snapshot must succeed. stderr={}",
+        stderr_str(&pre)
+    );
+    let log = ws.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log), 0, "vault log failed: {}", stderr_str(&log));
+    let parsed: Value = serde_json::from_slice(&log.stdout).expect("vault log JSON");
+    let snap_id = parsed["snapshots"][0]["id"]
+        .as_str()
+        .expect("snapshot id")
+        .to_string();
+    fs::write(&target, "lr = 3e-4\n").expect("simulate deep file edit");
+    let restore = ws.run_veriguard(&["vault", "restore", &snap_id], None);
+    assert_eq!(
+        exit_code(&restore),
+        0,
+        "restore to deep path >260 chars must succeed. stderr={}",
+        stderr_str(&restore)
+    );
+    assert_eq!(
+        fs::read_to_string(&target).expect("read restored deep file"),
+        "lr = 1e-3\n"
+    );
+}
+
 // ============================================================================
 // Packaging & Config template smoke validation
 // ============================================================================
