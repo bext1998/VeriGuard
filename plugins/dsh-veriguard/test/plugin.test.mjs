@@ -716,3 +716,91 @@ test('post-tool finalization ignores a consumed grant from another session', asy
     await mount({ binary: VERIGUARD_BIN })
   }
 })
+
+test('an approved edit completed in a different session still finalizes the baseline', async () => {
+  const local = createProject()
+  try {
+    await mount({
+      binary: VERIGUARD_BIN,
+      mlLint: false,
+      intentAudit: false,
+      sessionInit: false,
+    }, local.root)
+    const agentA = makeAgent('request-session-a')
+    const agentB = makeAgent('execute-session-b')
+    const target = join(local.root, 'eval', 'metrics.py')
+    const editArgs = {
+      file_path: target,
+      old_string: 'return 0.0',
+      new_string: 'return 1.0',
+    }
+    const pre = listeners.get('tools/pre-execute')
+    const blocked = await pre({
+      name: 'edit',
+      arguments: editArgs,
+      agent: agentA,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(blocked.kind, 'deny')
+    const requestId = blocked.reason.match(/veriguard approve ([0-9a-f]{16})/)?.[1]
+    assert.ok(requestId, `block reason must include request id: ${blocked.reason}`)
+    const vaultProjectDir = readdirSync(local.vault)[0]
+    const token = '0123456789abcdef'.repeat(4)
+    writeFileSync(join(local.vault, vaultProjectDir, 'approve.token'), token)
+    execFileSync(VERIGUARD_BIN, [
+      '--project-root', local.root,
+      'approve', requestId,
+      '--reason', 'reviewed',
+    ], {
+      env: { ...process.env, VERIGUARD_APPROVE_TOKEN: token },
+      stdio: 'pipe',
+    })
+
+    // The user reopens the project in session B, which consumes the approval.
+    const consumed = await pre({
+      name: 'edit',
+      arguments: editArgs,
+      agent: agentB,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(consumed.kind, 'allow')
+    const newContent = 'def accuracy(preds, labels):\n    return 1.0\n'
+    writeFileSync(target, newContent)
+    let nextCalled = false
+    const result = await listeners.get('tools/post-execute')({
+      name: 'edit',
+      arguments: editArgs,
+      agent: agentB,
+      signal: new AbortController().signal,
+    }, {
+      isError: false,
+      value: undefined,
+      content: [{ type: 'text', text: 'edit applied' }],
+    }, async () => {
+      nextCalled = true
+      return { kind: 'accept' }
+    })
+    assert.equal(nextCalled, true)
+    assert.equal(result.kind, 'accept')
+    const baseline = JSON.parse(
+      readFileSync(join(local.vault, vaultProjectDir, 'baseline.json'), 'utf8'),
+    )
+    const expectedSha = createHash('sha256').update(newContent, 'utf8').digest('hex')
+    assert.equal(
+      baseline.entries['rel:eval/metrics.py']?.sha256,
+      expectedSha,
+      'the executing session must finalize the grant even when approval was requested elsewhere',
+    )
+    const grantsDir = join(local.vault, vaultProjectDir, 'grants')
+    const grant = readdirSync(grantsDir)
+      .filter(name => name.endsWith('.json'))
+      .map(name => JSON.parse(readFileSync(join(grantsDir, name), 'utf8')))
+      .find(record => record.request_id === requestId)
+    assert.equal(grant?.state, 'finalized')
+    assert.equal(grant?.session_id, 'request-session-a')
+    assert.equal(grant?.consumed_session_id, 'execute-session-b')
+  } finally {
+    local.cleanup()
+    await mount({ binary: VERIGUARD_BIN })
+  }
+})

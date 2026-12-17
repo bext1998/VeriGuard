@@ -986,12 +986,13 @@ fn enforce_protection_path_with_attempt_mode(
                         }
                     }
                     GrantDisposition::Consume => {
-                        if let Some(grant) = grants::consume_if_active(
+                        if let Some(grant) = grants::consume_if_active_with_session(
                             config,
                             project_root,
                             &resolved_str,
                             &rel,
                             current_sha.as_deref(),
+                            attempt.session_id,
                         ) {
                             // A human-approved single-shot release: allow exactly this write.
                             auditlog::try_append_event(
@@ -1101,7 +1102,13 @@ pub fn consume_deferred_grants_locked(
         return Ok(None);
     }
     let records: Vec<_> = validated.iter().map(|entry| entry.4.clone()).collect();
-    let consumed = match grants::consume_grants_batch_locked(config, project_root, &records, now) {
+    let consumed = match grants::consume_grants_batch_locked_for_session(
+        config,
+        project_root,
+        &records,
+        now,
+        session,
+    ) {
         Ok(consumed) => consumed,
         Err(err) => {
             let target = validated

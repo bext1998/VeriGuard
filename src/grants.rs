@@ -63,6 +63,11 @@ pub struct GrantRecord {
     pub expires_at: Option<DateTime<Utc>>,
     pub approved_at: Option<DateTime<Utc>>,
     pub consumed_at: Option<DateTime<Utc>>,
+    /// Session that actually consumed the grant and executed the approved edit.
+    /// It can differ from `session_id` (the session that requested approval)
+    /// after the user reopens the project in another session.
+    #[serde(default)]
+    pub consumed_session_id: Option<String>,
     pub finalized_at: Option<DateTime<Utc>>,
     pub new_sha256: Option<String>,
 }
@@ -529,6 +534,7 @@ fn record_pending_with_ttl_impl(
             expires_at: Some(expires),
             approved_at: None,
             consumed_at: None,
+            consumed_session_id: None,
             finalized_at: None,
             new_sha256: None,
         },
@@ -777,13 +783,14 @@ pub fn find_active_grant_at(
 }
 
 /// Consume a matching active grant while the caller already holds the project
-/// vault lock (used by the pre-tool snapshot transaction).
-pub fn consume_if_active_locked(
+/// vault lock, recording the executing session for post-tool finalization.
+pub fn consume_if_active_locked_with_session(
     config: &Config,
     project_root: &Path,
     resolved_path: &str,
     rel_path: &str,
     current_sha: Option<&str>,
+    session_id: Option<&str>,
 ) -> Option<GrantRecord> {
     recover_grant_transactions_locked(config, project_root).ok()?;
     let now = Utc::now();
@@ -792,6 +799,7 @@ pub fn consume_if_active_locked(
     let mut consumed = record;
     consumed.state = GrantState::Consumed;
     consumed.consumed_at = Some(now);
+    consumed.consumed_session_id = session_id.map(str::to_string);
     if write_grant_locked(config, project_root, &consumed).is_err() {
         return None;
     }
@@ -810,10 +818,30 @@ pub fn consume_if_active_locked(
                 "approver": consumed.approver,
                 "reason": consumed.reason,
                 "old_sha256": consumed.old_sha256,
+                "consumed_session_id": consumed.consumed_session_id,
             }),
         ),
     );
     Some(consumed)
+}
+
+/// Backward-compatible wrapper that consumes without recording a distinct
+/// executing session (the requesting session remains the fallback).
+pub fn consume_if_active_locked(
+    config: &Config,
+    project_root: &Path,
+    resolved_path: &str,
+    rel_path: &str,
+    current_sha: Option<&str>,
+) -> Option<GrantRecord> {
+    consume_if_active_locked_with_session(
+        config,
+        project_root,
+        resolved_path,
+        rel_path,
+        current_sha,
+        None,
+    )
 }
 
 /// Failure from transactional batch grant consumption. `failed_index` points at
@@ -836,6 +864,18 @@ pub fn consume_grants_batch_locked(
     project_root: &Path,
     records: &[GrantRecord],
     now: DateTime<Utc>,
+) -> std::result::Result<Vec<GrantRecord>, GrantBatchError> {
+    consume_grants_batch_locked_for_session(config, project_root, records, now, None)
+}
+
+/// Batch consume variant that records the executing session on every consumed
+/// grant so post-tool finalization matches the session that performed the edit.
+pub fn consume_grants_batch_locked_for_session(
+    config: &Config,
+    project_root: &Path,
+    records: &[GrantRecord],
+    now: DateTime<Utc>,
+    session_id: Option<&str>,
 ) -> std::result::Result<Vec<GrantRecord>, GrantBatchError> {
     recover_grant_transactions_locked(config, project_root).map_err(|message| GrantBatchError {
         failed_index: 0,
@@ -882,6 +922,7 @@ pub fn consume_grants_batch_locked(
         let mut consumed = record.clone();
         consumed.state = GrantState::Consumed;
         consumed.consumed_at = Some(now);
+        consumed.consumed_session_id = session_id.map(str::to_string);
         let consumed_json =
             serde_json::to_string_pretty(&consumed).map_err(|err| GrantBatchError {
                 failed_index: index,
@@ -982,12 +1023,13 @@ pub fn consume_grants_batch_locked(
 /// Consume an approved grant when the exact blocked write is retried. Uses a
 /// bounded lock wait so hook policy evaluation cannot hang behind a long
 /// restore/prune; a failed lock leaves the approval intact for retry.
-pub fn consume_if_active(
+pub fn consume_if_active_with_session(
     config: &Config,
     project_root: &Path,
     resolved_path: &str,
     rel_path: &str,
     current_sha: Option<&str>,
+    session_id: Option<&str>,
 ) -> Option<GrantRecord> {
     let _lock = vault::try_lock_project_vault_until(
         config,
@@ -996,7 +1038,32 @@ pub fn consume_if_active(
     )
     .ok()
     .flatten()?;
-    consume_if_active_locked(config, project_root, resolved_path, rel_path, current_sha)
+    consume_if_active_locked_with_session(
+        config,
+        project_root,
+        resolved_path,
+        rel_path,
+        current_sha,
+        session_id,
+    )
+}
+
+/// Backward-compatible wrapper without a distinct executing session.
+pub fn consume_if_active(
+    config: &Config,
+    project_root: &Path,
+    resolved_path: &str,
+    rel_path: &str,
+    current_sha: Option<&str>,
+) -> Option<GrantRecord> {
+    consume_if_active_with_session(
+        config,
+        project_root,
+        resolved_path,
+        rel_path,
+        current_sha,
+        None,
+    )
 }
 
 /// Mark a consumed grant as finalized (baseline updated) or as having no effect.
@@ -1333,11 +1400,16 @@ pub fn finalize_after_tool(
             if record.state != GrantState::Consumed {
                 continue;
             }
-            // Only the session that consumed the grant may finalize it. Another
-            // session editing the same path must not commit its own content or
-            // close out this grant; content binding remains the approved
-            // old_sha256 check below.
-            if record.session_id.as_deref() != payload_session {
+            // Only the session that actually consumed the grant may finalize
+            // it. The requesting session may differ after the user reopens the
+            // project elsewhere; legacy records without consumed_session_id
+            // fall back to the requesting session. Content binding remains the
+            // approved old_sha256 check below.
+            let executed_session = record
+                .consumed_session_id
+                .as_deref()
+                .or(record.session_id.as_deref());
+            if executed_session != payload_session {
                 continue;
             }
             if !record_matches_path(&record, &rel, &resolved_str) {
@@ -2301,6 +2373,92 @@ mod tests {
         assert!(
             notes.iter().any(|note| note.contains("基準")),
             "owning session must finalize content: {notes:?}"
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending.request_id).unwrap().state,
+            GrantState::Finalized
+        );
+        let baseline_raw =
+            fs::read_to_string(vault::project_vault_dir(&cfg, &project).join("baseline.json"))
+                .unwrap();
+        assert!(baseline_raw.contains("rel:tests/golden.json"));
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn finalize_after_tool_uses_consumed_session_when_request_session_differs() {
+        let (cfg, project, base) = setup("finalize_cross_session_consume");
+        let file = project.join("tests/golden.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "acc = 0.9\n").unwrap();
+        let resolved = file.to_string_lossy().replace('\\', "/");
+        let sha = current_file_sha(&resolved).unwrap();
+        let pending = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/golden.json",
+                resolved_path: &resolved,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "Edit",
+                old_sha256: Some(&sha),
+                session_id: Some("request-session-a"),
+            },
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let lock = vault::lock_project_vault(&cfg, &project).unwrap();
+        let consumed = consume_if_active_locked_with_session(
+            &cfg,
+            &project,
+            &resolved,
+            "tests/golden.json",
+            Some(&sha),
+            Some("execute-session-b"),
+        )
+        .expect("grant is consumed by the executing session");
+        drop(lock);
+        assert_eq!(consumed.session_id.as_deref(), Some("request-session-a"));
+        assert_eq!(
+            consumed.consumed_session_id.as_deref(),
+            Some("execute-session-b")
+        );
+        fs::write(&file, "acc = 1.0\n").unwrap();
+
+        let payload_for = |session: &str| {
+            HookPayload::from_json_str(
+                &json!({
+                    "session_id": session,
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": "tests/golden.json" }
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let owner_notes =
+            finalize_after_tool(&cfg, &project, &payload_for("request-session-a")).unwrap();
+        assert!(
+            owner_notes.is_empty(),
+            "requesting session did not execute the edit: {owner_notes:?}"
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending.request_id).unwrap().state,
+            GrantState::Consumed
+        );
+
+        let notes = finalize_after_tool(&cfg, &project, &payload_for("execute-session-b")).unwrap();
+        assert!(
+            notes.iter().any(|note| note.contains("基準")),
+            "executing session must finalize the baseline: {notes:?}"
         );
         assert_eq!(
             get(&cfg, &project, &pending.request_id).unwrap().state,
