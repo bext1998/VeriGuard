@@ -514,30 +514,35 @@
     return checked ? checked.value : 'google';
   }
 
+  function computeAuditorDestinationFromForm() {
+    const endpoint = $('auditor-endpoint').value.trim();
+    const model = $('auditor-model').value.trim() || '<model>';
+    if (endpoint) return endpoint;
+    switch (selectedProvider()) {
+      case 'openai':
+        return 'https://api.openai.com/v1/chat/completions';
+      case 'anthropic':
+        return 'https://api.anthropic.com/v1/messages';
+      case 'openai_compatible':
+        return '(missing endpoint_override)';
+      case 'google':
+      default:
+        return `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    }
+  }
+
   function updateAuditorDestination() {
     const target = $('auditor-destination');
     if (!target) return;
-    const endpoint = $('auditor-endpoint').value.trim();
-    const model = $('auditor-model').value.trim() || '<model>';
-    if (endpoint) {
-      target.textContent = endpoint;
+    if (state.auditorEnvEndpointOverride) {
+      target.textContent = state.auditorEnvEndpointOverride;
       return;
     }
-    switch (selectedProvider()) {
-      case 'openai':
-        target.textContent = 'https://api.openai.com/v1/chat/completions';
-        break;
-      case 'anthropic':
-        target.textContent = 'https://api.anthropic.com/v1/messages';
-        break;
-      case 'openai_compatible':
-        target.textContent = '（尚未設定 endpoint_override）';
-        break;
-      case 'google':
-      default:
-        target.textContent = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
-        break;
+    if (state.auditorDestinationOverride) {
+      target.textContent = state.auditorDestinationOverride;
+      return;
     }
+    target.textContent = computeAuditorDestinationFromForm();
   }
 
   function updateEndpointRequirement() {
@@ -707,10 +712,17 @@
     $('protection-rules-json').value = JSON.stringify(protection.rules || [], null, 2);
     $('protection-delegated-json').value = JSON.stringify(protection.delegated || [], null, 2);
 
+    state.auditorDestinationOverride = null;
+    if (backendDestination && backendDestination !== computeAuditorDestinationFromForm()) {
+      state.auditorDestinationOverride = backendDestination;
+    }
     updateEndpointRequirement();
     if (backendDestination) {
       const target = $('auditor-destination');
-      if (target) target.textContent = backendDestination;
+      if (target) {
+        target.textContent =
+          state.auditorEnvEndpointOverride || state.auditorDestinationOverride || backendDestination;
+      }
     }
   }
 
@@ -1083,6 +1095,7 @@
       $('project-meta').textContent = `專案：${data.project_root} ｜ 設定檔：${data.config_path}`;
       const pill = $('config-status-pill');
       state.currentConfig = data.config;
+      state.auditorEnvEndpointOverride = data.auditor_env_endpoint_override || '';
       if (data.config_exists) {
         pill.className = 'pill pill-ok';
         pill.textContent = '已載入 veriguard.toml';

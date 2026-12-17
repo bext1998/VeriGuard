@@ -888,6 +888,34 @@ fn read_contract_text(
             )));
         }
     }
+    // Resolve parent-directory symlinks/junctions before applying sensitivity,
+    // managed-state, and api_key_file exclusions; never allow escaping the root.
+    let resolved = fs::canonicalize(&candidate).map_err(|err| {
+        VeriGuardError::Auditor(format!(
+            "failed to resolve contract file {}: {err}",
+            candidate.display()
+        ))
+    })?;
+    let resolved = policy::strip_verbatim_prefix(&resolved);
+    if !resolved.starts_with(root_canonical) {
+        return Err(VeriGuardError::Auditor(format!(
+            "cross_auditor.contract_file `{raw}` resolves outside the project root"
+        )));
+    }
+    let resolved_rel = resolved
+        .strip_prefix(root_canonical)
+        .unwrap_or_else(|_| Path::new(""));
+    let configured_key = configured_key_path(config, project_root);
+    if is_sensitive_audit_path(resolved_rel)
+        || is_managed_relative_path(resolved_rel, &managed_state_prefixes(config, project_root)?)
+        || is_configured_key_path(configured_key.as_deref(), &resolved)
+    {
+        scope_notes.push(
+            "The configured contract file was excluded by the sensitive-path, managed-state, or api_key_file rule."
+                .to_string(),
+        );
+        return Ok(None);
+    }
     match inspect_project_file(
         project_root,
         root_canonical,
@@ -1225,10 +1253,92 @@ const SENSITIVE_TRACKED_GLOBS: &[&str] = &[
     "**/.kube/**",
 ];
 
+fn relative_path_key(rel: &Path) -> String {
+    let normalized = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
+    if cfg!(windows) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized
+    }
+}
+
+fn tracked_path_excluded(
+    rel: &Path,
+    managed_prefixes: &[String],
+    configured_key_rel: Option<&str>,
+) -> bool {
+    if is_managed_relative_path(rel, managed_prefixes) || is_sensitive_audit_path(rel) {
+        return true;
+    }
+    if let Some(key_rel) = configured_key_rel {
+        let key = relative_path_key(rel);
+        if key == key_rel || key.starts_with(&format!("{key_rel}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect rename/copy groups and return both paths whenever either endpoint is
+/// sensitive, managed, or the configured api_key_file. The grouped paths are
+/// then excluded literally from the generated diff so a sensitive file renamed
+/// to an innocuous name cannot leak its content as a "new" file.
+fn collect_rename_exclusions(
+    project_root: &Path,
+    state: RepoState,
+    managed_prefixes: &[String],
+    configured_key_rel: Option<&str>,
+) -> Result<Vec<String>> {
+    let commands: &[&[&str]] = match state {
+        RepoState::NotGit => &[],
+        RepoState::Head => &[&["diff", "HEAD", "-M", "--name-status", "-z"]],
+        RepoState::NoHead => &[
+            &["diff", "--cached", "-M", "--name-status", "-z"],
+            &["diff", "-M", "--name-status", "-z"],
+        ],
+    };
+    let mut exclusions = Vec::new();
+    for args in commands {
+        let raw = run_git_stdout(project_root, args)?;
+        let fields: Vec<&[u8]> = raw
+            .as_bytes()
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        let mut idx = 0usize;
+        while idx < fields.len() {
+            let status = String::from_utf8_lossy(fields[idx]);
+            idx += 1;
+            if idx >= fields.len() {
+                break;
+            }
+            let first = path_from_git_bytes(fields[idx]);
+            idx += 1;
+            if status.starts_with('R') || status.starts_with('C') {
+                if idx >= fields.len() {
+                    break;
+                }
+                let second = path_from_git_bytes(fields[idx]);
+                idx += 1;
+                if tracked_path_excluded(&first, managed_prefixes, configured_key_rel)
+                    || tracked_path_excluded(&second, managed_prefixes, configured_key_rel)
+                {
+                    exclusions.push(relative_path_key(&first));
+                    exclusions.push(relative_path_key(&second));
+                }
+            }
+        }
+    }
+    exclusions.sort();
+    exclusions.dedup();
+    Ok(exclusions)
+}
+
 fn collect_tracked_diff(
     project_root: &Path,
     state: RepoState,
     managed_prefixes: &[String],
+    rename_exclusions: &[String],
 ) -> Result<String> {
     let run_diff = |base: &[&str]| -> Result<String> {
         let mut args: Vec<String> = base.iter().map(|arg| (*arg).to_string()).collect();
@@ -1236,6 +1346,9 @@ fn collect_tracked_diff(
         args.push(".".to_string());
         for prefix in managed_prefixes {
             args.push(format!(":(exclude){prefix}"));
+        }
+        for path in rename_exclusions {
+            args.push(format!(":(exclude,literal){path}"));
         }
         for glob in SENSITIVE_TRACKED_GLOBS {
             args.push(format!(":(glob,icase,exclude){glob}"));
@@ -1491,13 +1604,20 @@ fn collect_git_diff(
             MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
         };
     let root_canonical_for_exclusions = canonical_project_root(project_root)?;
+    let configured_key_rel =
+        configured_key_relative_prefix(config, project_root, &root_canonical_for_exclusions);
     let mut tracked_exclusions = managed_prefixes.clone();
-    if let Some(key_rel) =
-        configured_key_relative_prefix(config, project_root, &root_canonical_for_exclusions)
-    {
-        tracked_exclusions.push(key_rel);
+    if let Some(ref key_rel) = configured_key_rel {
+        tracked_exclusions.push(key_rel.clone());
     }
-    let tracked_raw = collect_tracked_diff(project_root, state, &tracked_exclusions)?;
+    let rename_exclusions = collect_rename_exclusions(
+        project_root,
+        state,
+        &managed_prefixes,
+        configured_key_rel.as_deref(),
+    )?;
+    let tracked_raw =
+        collect_tracked_diff(project_root, state, &tracked_exclusions, &rename_exclusions)?;
     let (tracked, tracked_truncated, tracked_total) =
         truncate_with_stats(&tracked_raw, tracked_budget);
     if tracked_truncated {
@@ -1984,12 +2104,16 @@ Respond ONLY with a single valid JSON object matching this exact schema:\n\
     (system_prompt.to_string(), user)
 }
 
+pub fn env_endpoint_override() -> Option<String> {
+    std::env::var("VERIGUARD_AUDITOR_ENDPOINT")
+        .ok()
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty())
+}
+
 fn resolve_endpoint_override(config: &Config) -> Option<String> {
-    if let Ok(env_url) = std::env::var("VERIGUARD_AUDITOR_ENDPOINT") {
-        let trimmed = env_url.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    if let Some(env_url) = env_endpoint_override() {
+        return Some(env_url);
     }
     config
         .cross_auditor

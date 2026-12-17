@@ -253,9 +253,10 @@ detect_benchmark_gaming = true
 # explicitly enabled below. Configured api_key_file and secret-like paths
 # (.env* incl. .envrc, credentials*, secret*, id_rsa*, *.key/*.pem, and secrets/,
 # .ssh/, .aws/, .gnupg/, .kube/ directories) are excluded from tracked, staged, and
-# untracked input; symlinks are never followed and the configured contract file is
-# read with project-root confinement + sensitive-path exclusion (unsafe traversal
-# fails closed). Disabled means no outbound request.
+# untracked input; rename/copy groups with either endpoint excluded are dropped
+# whole. Symlinks are never followed; the configured contract file is canonicalized
+# under the project root and re-checked against sensitive/managed/key exclusions
+# (unsafe traversal fails closed). Disabled means no outbound request.
 # Provider/network/timeout/key/verdict failures are a non-blocking WARN (exit 0);
 # local git/metadata failures remain fail-closed (exit 2).
 enabled = false

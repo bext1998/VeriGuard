@@ -435,6 +435,11 @@ fn spawn_stoppable_verdict_judge(
         loop {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    // Accepted sockets can inherit non-blocking mode on Windows;
+                    // force blocking so we consume the full request before
+                    // replying/closing (otherwise unread body bytes can trigger a
+                    // harmless-at-protocol-level but test-fatal WSAECONNABORTED 10053).
+                    let _ = stream.set_nonblocking(false);
                     let call_idx = hits_server.fetch_add(1, Ordering::SeqCst);
                     let verdict = verdicts
                         .get(call_idx)
@@ -477,6 +482,15 @@ fn spawn_stoppable_verdict_judge(
                                             break;
                                         }
                                     }
+                                }
+                                Err(err)
+                                    if matches!(
+                                        err.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::Interrupted
+                                    ) =>
+                                {
+                                    thread::sleep(Duration::from_millis(5));
                                 }
                                 Err(_) => break,
                             }
@@ -3815,6 +3829,122 @@ fn auditor_skips_plain_qa_and_triggers_only_after_code_or_command_work() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     let _ = server.join();
+}
+
+#[test]
+fn audit_intent_renamed_sensitive_file_is_excluded_from_diff() {
+    let ws = TestWorkspace::new("audit_rename_sensitive");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.write_file(".env", "RENAMED_ENV_SECRET_44\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.run_git(&["mv", ".env", "settings.backup"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    write_scope_config(&ws, &endpoint, true, false, false);
+    let pre = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(request.contains("lr = 1e-6"));
+    assert!(
+        !request.contains("RENAMED_ENV_SECRET_44"),
+        "sensitive content leaked through a rename"
+    );
+    assert!(
+        !request.contains("settings.backup"),
+        "renamed sensitive path must be excluded as a whole group"
+    );
+}
+
+fn create_directory_link(link: &Path, target: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("run mklink /J");
+        assert!(
+            status.success(),
+            "mklink /J failed for {link:?} -> {target:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_intent_contract_parent_link_cannot_bypass_sensitive_exclusion() {
+    let ws = TestWorkspace::new("audit_contract_parent_link");
+    ws.init_git_repo();
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n- Keep lr=3e-4\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+    ws.write_file("secrets/contract.md", "PARENT_LINK_CONTRACT_SECRET_44\n");
+    create_directory_link(
+        &ws.project_dir.join("docs"),
+        &ws.project_dir.join("secrets"),
+    );
+
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"docs/contract.md\"\nprovider = \"openai_compatible\"\nmodel = \"mock-judge\"\nendpoint_override = \"{endpoint}\"\ntimeout_secs = 5\n"
+        ),
+    );
+    let pre = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(
+        !request.contains("PARENT_LINK_CONTRACT_SECRET_44"),
+        "contract read through a sensitive parent link leaked content"
+    );
+    assert!(
+        request.contains("sensitive-path"),
+        "audit input notice should explain the resolved sensitive contract exclusion"
+    );
 }
 
 // ============================================================================
