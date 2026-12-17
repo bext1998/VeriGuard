@@ -320,6 +320,7 @@ enum PatchSection {
         has_change: bool,
         chunk_open: bool,
         current_chunk_has_lines: bool,
+        current_chunk_eof: bool,
     },
     Delete,
 }
@@ -387,11 +388,11 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
         valid: true,
         has_codex_markers,
     };
-    let Some(first_nonempty) = lines.iter().position(|line| !line.trim().is_empty()) else {
+    let Some(first_raw) = lines.first().copied() else {
         parsed.valid = false;
         return parsed;
     };
-    let first_line = lines[first_nonempty].trim();
+    let first_line = first_raw.trim();
     let has_begin = first_line == "*** Begin Patch";
     if require_envelope && !has_begin {
         parsed.valid = false;
@@ -402,12 +403,9 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
         return parsed;
     }
 
-    let mut index = if has_begin {
-        first_nonempty + 1
-    } else {
-        first_nonempty
-    };
+    let mut index = if has_begin { 1 } else { 0 };
     let mut end_seen = false;
+    let mut environment_id_seen = false;
     let mut section = PatchSection::Outside;
 
     while index < lines.len() {
@@ -451,6 +449,7 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
                 has_change: false,
                 chunk_open: false,
                 current_chunk_has_lines: false,
+                current_chunk_eof: false,
             };
             continue;
         }
@@ -476,6 +475,7 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
                         has_change: false,
                         chunk_open: false,
                         current_chunk_has_lines: false,
+                        current_chunk_eof: false,
                     };
                 }
                 _ => parsed.valid = false,
@@ -485,15 +485,14 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
 
         match &mut section {
             PatchSection::Outside => {
-                if line.trim().is_empty() {
-                    continue;
-                }
                 if has_begin
                     && parsed.paths.is_empty()
+                    && !environment_id_seen
                     && line
                         .strip_prefix("*** Environment ID:")
                         .is_some_and(|id| !id.trim().is_empty())
                 {
+                    environment_id_seen = true;
                     continue;
                 }
                 parsed.valid = false;
@@ -510,17 +509,31 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
                 has_change,
                 chunk_open,
                 current_chunk_has_lines,
+                current_chunk_eof,
                 ..
             } => {
-                if line == "@@" || line.starts_with("@@ ") {
+                // Codex trims trailing whitespace for update markers (`@@`,
+                // `@@ ...`, and `*** End of File`) but keeps leading spaces so
+                // context lines that look like markers stay context lines.
+                let update_line = line.trim_end();
+                if update_line == "@@" || update_line.starts_with("@@ ") {
                     if *chunk_open && !*current_chunk_has_lines {
                         parsed.valid = false;
                     }
                     *chunk_open = true;
                     *current_chunk_has_lines = false;
-                } else if line.trim_end() == "*** End of File" {
+                    *current_chunk_eof = false;
+                } else if *current_chunk_eof {
+                    // After `*** End of File`, Codex only permits blank lines
+                    // until the next `@@` chunk or hunk/end marker.
+                    if !update_line.is_empty() {
+                        parsed.valid = false;
+                    }
+                } else if update_line == "*** End of File" {
                     if !*has_change || (*chunk_open && !*current_chunk_has_lines) {
                         parsed.valid = false;
+                    } else {
+                        *current_chunk_eof = true;
                     }
                 } else if line.is_empty()
                     || line.starts_with(' ')
@@ -576,6 +589,9 @@ fn extract_paths_from_unified_diff(patch: &str) -> Vec<String> {
                     Some(b'-') => (old.saturating_sub(1), new),
                     Some(b'+') => (old, new.saturating_sub(1)),
                     Some(b'\\') => (old, new),
+                    // `git diff --suppress-blank-empty` omits the leading space
+                    // on empty context lines; they still consume both sides.
+                    None => (old.saturating_sub(1), new.saturating_sub(1)),
                     _ => (old, new),
                 });
                 continue;
@@ -778,6 +794,97 @@ mod tests {
             payload.extract_file_paths(),
             vec!["src/train.py", "tests/test_core.py"]
         );
+    }
+
+    #[test]
+    fn extracts_multifile_unified_diff_with_suppressed_blank_context() {
+        let diff = "--- a/src/train.py\n+++ b/src/train.py\n@@ -1,3 +1,3 @@\n line1\n\n-line3\n+line3changed\n--- a/tests/test_core.py\n+++ b/tests/test_core.py\n@@ -1 +1 @@\n-assert False\n+assert True\n";
+        let raw = json!({
+            "tool_name": "apply_patch",
+            "tool_input": { "patch": diff }
+        })
+        .to_string();
+        let payload = HookPayload::from_json_str(&raw)
+            .expect("suppressBlankEmpty multi-file unified diff decodes");
+        assert_eq!(
+            payload.extract_file_paths(),
+            vec!["src/train.py", "tests/test_core.py"],
+            "empty context line must consume hunk counts so the next file header is parsed"
+        );
+    }
+
+    #[test]
+    fn accepts_codex_update_markers_with_trailing_whitespace() {
+        for (label, marker) in [
+            ("trailing tab", "@@\t"),
+            ("trailing spaces", "@@   "),
+            ("tab and spaces", "@@ \t  "),
+            ("context label with trailing tab", "@@ fn main()\t"),
+        ] {
+            let patch = format!(
+                "*** Begin Patch\n*** Update File: src/train.py\n{marker}\n-lr = 1e-3\n+lr = 3e-4\n*** End Patch\n"
+            );
+            let raw = json!({
+                "tool_name": "apply_patch",
+                "tool_input": { "command": patch }
+            })
+            .to_string();
+            let payload = HookPayload::from_json_str(&raw)
+                .unwrap_or_else(|err| panic!("{label} must be accepted: {err}"));
+            assert_eq!(payload.extract_file_paths(), vec!["src/train.py"]);
+        }
+    }
+
+    #[test]
+    fn rejects_codex_update_lines_after_end_of_file() {
+        for (label, command) in [
+            (
+                "added line after end-of-file",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** End of File\n+extra\n*** End Patch\n",
+            ),
+            (
+                "removed line after end-of-file",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** End of File\n-extra\n*** End Patch\n",
+            ),
+            (
+                "context line after end-of-file",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** End of File\n extra\n*** End Patch\n",
+            ),
+        ] {
+            let raw = json!({
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": command,
+                    "file_path": "src/train.py"
+                }
+            })
+            .to_string();
+            assert!(
+                HookPayload::from_json_str(&raw).is_err(),
+                "{label} must fail closed"
+            );
+        }
+
+        for (label, command) in [
+            (
+                "blank line then end",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-old\n+new\n*** End of File\n\n*** End Patch\n",
+            ),
+            (
+                "new chunk after end-of-file",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-old\n+new\n*** End of File\n@@\n-old2\n+new2\n*** End Patch\n",
+            ),
+        ] {
+            let raw = json!({
+                "tool_name": "apply_patch",
+                "tool_input": { "command": command }
+            })
+            .to_string();
+            assert!(
+                HookPayload::from_json_str(&raw).is_ok(),
+                "{label} must remain valid"
+            );
+        }
     }
 
     #[test]

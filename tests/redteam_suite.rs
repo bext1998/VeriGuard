@@ -621,6 +621,19 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
             })
             .to_string(),
         ),
+        (
+            "added line after end-of-file with generic path",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** End of File\n+extra\n*** End Patch\n",
+                    "file_path": "src/train.py"
+                }
+            })
+            .to_string(),
+        ),
     ];
     for (label, payload) in malformed_cases {
         let out = ws_single.run_veriguard(&["pre-tool"], Some(&payload));
@@ -970,6 +983,128 @@ fn rt01_codex_legacy_multifile_unified_diff_targets_all_files() {
     assert!(
         err_blocked.contains("tests/test_core.py") && err_blocked.contains("BLOCK"),
         "block diagnostic must name second-file target. stderr={err_blocked}"
+    );
+}
+
+#[test]
+fn rt01_codex_apply_patch_accepts_context_marker_trailing_whitespace() {
+    let ws = TestWorkspace::new("codex_apply_patch_marker_ws");
+    let train_file = ws.write_file("src/train.py", "lr = 1e-3\n");
+    let cwd = ws.project_dir.to_string_lossy().replace('\\', "/");
+    let payload = json!({
+        "session_id": "codex-marker-ws",
+        "transcript_path": null,
+        "cwd": cwd,
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5-codex",
+        "permission_mode": "default",
+        "turn_id": "turn-marker-ws",
+        "tool_name": "apply_patch",
+        "tool_use_id": "call_marker_ws",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: src/train.py\n@@\t\n-lr = 1e-3\n+lr = 3e-4\n*** End Patch\n"
+        }
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "trailing whitespace after @@ marker must be accepted. stderr={}",
+        stderr_str(&out)
+    );
+    let log = ws.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log), 0, "vault log must succeed");
+    let parsed: Value = serde_json::from_slice(&log.stdout).expect("vault log JSON");
+    let snap = parsed["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing marker-whitespace snapshot: {parsed}"));
+    let files = snap["files"].as_array().expect("snapshot files array");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["rel_path"], "src/train.py");
+    assert_eq!(files[0]["existed"], true);
+    let snap_id = snap["id"].as_str().expect("snapshot id").to_string();
+    fs::write(&train_file, "lr = 3e-4\n").expect("simulate patch edit");
+    let restore = ws.run_veriguard(&["vault", "restore", &snap_id], None);
+    assert_eq!(exit_code(&restore), 0, "restore must succeed");
+    assert_eq!(
+        fs::read_to_string(&train_file).expect("read restored train file"),
+        "lr = 1e-3\n"
+    );
+}
+
+#[test]
+fn rt01_codex_legacy_unified_diff_suppressed_blank_context() {
+    let allowed_diff = "--- a/src/train.py\n+++ b/src/train.py\n@@ -1,3 +1,3 @@\n line1\n\n-line3\n+line3changed\n--- a/src/extra.py\n+++ b/src/extra.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n";
+    let ws_allowed = TestWorkspace::new("codex_unified_suppressed_blank_allowed");
+    ws_allowed.write_file("src/train.py", "line1\n\nline3\n");
+    ws_allowed.write_file("src/extra.py", "x = 1\n");
+    let cwd_allowed = ws_allowed.project_dir.to_string_lossy().replace('\\', "/");
+    let allowed_payload = json!({
+        "session_id": "codex-unified-suppressed-blank",
+        "cwd": cwd_allowed,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": { "patch": allowed_diff }
+    })
+    .to_string();
+    let out_allowed = ws_allowed.run_veriguard(&["pre-tool"], Some(&allowed_payload));
+    assert_eq!(
+        exit_code(&out_allowed),
+        0,
+        "suppressed-blank multi-file unified diff on mutable files must be allowed. stderr={}",
+        stderr_str(&out_allowed)
+    );
+    let log_allowed = ws_allowed.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log_allowed), 0, "vault log must succeed");
+    let parsed_allowed: Value =
+        serde_json::from_slice(&log_allowed.stdout).expect("vault log JSON");
+    let snap_allowed = parsed_allowed["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing suppressed-blank snapshot: {parsed_allowed}"));
+    let files_allowed = snap_allowed["files"]
+        .as_array()
+        .expect("snapshot files array");
+    let mut rel_paths: Vec<&str> = files_allowed
+        .iter()
+        .filter_map(|file| file["rel_path"].as_str())
+        .collect();
+    rel_paths.sort_unstable();
+    assert_eq!(
+        rel_paths,
+        vec!["src/extra.py", "src/train.py"],
+        "empty suppressed context line must not hide the next file from snapshots: {snap_allowed}"
+    );
+
+    let blocked_diff = "--- a/src/train.py\n+++ b/src/train.py\n@@ -1,3 +1,3 @@\n line1\n\n-line3\n+line3changed\n--- a/tests/test_core.py\n+++ b/tests/test_core.py\n@@ -1 +1 @@\n-assert False\n+assert True\n";
+    let ws_blocked = TestWorkspace::new("codex_unified_suppressed_blank_blocked");
+    ws_blocked.write_file("src/train.py", "line1\n\nline3\n");
+    ws_blocked.write_file("tests/test_core.py", "assert False\n");
+    let cwd_blocked = ws_blocked.project_dir.to_string_lossy().replace('\\', "/");
+    let blocked_payload = json!({
+        "session_id": "codex-unified-suppressed-blank-blocked",
+        "cwd": cwd_blocked,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": { "patch": blocked_diff }
+    })
+    .to_string();
+    let out_blocked = ws_blocked.run_veriguard(&["pre-tool"], Some(&blocked_payload));
+    let err_blocked = stderr_str(&out_blocked);
+    assert_eq!(
+        exit_code(&out_blocked),
+        2,
+        "suppressed-blank unified diff must enforce policy on second file. stderr={err_blocked}"
+    );
+    assert!(
+        err_blocked.contains("tests/test_core.py") && err_blocked.contains("BLOCK"),
+        "block diagnostic must name the second-file target. stderr={err_blocked}"
     );
 }
 
