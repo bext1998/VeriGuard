@@ -76,7 +76,9 @@ The JSON contains `name`, `version`, `exit_codes`, `notes`, and `commands[]` wit
 
 Hook subcommands (`session-init`, `pre-tool`, `post-ml-lint`, `post-tool`,
 `audit-intent`) read one Hook JSON object from stdin and are normally invoked by the
-agent host, not by hand. `veriguard audit-intent --close-only` closes session liveness
+agent host, not by hand. They are inert in projects without a `veriguard.toml`;
+global protection must be enabled explicitly with `--global-protection` or
+`VERIGUARD_GLOBAL_PROTECTION=1` (DSH `requireProjectConfig: false`). `veriguard audit-intent --close-only` closes session liveness
 without running the judge while preserving pending-audit state; add `--clear-pending`
 when intent auditing is disabled entirely. `veriguard post-tool --skip-lint` skips only
 the ML linter while still finalizing single-shot grants and the baseline.

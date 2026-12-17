@@ -19,7 +19,13 @@ VeriGuard enforces four layered defense modules across the agent lifecycle:
 
 Codex CLI reports file edits as `tool_name: "apply_patch"` with the patch body in `tool_input.command` ([Codex Hooks](https://developers.openai.com/codex/hooks/)). VeriGuard treats that field as patch text (never as Bash), parses only genuine `***` file headers (never patch-body context/add/remove lines), accepts Codex's heredoc-wrapped and empty-`Add File` patches, resolves relative paths against the event `cwd`, and uses all targets (including every file in legacy multi-file unified diffs) for policy checks, pre-edit snapshots, ML lint, and grant finalization. It fails closed when the patch body itself is missing, malformed, or target-less, even if the event also carries generic path fields. Regression fixtures live in `tests/fixtures/codex/`.
 
-Host hook timeouts are enforced by the host and are **not** a safety boundary: on Claude Code, Codex CLI and Antigravity a hook the host kills for exceeding its timeout does not block anything. The shipped manifests therefore give `Stop` a **630 s** timeout (the 600 s maximum `[cross_auditor] timeout_secs`, plus 30 s of headroom) so the configured judge timeout is the only effective bound, and keep `session-init`/`pre-tool`/`post-tool` at 15 s for latency. See SPEC.md §10.
+### Project activation and global protection
+
+Hook commands are **inert by default when no project config is found**. A project is active when `veriguard.toml` is discovered from the event/session working directory (upward), workspace paths, or `CLAUDE_PROJECT_DIR`, or when an explicit `--config <path>` is supplied. This rule is the same for Claude Code, Codex CLI, Antigravity, and DeepSeek Harness: never-configured projects do not receive the Rust defaults, do not block, and do not write vault state. Existing projects with `veriguard.toml` keep their previous behavior unchanged.
+
+To opt into **global protection** for projects without `veriguard.toml`, pass `--global-protection` to the hook command (or use the `--global` alias) or set `VERIGUARD_GLOBAL_PROTECTION=1` (`true`/`yes`/`on` are accepted) in the host environment; VeriGuard then applies its built-in defaults in each session. In DSH, `requireProjectConfig: false` is the explicit global-protection option and passes `--global-protection` to the binary when no project config exists; the environment variable is honored there too. `--project-root` only selects the project root and does not implicitly activate an unconfigured project.
+
+A corrupt/unreadable `veriguard.toml`, or an explicit `--config` path that is unexpectedly missing, still **fails closed** (exit `2`, or the Antigravity deny JSON protocol). Existing installations that relied on Claude Code/Codex applying defaults without a project config must opt into global protection explicitly. on Claude Code, Codex CLI and Antigravity a hook the host kills for exceeding its timeout does not block anything. The shipped manifests therefore give `Stop` a **630 s** timeout (the 600 s maximum `[cross_auditor] timeout_secs`, plus 30 s of headroom) so the configured judge timeout is the only effective bound, and keep `session-init`/`pre-tool`/`post-tool` at 15 s for latency. See SPEC.md §10.
 
 ### Exit Code Contract
 
@@ -216,7 +222,7 @@ grant before deleting anything, runs under a per-project vault lock, and only th
 collects unreferenced CAS objects older than one hour. `vault restore` uses the same
 lock and atomic file publication.
 
-You can also pass global flags `--config <path>` and `--project-root <path>` to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
+You can also pass global flags `--config <path>`, `--project-root <path>`, and `--global-protection` (hook activation only) to any subcommand. `--format antigravity` is hook-only: it applies to `session-init` / `pre-tool` / `post-ml-lint` / `post-tool` / `audit-intent` (which then always exit `0` and signal decisions via stdout JSON), while commands such as `vault log`, `ui`, `scan`, `status`, or `approve` keep their normal output and `0`/`2` exit codes (and warn if the flag is present).
 
 ---
 

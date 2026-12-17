@@ -37,6 +37,10 @@ AGENT NOTES:
     audit-intent) read one Hook JSON object from stdin.
   * --format antigravity only applies to those hook subcommands; human/CLI
     subcommands ignore it and print a warning.
+  * Hook commands are inert unless a project veriguard.toml is found, an
+    explicit --config is supplied, or global protection is explicitly enabled
+    with --global-protection or VERIGUARD_GLOBAL_PROTECTION=1. A corrupt or
+    unexpected missing explicit config still fails closed (exit 2).
   * On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line
     in stderr. If present, give that id to a human (never self-approve). If the
     message says the path is sealed (完全封死) and has no approve line, there is
@@ -66,8 +70,30 @@ struct Cli {
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Default)]
     format: OutputFormat,
 
+    /// Apply VeriGuard defaults in projects without veriguard.toml (explicit global protection; hook commands)
+    #[arg(long, global = true, alias = "global")]
+    global_protection: bool,
+
     #[command(subcommand)]
     command: Commands,
+}
+
+/// Truthy environment flag parser (used for the explicit global-protection opt-in).
+fn env_flag_enabled(name: &str) -> bool {
+    let raw = match std::env::var(name) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let value = raw.trim().to_ascii_lowercase();
+    matches!(value.as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn global_protection_enabled(cli: &Cli) -> bool {
+    cli.global_protection || env_flag_enabled("VERIGUARD_GLOBAL_PROTECTION")
+}
+
+fn project_config_exists(project_root: &std::path::Path) -> bool {
+    project_root.join("veriguard.toml").exists()
 }
 
 #[derive(Debug, Subcommand)]
@@ -551,7 +577,7 @@ fn help_schema() -> Value {
             "3": "grants request/grants wait pending human approval"
         },
         "notes": [
-            "Hook subcommands read one Hook JSON object from stdin.",
+            "Hook subcommands read one Hook JSON object from stdin and are inert unless a project veriguard.toml is discovered (or an explicit --config is supplied); enable global protection explicitly with --global-protection or VERIGUARD_GLOBAL_PROTECTION=1. Corrupt or unexpectedly missing explicit configs still fail closed.",
             "--format antigravity only changes hook subcommands; other commands ignore it with a warning.",
             "On a block, look for a `veriguard approve <16-hex-id> --reason \"...\"` line; if present give that id to a human (never self-approve). A sealed path (完全封死) has no approve line and no request id: ask the user to change veriguard.toml. delegated/audit tiers do not block.",
             "`approve` and `grants revoke` require an interactive TTY or a valid --approve-token/VERIGUARD_APPROVE_TOKEN; bash_guard blocks shell execution of both. The token file is a mandatory-floor secret; its path is not exposed by status (status reports approve_token_configured only) and it is never included in block stderr. Same-user local file tokens are a boundary, not a strong isolation boundary; use a TTY or the in-memory Web UI token for strong isolation.",
@@ -586,7 +612,11 @@ fn help_schema() -> Value {
 
 fn discover_antigravity_root(cli: &Cli, payload: &HookPayload) -> Option<PathBuf> {
     if let Some(ref p) = cli.project_root {
-        return Some(p.clone());
+        return if project_config_exists(p) {
+            Some(p.clone())
+        } else {
+            None
+        };
     }
     if let Some(ref cwd) = payload.cwd {
         let trimmed = cwd.trim();
@@ -612,6 +642,27 @@ fn discover_antigravity_root(cli: &Cli, payload: &HookPayload) -> Option<PathBuf
     None
 }
 
+/// Pick the project root for an explicitly activated Antigravity hook when no
+/// `veriguard.toml` was discovered (global protection or explicit --config).
+fn antigravity_default_root(cli: &Cli, payload: &HookPayload) -> PathBuf {
+    if let Some(ref p) = cli.project_root {
+        return p.clone();
+    }
+    if let Some(ref cwd) = payload.cwd {
+        let trimmed = cwd.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    for ws in &payload.workspace_paths {
+        let trimmed = ws.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn run_antigravity(cli: Cli) -> i32 {
     let payload = match HookPayload::from_reader(std::io::stdin().lock()) {
         Ok(p) => p,
@@ -625,11 +676,12 @@ fn run_antigravity(cli: Cli) -> i32 {
         }
     };
 
-    // Global Antigravity plugin stays inert in workspaces without `veriguard.toml`
-    // unless `--config` or `--project-root` was explicitly provided.
+    // Shared project-activation rule: hooks are inert without a project config
+    // unless an explicit --config or global protection was supplied.
+    let global_protection = global_protection_enabled(&cli);
     let project_root = match discover_antigravity_root(&cli, &payload) {
         Some(root) => root,
-        None if cli.config.is_none() => {
+        None if cli.config.is_none() && !global_protection => {
             emit_antigravity_decision(
                 &cli.command,
                 &HookDecision::Allow,
@@ -637,10 +689,16 @@ fn run_antigravity(cli: Cli) -> i32 {
             );
             return 0;
         }
-        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        None => antigravity_default_root(&cli, &payload),
     };
 
-    let config = match Config::load(cli.config.as_deref(), &project_root) {
+    let config_path = project_root.join("veriguard.toml");
+    let loaded_config = if cli.config.is_none() && config_path.exists() {
+        Config::load(Some(&config_path), &project_root)
+    } else {
+        Config::load(cli.config.as_deref(), &project_root)
+    };
+    let config = match loaded_config {
         Ok(c) => c,
         Err(err) => {
             emit_antigravity_error(
@@ -1038,8 +1096,9 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         }
     });
 
-    let project_root = match explicit_project_root {
-        Some(p) => p,
+    let global_protection = global_protection_enabled(&cli);
+    let discovered_root = match &explicit_project_root {
+        Some(p) => p.clone(),
         None => {
             let claude_dir = std::env::var_os("CLAUDE_PROJECT_DIR")
                 .filter(|v| !v.is_empty())
@@ -1050,8 +1109,30 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             )
         }
     };
+    let project_root = if explicit_project_root.is_none()
+        && global_protection
+        && !project_config_exists(&discovered_root)
+    {
+        event_cwd.clone().unwrap_or_else(|| cwd.clone())
+    } else {
+        discovered_root
+    };
 
-    let config = Config::load(cli.config.as_deref(), &project_root)?;
+    let config_path = project_root.join("veriguard.toml");
+    let has_project_config = config_path.exists();
+    if is_hook_command(&cli.command)
+        && cli.config.is_none()
+        && !has_project_config
+        && !global_protection
+        && !matches!(&hook_payload, Some(Err(_)))
+    {
+        return Ok(HookDecision::Allow);
+    }
+    let config = if cli.config.is_none() && has_project_config {
+        Config::load(Some(&config_path), &project_root)?
+    } else {
+        Config::load(cli.config.as_deref(), &project_root)?
+    };
     FAIL_CLOSED.store(config.general.fail_closed, Ordering::SeqCst);
 
     match cli.command {

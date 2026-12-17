@@ -285,6 +285,16 @@ Fail-closed principle: when a construct cannot be proven safe, it is blocked (lo
 
 ## 10. Hooks Wiring
 
+### 10.0 Project activation and explicit global protection
+
+All adapters share one activation contract:
+
+- **Enabled project**: a `veriguard.toml` is discovered upward from the hook event/session working directory (including Antigravity `cwd`/`workspace_paths` and Claude's `CLAUDE_PROJECT_DIR`), or an explicit `--config <path>` is supplied. Existing projects with a config keep their existing behavior.
+- **Never configured (no config discovered)**: hook commands are inert — they return allow (exit `0`; Antigravity emits its allow JSON), create no vault/snapshot/activity state, run no linter/judge, and write no audit event. `--project-root` selects the root but does not by itself activate an unconfigured project.
+- **Explicit global protection**: `--global-protection` (alias `--global`) or `VERIGUARD_GLOBAL_PROTECTION` set to `1`/`true`/`yes`/`on` applies the built-in Rust defaults to projects without `veriguard.toml`. DSH's `requireProjectConfig: false` is the same explicit option and the bridge passes `--global-protection` to the binary when no config exists; the environment variable is also honored by DSH and uses `--global-protection`.
+- **Abnormal config fails closed**: a present but corrupt/unreadable `veriguard.toml`, or an explicit `--config` path that is missing, returns fail-closed error (exit `2` in the default protocol; deny/error JSON in Antigravity), preserving the protection of already-configured projects.
+- **Compatibility**: existing installs with `veriguard.toml` are unchanged. Previously Claude Code/Codex applied default policy in unconfigured projects while Antigravity/DSH were inert; all hosts now follow the inert-by-default rule, so global protection must be requested explicitly.
+
 - **Claude Code** (`plugins/veriguard/hooks/hooks.json`): `SessionStart` → `session-init`; `PreToolUse` (`Edit|Write|MultiEdit|NotebookEdit|Bash`) → `pre-tool`; `PostToolUse` (same matchers incl. `Bash`) → `post-tool`; `Stop` → `audit-intent`.
 - **Codex CLI** (`codex-hooks.json`): same shape with Codex tool matchers (`Bash|shell|shell_command|exec_command|apply_patch|edit_file|write_file|Edit|Write|MultiEdit`).
   - **Codex `apply_patch` wire format** ([Codex Hooks](https://developers.openai.com/codex/hooks/)): Codex reports file edits as `tool_name: "apply_patch"` and carries the raw patch body in `tool_input.command` (never as a shell command). VeriGuard parses only genuine column-0 `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** Move to:` headers in valid section positions (context/add/remove body lines are never targets), accepts Codex's lenient heredoc wrappers (`<<EOF`/`<<'EOF'`/`<<"EOF"`) and empty `Add File` hunks, and rejects any empty update chunk. Relative patch paths resolve against the event `cwd` (falling back to the project root), and the resulting targets drive policy checks, pre-edit snapshots, ML lint, and grant finalization; legacy `patch`/`diff`/`patch_text`/`input`/raw-string payloads remain accepted, with multi-file unified diffs parsed hunk-count-aware across every standard `---`/`+++` file header. An `apply_patch` event whose patch body (not merely generic path fields such as `file_path`) is missing, non-string, empty, malformed, or target-less is a protocol error (fail-closed exit `2` under `[general].fail_closed = true`), never an allow. Project config discovery always follows the event `cwd` when present, even if the payload fails validation.
@@ -298,7 +308,7 @@ Fail-closed principle: when a construct cannot be proven safe, it is blocked (lo
 
 ## 11. CLI & Web API Reference
 
-Subcommands (all accept global `--config`, `--project-root`, `--format`). `--format antigravity` only changes hook I/O and applies to `session-init`, `pre-tool`, `post-ml-lint`, `post-tool`, and `audit-intent`; those hook invocations always exit `0` and signal blocks through stdout JSON. Any other subcommand runs with its normal human/CLI output and exit codes (`0`/`2`), and prints a warning to stderr when the flag is present.
+Subcommands (all accept global `--config`, `--project-root`, `--format`, and the hook-activation flag `--global-protection`). `--format antigravity` only changes hook I/O and applies to `session-init`, `pre-tool`, `post-ml-lint`, `post-tool`, and `audit-intent`; those hook invocations always exit `0` and signal blocks through stdout JSON. Hook activation/global-protection rules are in §10.0. Any other subcommand runs with its normal human/CLI output and exit codes (`0`/`2`), and prints a warning to stderr when the flag is present.
 
 Agent-facing contract: `veriguard --help` documents the exit-code contract and agent notes; `veriguard help --json` is the machine-readable schema. The canonical playbook is `docs/agent-playbook.md`, mirrored to `plugins/veriguard/skills/veriguard/SKILL.md`; `tests/agent_docs.rs` keeps the skill, playbook, schema, and `--help` text in sync. The CLI name is `veriguard` (there is no `vg` alias).
 

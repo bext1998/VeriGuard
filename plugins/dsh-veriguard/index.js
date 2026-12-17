@@ -20,6 +20,7 @@ import {
   effectiveAuditTimeout,
   extractPowerShellWriteTargets,
   findProjectRoot,
+  globalProtectionEnabled,
   isLikelyMutatingTool,
   lastTexts,
   parseDecision,
@@ -169,10 +170,19 @@ export function apply(ctx, rawConfig) {
    * @returns {Promise<object>} runner result.
    */
   function runHook(command, payload, project, timeoutMs, signal, extraArgs = []) {
+    const configExists = existsSync(project.configFile)
+    const globalProtection = !configExists
+      && (config.requireProjectConfig === false || globalProtectionEnabled())
     return runVeriguard({
       subprocess: ctx.subprocess,
       binary: config.binary,
-      args: veriguardArgs(project.root, command, extraArgs, existsSync(project.configFile) ? project.configFile : undefined),
+      args: veriguardArgs(
+        project.root,
+        command,
+        extraArgs,
+        configExists ? project.configFile : undefined,
+        globalProtection,
+      ),
       cwd: project.root,
       stdin: JSON.stringify(payload),
       timeoutMs,
@@ -693,7 +703,9 @@ export function apply(ctx, rawConfig) {
       let reason
       const healthy = version !== undefined && vaultWorked
       if (!configExists) {
-        reason = `no ${config.projectConfigFile} at this root; using VeriGuard defaults because requireProjectConfig is false`
+        reason = config.requireProjectConfig === false
+          ? `no ${config.projectConfigFile} at this root; using VeriGuard defaults because requireProjectConfig is false`
+          : `no ${config.projectConfigFile} at this root; using VeriGuard defaults because VERIGUARD_GLOBAL_PROTECTION is enabled`
       }
       if (version === undefined) {
         reason = `the VeriGuard binary could not be run: ${runErrorText(versionRun)}`

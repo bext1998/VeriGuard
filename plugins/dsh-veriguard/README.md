@@ -11,9 +11,9 @@
 
 ## Scope
 
-By default the plugin only runs for a session whose working directory has a `veriguard.toml` in its ancestor chain. That keeps a profile-wide installation harmless for unrelated projects.
+By default the plugin only runs for a session whose working directory has a `veriguard.toml` in its ancestor chain (or a pinned `projectRoot` that contains the config). That keeps a profile-wide installation harmless for unrelated projects and matches the inert-by-default rule of the Claude Code, Codex CLI, and Antigravity hooks. Corrupt/unreadable project configs still fail closed.
 
-Two settings broaden that scope to every session in the profile: a non-empty `projectRoot`, or `requireProjectConfig: false`. With either one and `failClosed: true`, an unavailable or broken binary blocks every mutating tool call in every session, and the policy prompt appears everywhere. Keep the defaults unless you intend profile-wide enforcement.
+For explicit **global protection** of every session in the profile, set `requireProjectConfig: false` (the bridge passes `--global-protection` to the binary when no config exists) or set `VERIGUARD_GLOBAL_PROTECTION=1` in the environment; VeriGuard defaults then apply everywhere. With global protection and `failClosed: true`, an unavailable or broken binary blocks every mutating tool call and the policy prompt appears everywhere. A pinned `projectRoot` without a config remains inactive unless `requireProjectConfig: false` or `VERIGUARD_GLOBAL_PROTECTION` is set. Keep the defaults unless you intend profile-wide enforcement.
 
 ## What it enforces
 
@@ -48,8 +48,8 @@ The Loader row accepts these fields. Every field is optional; the defaults below
 | --- | --- | --- |
 | `enabled` | `true` | Master switch. When false, the plugin registers its status tool but performs no checks. |
 | `binary` | `"veriguard"` | Executable name or absolute path. |
-| `projectRoot` | `""` | Absolute project root to pin. Empty discovers `veriguard.toml` upward. A non-empty value applies enforcement to every session. |
-| `requireProjectConfig` | `true` | When true, no `veriguard.toml` means no enforcement. False applies VeriGuard defaults to every session. |
+| `projectRoot` | `""` | Absolute project root to pin. Empty discovers `veriguard.toml` upward. A non-empty value pins the root for every session (it activates only when the config exists unless global protection is enabled). |
+| `requireProjectConfig` | `true` | When true, no `veriguard.toml` means no enforcement (unless `VERIGUARD_GLOBAL_PROTECTION` is set). False is explicit global protection: the bridge passes `--global-protection` and VeriGuard defaults apply to every session. |
 | `projectConfigFile` | `"veriguard.toml"` | Config file name to discover. |
 | `failClosed` | `true` | Block mutating tool calls when VeriGuard cannot run, or when the auditor cannot verify completion. |
 | `sessionInit` | `true` | Run `session-init` for new and resumed root agents. |

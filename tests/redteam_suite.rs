@@ -4964,6 +4964,214 @@ allow_agent_self_grant = true
 }
 
 // ============================================================================
+// #42: unified hook activation rules and explicit global protection
+// ============================================================================
+#[test]
+fn hooks_are_inert_without_project_config_unless_global_protection_enabled() {
+    let ws = TestWorkspace::new("hook_activation_inert");
+    fs::remove_file(ws.project_dir.join("veriguard.toml")).expect("remove config");
+    let payload = json!({
+        "session_id": "activation-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "git push --force" }
+    })
+    .to_string();
+
+    // Never-enabled project (no veriguard.toml): inert even with --project-root.
+    let inert = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    let inert_err = stderr_str(&inert);
+    assert_eq!(
+        exit_code(&inert),
+        0,
+        "unconfigured project must be inert. stderr={inert_err}"
+    );
+    assert!(
+        !inert_err.contains("BLOCK") && !inert_err.contains("FAIL-CLOSED"),
+        "inert hook must not enforce default policy: {inert_err}"
+    );
+    assert!(
+        fs::read_dir(&ws.vault_dir)
+            .expect("read fixture vault")
+            .next()
+            .is_none(),
+        "inert hook must not write vault state"
+    );
+
+    // Antigravity hook I/O uses the same inert rule.
+    let agy_payload = json!({
+        "session_id": "ask-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "run_command",
+        "tool_input": { "command": "git push --force" }
+    })
+    .to_string();
+    let agy_inert = ws.run_veriguard_in(
+        &ws.project_dir,
+        &["--format", "antigravity", "pre-tool"],
+        Some(&agy_payload),
+    );
+    assert_eq!(
+        exit_code(&agy_inert),
+        0,
+        "antigravity inert hook must exit 0. stderr={}",
+        stderr_str(&agy_inert)
+    );
+    assert!(
+        stdout_str(&agy_inert).contains("\"decision\":\"allow\""),
+        "antigravity inert hook must signal allow: {}",
+        stdout_str(&agy_inert)
+    );
+
+    // Explicit global protection (CLI flag) uses the Rust defaults.
+    let global_flag = ws.run_veriguard_in(
+        &ws.project_dir,
+        &["--global-protection", "pre-tool"],
+        Some(&payload),
+    );
+    let global_flag_err = stderr_str(&global_flag);
+    assert_eq!(
+        exit_code(&global_flag),
+        2,
+        "explicit global protection must apply default policy. stderr={global_flag_err}"
+    );
+    assert!(
+        global_flag_err.contains("BLOCK") && global_flag_err.contains("git push --force"),
+        "global protection block must explain the default-policy violation: {global_flag_err}"
+    );
+
+    // The shared environment opt-in works too; false values stay inert.
+    let global_env = ws.run_veriguard_with_env(
+        &["pre-tool"],
+        Some(&payload),
+        &[("VERIGUARD_GLOBAL_PROTECTION", "1")],
+    );
+    let global_env_err = stderr_str(&global_env);
+    assert_eq!(
+        exit_code(&global_env),
+        2,
+        "VERIGUARD_GLOBAL_PROTECTION=1 must apply default policy. stderr={global_env_err}"
+    );
+    assert!(global_env_err.contains("BLOCK"), "{global_env_err}");
+    let off_env = ws.run_veriguard_with_env(
+        &["pre-tool"],
+        Some(&payload),
+        &[("VERIGUARD_GLOBAL_PROTECTION", "0")],
+    );
+    assert_eq!(
+        exit_code(&off_env),
+        0,
+        "VERIGUARD_GLOBAL_PROTECTION=0 must remain inert. stderr={}",
+        stderr_str(&off_env)
+    );
+
+    // Antigravity global mode uses the same explicit options.
+    let agy_global = ws.run_veriguard_in(
+        &ws.project_dir,
+        &["--format", "antigravity", "--global-protection", "pre-tool"],
+        Some(&agy_payload),
+    );
+    assert_eq!(
+        exit_code(&agy_global),
+        0,
+        "antigravity global hook uses JSON protocol. stderr={}",
+        stderr_str(&agy_global)
+    );
+    assert!(
+        stdout_str(&agy_global).contains("\"decision\":\"deny\""),
+        "antigravity global hook must apply default policy: {}",
+        stdout_str(&agy_global)
+    );
+}
+
+#[test]
+fn hooks_keep_existing_config_and_fail_closed_on_corrupt_or_missing_config() {
+    let ws = TestWorkspace::new("hook_activation_fail_closed");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    // Enabled project: an existing config controls the policy; --global-protection
+    // must not replace it with defaults.
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n\n[[protection.rules]]\npaths = [\"src/**\"]\ntier = \"locked\"\n"
+        ),
+    );
+    let protected_payload = json!({
+        "session_id": "enabled-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": "src/lib.py", "content": "x = 1\n" }
+    })
+    .to_string();
+    let enabled = ws.run_veriguard_in(
+        &ws.project_dir,
+        &["--global-protection", "pre-tool"],
+        Some(&protected_payload),
+    );
+    let enabled_err = stderr_str(&enabled);
+    assert_eq!(
+        exit_code(&enabled),
+        2,
+        "existing project config must stay active and authoritative. stderr={enabled_err}"
+    );
+    assert!(
+        enabled_err.contains("src/lib.py") && enabled_err.contains("BLOCK"),
+        "explicit project rule must block rather than defaults: {enabled_err}"
+    );
+
+    // Corrupt config in a protected project stays fail-closed.
+    ws.write_file("veriguard.toml", "[general\nfail_closed = true\n");
+    let corrupt = ws.run_veriguard_in(&ws.project_dir, &["pre-tool"], Some(&protected_payload));
+    let corrupt_err = stderr_str(&corrupt);
+    assert_eq!(
+        exit_code(&corrupt),
+        2,
+        "corrupt project config must fail closed. stderr={corrupt_err}"
+    );
+    assert!(
+        corrupt_err.contains("FAIL-CLOSED"),
+        "corrupt config diagnostic must be fail-closed: {corrupt_err}"
+    );
+    let agy_payload = json!({
+        "session_id": "corrupt-agy-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "write_file",
+        "tool_input": { "file_path": "src/lib.py", "content": "x = 1\n" }
+    })
+    .to_string();
+    let agy_corrupt = ws.run_veriguard_in(
+        &ws.project_dir,
+        &["--format", "antigravity", "pre-tool"],
+        Some(&agy_payload),
+    );
+    assert_eq!(exit_code(&agy_corrupt), 0);
+    let agy_stdout = stdout_str(&agy_corrupt);
+    assert!(
+        agy_stdout.contains("\"decision\":\"deny\"") && agy_stdout.contains("FAIL-CLOSED"),
+        "corrupt config must fail closed in antigravity protocol: {agy_stdout}"
+    );
+
+    // An explicitly named config that is unexpectedly missing fails closed.
+    let missing_path = ws.project_dir.join("missing-config.toml");
+    let missing = ws.run_veriguard_in(
+        &ws.project_dir,
+        &["--config", &missing_path.to_string_lossy(), "pre-tool"],
+        Some(&protected_payload),
+    );
+    let missing_err = stderr_str(&missing);
+    assert_eq!(
+        exit_code(&missing),
+        2,
+        "explicitly named missing config must fail closed. stderr={missing_err}"
+    );
+    assert!(
+        missing_err.contains("FAIL-CLOSED")
+            && missing_err.contains("explicit config file not found"),
+        "missing explicit config diagnostic must be fail-closed: {missing_err}"
+    );
+}
+
+// ============================================================================
 // `--format antigravity` must not swallow non-hook subcommands (#5)
 // ============================================================================
 #[test]

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { apply } from '../index.js'
@@ -800,6 +800,66 @@ test('an approved edit completed in a different session still finalizes the base
     assert.equal(grant?.state, 'finalized')
     assert.equal(grant?.session_id, 'request-session-a')
     assert.equal(grant?.consumed_session_id, 'execute-session-b')
+  } finally {
+    local.cleanup()
+    await mount({ binary: VERIGUARD_BIN })
+  }
+})
+
+test('DSH stays inert without config unless requireProjectConfig is false', async () => {
+  const local = createProject()
+  try {
+    rmSync(join(local.root, 'veriguard.toml'))
+    const inertFake = createFakeSubprocess(() => ({ exitCode: 0 }))
+    const inertHost = createFakeHost(inertFake, () => local.root, 'inert-session')
+    await apply(inertHost.ctx, {
+      binary: 'veriguard',
+      sessionInit: false,
+      intentAudit: false,
+    })
+    let inertNext = false
+    await inertHost.listeners.get('tools/pre-execute')({
+      name: 'edit',
+      arguments: { file_path: join(local.root, 'eval', 'metrics.py') },
+      agent: inertHost.agent,
+      signal: new AbortController().signal,
+    }, async () => {
+      inertNext = true
+      return { kind: 'allow' }
+    })
+    assert.equal(inertNext, true)
+    assert.equal(
+      inertFake.spawns.length,
+      0,
+      'default requireProjectConfig:true must not invoke the binary without a project config',
+    )
+
+    const globalFake = createFakeSubprocess(() => ({ exitCode: 0 }))
+    const globalHost = createFakeHost(globalFake, () => local.root, 'global-session')
+    await apply(globalHost.ctx, {
+      binary: 'veriguard',
+      requireProjectConfig: false,
+      sessionInit: false,
+      intentAudit: false,
+    })
+    let globalNext = false
+    await globalHost.listeners.get('tools/pre-execute')({
+      name: 'edit',
+      arguments: { file_path: join(local.root, 'eval', 'metrics.py') },
+      agent: globalHost.agent,
+      signal: new AbortController().signal,
+    }, async () => {
+      globalNext = true
+      return { kind: 'allow' }
+    })
+    const spawn = globalFake.spawns.find(entry => entry.argv.includes('pre-tool'))
+    assert.ok(spawn, 'requireProjectConfig:false must invoke pre-tool')
+    assert.ok(
+      spawn.argv.includes('--global-protection'),
+      `global protection must be explicit in argv: ${spawn.argv.join(' ')}`,
+    )
+    assert.equal(spawn.argv.includes('--config'), false)
+    assert.equal(globalNext, true)
   } finally {
     local.cleanup()
     await mount({ binary: VERIGUARD_BIN })

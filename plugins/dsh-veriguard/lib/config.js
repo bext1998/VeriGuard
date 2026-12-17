@@ -160,7 +160,7 @@ Object.assign(Config, {
     enabled: field('boolean', { default: true, description: 'Master switch for all guard checks.' }),
     binary: field('string', { default: 'veriguard', description: 'Executable name or absolute path.' }),
     projectRoot: field('string', { default: '', description: 'Absolute project root to pin; empty discovers the project config upward from each session. A non-empty value applies enforcement to every session.' }),
-    requireProjectConfig: field('boolean', { default: true, description: 'When true, a missing project config disables enforcement; false applies VeriGuard defaults to every session.' }),
+    requireProjectConfig: field('boolean', { default: true, description: 'When true, a missing project config disables enforcement (unless VERIGUARD_GLOBAL_PROTECTION is set); false is the explicit global-protection opt-in, passing --global-protection so VeriGuard defaults apply to every session.' }),
     projectConfigFile: field('string', { default: 'veriguard.toml', description: 'Project config file name to discover; also named in the policy prompt.' }),
     failClosed: field('boolean', { default: true, description: 'Block mutating calls when VeriGuard cannot run or the audit cannot verify completion.' }),
     sessionInit: field('boolean', { default: true, description: 'Capture a baseline vault snapshot for new and resumed root agents.' }),

@@ -200,16 +200,30 @@ export function extractPowerShellWriteTargets(command, baseDir) {
 }
 
 /**
+ * Whether explicit global protection is enabled through the shared environment
+ * option (`VERIGUARD_GLOBAL_PROTECTION`). Kept in sync with the Rust binary's
+ * truthy parser (`1`, `true`, `yes`, `on`, case-insensitive).
+ * @param {NodeJS.ProcessEnv} [env] - environment to inspect.
+ * @returns {boolean} global protection enabled by environment.
+ */
+export function globalProtectionEnabled(env = process.env) {
+  const raw = env?.VERIGUARD_GLOBAL_PROTECTION
+  if (typeof raw !== 'string') return false
+  return ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase())
+}
+
+/**
  * Locate the VeriGuard project that governs one session directory.
  * @param {string} startDir - current session working directory.
  * @param {{ projectRoot?: string, requireProjectConfig?: boolean, projectConfigFile?: string }} config - bridge config.
  * @param {(path: string) => boolean} [exists] - filesystem probe, injectable for tests.
+ * @param {NodeJS.ProcessEnv} [env] - environment for global-protection flag.
  * @returns {{ root: string, configFile: string } | null} active project or null.
  */
-export function findProjectRoot(startDir, config, exists = existsSync) {
+export function findProjectRoot(startDir, config, exists = existsSync, env = process.env) {
   if (typeof startDir !== 'string' || startDir.trim() === '') return null
   const fileName = config.projectConfigFile ?? 'veriguard.toml'
-  const requireConfig = config.requireProjectConfig !== false
+  const requireConfig = config.requireProjectConfig !== false && !globalProtectionEnabled(env)
   if (typeof config.projectRoot === 'string' && config.projectRoot.trim() !== '') {
     const root = resolve(config.projectRoot)
     const configFile = join(root, fileName)
@@ -567,12 +581,15 @@ export async function runVeriguard(request) {
  * @param {string} command - VeriGuard subcommand.
  * @param {readonly string[]} [extra] - subcommand arguments.
  * @param {string | undefined} [configFile] - project config file to pass as `--config`.
+ * @param {boolean} [globalProtection] - pass the explicit global-protection opt-in.
  * @returns {string[]} argv tail.
  */
-export function veriguardArgs(projectRoot, command, extra = [], configFile = undefined) {
+export function veriguardArgs(projectRoot, command, extra = [], configFile = undefined, globalProtection = false) {
   return [
     ...(configFile === undefined ? [] : ['--config', configFile]),
-    '--project-root', projectRoot, command, ...extra,
+    '--project-root', projectRoot,
+    ...(globalProtection ? ['--global-protection'] : []),
+    command, ...extra,
   ]
 }
 
