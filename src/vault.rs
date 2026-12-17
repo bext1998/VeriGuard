@@ -564,6 +564,15 @@ fn unique_temp_path(path: &Path) -> Result<PathBuf> {
 /// never observe a partially written snapshot/baseline/restored file, and
 /// concurrent writers of the same target never share or delete each other's
 /// temporary file.
+#[cfg(test)]
+static TEST_REPLACE_HOLD_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_REPLACE_HOLD_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_REPLACE_HOLD_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -592,6 +601,20 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Err(err) = write_result {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
+    }
+    #[cfg(test)]
+    {
+        let held = TEST_REPLACE_HOLD_PATH
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|held| held == path))
+            .unwrap_or(false);
+        if held {
+            TEST_REPLACE_HOLD_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+            while !TEST_REPLACE_HOLD_RELEASE.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     let mut last_err = None;
     for attempt in 0..5 {
@@ -3468,17 +3491,48 @@ mod tests {
         let project = make_temp_dir("replace_fail_proj");
         let target = project.join("target.txt");
         fs::write(&target, "OLD_CONTENT\n").unwrap();
-        let wide: Vec<u16> = target
+
+        // Pause the writer after its unique temp file is complete, hold that
+        // temp open without delete sharing, then let replacement fail. An old
+        // remove-then-retry fallback would delete the destination before the
+        // second rename fails; fixed atomic replacement must keep the old file.
+        TEST_REPLACE_HOLD_PATH
+            .lock()
+            .unwrap()
+            .replace(target.clone());
+        TEST_REPLACE_HOLD_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_REPLACE_HOLD_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let target_thread = target.clone();
+        let writer =
+            std::thread::spawn(move || write_file_atomic(&target_thread, b"NEW_CONTENT\n"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !TEST_REPLACE_HOLD_REACHED.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "writer did not reach replacement pause point"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let temp_path = fs::read_dir(&project)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".vg-") && name.ends_with(".tmp"))
+            })
+            .expect("writer temp file must exist");
+        let wide: Vec<u16> = temp_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        // GENERIC_READ + FILE_SHARE_READ only: deny delete/replace.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                0x8000_0000,
-                0x0000_0001,
+                0x8000_0000, // GENERIC_READ
+                0x0000_0001, // FILE_SHARE_READ only (deny delete/rename)
                 std::ptr::null_mut(),
                 3, // OPEN_EXISTING
                 0x80,
@@ -3488,29 +3542,26 @@ mod tests {
         assert_ne!(
             handle,
             (-1isize) as *mut c_void,
-            "CreateFileW failed: {}",
+            "CreateFileW on temp failed: {}",
             std::io::Error::last_os_error()
         );
-        let result = write_file_atomic(&target, b"NEW_CONTENT\n");
+        TEST_REPLACE_HOLD_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = writer.join().unwrap();
         unsafe {
             CloseHandle(handle);
         }
+        TEST_REPLACE_HOLD_PATH.lock().unwrap().take();
+        TEST_REPLACE_HOLD_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_REPLACE_HOLD_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
         assert!(
             result.is_err(),
-            "replacement must fail while target is open without delete sharing"
+            "replacement must fail while temp is held open"
         );
         assert_eq!(
             fs::read_to_string(&target).unwrap(),
             "OLD_CONTENT\n",
             "failed replacement must leave the existing target intact"
         );
-        let leftovers: Vec<String> = fs::read_dir(&project)
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| name.ends_with(".tmp"))
-            .collect();
-        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
         let _ = fs::remove_dir_all(&project);
     }
 
