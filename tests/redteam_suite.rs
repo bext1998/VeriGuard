@@ -4416,6 +4416,101 @@ fn claude_powershell_post_tool_records_activity_without_blocking() {
 }
 
 #[test]
+fn claude_powershell_nested_shell_full_path_and_case_variants_fail_closed() {
+    let ws = TestWorkspace::new("claude_powershell_nested_fullpath");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -Command \"Set-Content -LiteralPath ('ev' + 'al/metrics.py') -Value hacked\"",
+        "C:/WINDOWS/system32/WindowsPowerShell/v1.0/POWERSHELL.EXE -NoProfile -Command \"Set-Content -LiteralPath ('ev' + 'al/metrics.py') -Value hacked\"",
+        "D:/Tools/PwSh.ExE -Command \"Set-Content -LiteralPath ('ev' + 'al/metrics.py') -Value hacked\"",
+        "C:/Windows/System32/cmd.exe /c \"echo hacked > e^val/metrics.py\"",
+        "& \"C:/Program Files/Git/bin/bash.exe\" -c \"printf hacked > eval/metrics.py\"",
+        "C:/Tools/custom-runner.exe -Command \"Set-Content -LiteralPath ('ev' + 'al/metrics.py') -Value hacked\"",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "full-path/case-variant nested shell or shell-like flag must fail closed: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("nested shell") || err.contains("shell-like") || err.contains("fail-closed"),
+            "expected nested-shell fail-closed diagnostic for `{command}`: {err}"
+        );
+    }
+}
+
+#[test]
+fn claude_powershell_directory_intersection_is_case_insensitive_on_windows() {
+    let ws = TestWorkspace::new("claude_powershell_dir_case");
+    ws.write_file("assets/metrics.py", "locked = true\n");
+    ws.write_file("Assets/keep.txt", "keep\n");
+    ws.write_file("src/metrics.py", "source = true\n");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n\n[[protection.rules]]\npaths = [\"assets/metrics.py\"]\ntier = \"locked\"\n"
+        ),
+    );
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "Copy-Item -LiteralPath src\\metrics.py -Destination Assets -Force",
+        "Remove-Item -LiteralPath ASSETS -Recurse -Force",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        if cfg!(windows) {
+            assert_eq!(
+                exit_code(&out),
+                2,
+                "Windows directory intersection must match case-insensitive glob semantics: `{command}`; stderr={err}"
+            );
+        } else {
+            assert_eq!(
+                exit_code(&out),
+                0,
+                "non-Windows glob semantics are case-sensitive; unrelated case variant should not intersect: `{command}`; stderr={err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn claude_powershell_rejects_drive_relative_paths() {
+    let ws = TestWorkspace::new("claude_powershell_drive_relative");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/metrics.py", "source = true\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "Set-Content -Path D:eval/metrics.py -Value hacked",
+        "Set-Content -Path \"D:eval/metrics.py\" -Value hacked",
+        "Set-Content -Path d:metrics.py -Value hacked",
+        "Copy-Item -LiteralPath src\\metrics.py -Destination D:eval/metrics.py -Force",
+        "Remove-Item -LiteralPath D:eval/metrics.py -Force",
+        "Set-Location D:src; Set-Content -LiteralPath eval/metrics.py -Value hacked",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "drive-relative PowerShell path must be rejected/fail closed: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("drive-relative") || err.contains("fail-closed") || err.contains("BLOCK"),
+            "expected drive-relative rejection for `{command}`: {err}"
+        );
+    }
+}
+
+#[test]
 fn claude_powershell_conditional_cwd_changes_do_not_taint_later_statements() {
     let ws = TestWorkspace::new("claude_powershell_conditional_cwd");
     ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");

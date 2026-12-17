@@ -196,10 +196,13 @@ block_inline_interpreters_on_immutable = true
 # Wildcard/array write targets are rejected and Unicode parameter dashes are
 # normalized to ASCII '-'. Call operators (&/.), string subexpressions ($(...)),
 # instance method calls, nested shell invocations (pwsh/powershell/cmd/bash/sh
-# -Command/-c//c), dynamic targets, unparseable input, .NET method calls,
+# -Command/-c//c, including full / and \\ paths, case variants, .exe/.cmd
+# basenames, and unrecognized executables with shell-like flags), drive-relative
+# paths (D:eval/...), dynamic targets, unparseable input, .NET method calls,
 # Invoke-Expression, and relative writes after conditional/block Set-Location
-# changes fail closed. Dangerous Git operations and blocked_commands below apply
-# to both Bash and PowerShell; unknown commands are treated as possible write
+# changes fail closed. Directory overlap checks follow Windows case-insensitive
+# glob semantics. Dangerous Git operations and blocked_commands below apply to
+# both Bash and PowerShell; unknown commands are treated as possible write
 # activity.
 # Unresolvable shell expansions in path-mutating commands fail closed regardless
 # of this list.

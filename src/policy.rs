@@ -692,7 +692,18 @@ impl ImmutableMatcher {
         let dir_fwd = to_forward_slash(&dir_path)
             .trim_end_matches('/')
             .to_string();
-        if self.approve_token_path.starts_with(&dir_path) {
+        // Match the same case rule as glob matching: Windows is case-insensitive.
+        let case_fold = |s: &str| {
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        };
+        let dir_cmp = case_fold(&dir_fwd);
+        let token_fwd = to_forward_slash(&self.approve_token_path);
+        let token_cmp = case_fold(token_fwd.trim_end_matches('/'));
+        if token_cmp == dir_cmp || token_cmp.starts_with(&format!("{dir_cmp}/")) {
             return Some("<approval-token>".to_string());
         }
         let home = self
@@ -733,17 +744,18 @@ impl ImmutableMatcher {
                 let pattern_fwd = to_forward_slash(&normalized)
                     .trim_end_matches('/')
                     .to_string();
-                let wildcard = pattern_fwd.find(['*', '?', '[', '{']);
+                let pattern_cmp = case_fold(&pattern_fwd);
+                let wildcard = pattern_cmp.find(['*', '?', '[', '{']);
                 let intersects = match wildcard {
                     None => {
-                        pattern_fwd == dir_fwd || pattern_fwd.starts_with(&format!("{dir_fwd}/"))
+                        pattern_cmp == dir_cmp || pattern_cmp.starts_with(&format!("{dir_cmp}/"))
                     }
                     Some(index) => {
-                        let prefix = pattern_fwd[..index].trim_end_matches('/');
+                        let prefix = pattern_cmp[..index].trim_end_matches('/');
                         prefix.is_empty()
-                            || prefix == dir_fwd
-                            || prefix.starts_with(&format!("{dir_fwd}/"))
-                            || dir_fwd.starts_with(&format!("{prefix}/"))
+                            || prefix == dir_cmp
+                            || prefix.starts_with(&format!("{dir_cmp}/"))
+                            || dir_cmp.starts_with(&format!("{prefix}/"))
                     }
                 };
                 if intersects {

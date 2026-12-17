@@ -1143,8 +1143,16 @@ fn ps_cmdlet_key(word: &str) -> String {
         .trim_matches('"')
         .trim_matches('\'')
         .to_ascii_lowercase();
-    let base = lower.rsplit('\\').next().unwrap_or(lower.as_str());
-    base.strip_suffix(".exe").unwrap_or(base).to_string()
+    // PowerShell accepts both / and \ in executable paths. Normalize the
+    // basename (case-insensitively) and strip common executable extensions so
+    // full-path nested shells cannot evade detection.
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(lower.as_str());
+    for ext in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stripped) = base.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    base.to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1215,6 +1223,7 @@ fn ps_is_control_keyword(key: &str) -> bool {
         "if" | "else"
             | "elseif"
             | "for"
+            | "foreach"
             | "while"
             | "do"
             | "switch"
@@ -1478,10 +1487,28 @@ fn ps_invocation_words(cmd: &str, args: &[PsToken]) -> Vec<String> {
     words
 }
 
+fn ps_is_drive_relative(raw: &str) -> bool {
+    let mut text = raw.trim().trim_matches('"').trim_matches('\'').to_string();
+    let lower = text.to_ascii_lowercase();
+    if let Some(idx) = lower.find("filesystem::") {
+        text = text[idx + "filesystem::".len()..].to_string();
+    }
+    let bytes = text.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !matches!(bytes[2], b'/' | b'\\'))
+}
+
 fn ps_validate_write_target(raw: &str) -> std::result::Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("PowerShell write target is empty".to_string());
+    }
+    if ps_is_drive_relative(trimmed) {
+        return Err(format!(
+            "PowerShell drive-relative path `{trimmed}` cannot be resolved statically; failing closed"
+        ));
     }
     if trimmed
         .chars()
@@ -1626,6 +1653,21 @@ fn ps_is_nested_shell(key: &str) -> bool {
     )
 }
 
+fn ps_has_shell_exec_flag(args: &[PsToken]) -> bool {
+    args.iter().any(|token| {
+        token.word().is_some_and(|(word, _, _)| {
+            let lower = word
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            let bare = lower.trim_start_matches(['-', '/']);
+            let key = bare.split([':', '=']).next().unwrap_or(bare);
+            matches!(key, "command" | "c")
+        })
+    })
+}
+
 fn ps_resolve_target(
     raw: &str,
     cwd: &Path,
@@ -1637,7 +1679,7 @@ fn ps_resolve_target(
             "PowerShell cwd cannot be proven after a conditional/script-block location change; relative target `{raw}` cannot be resolved statically"
         ));
     }
-    Ok(normalize_powershell_target(raw, cwd))
+    normalize_powershell_target(raw, cwd)
 }
 
 fn ps_write_targets(
@@ -2138,9 +2180,29 @@ fn ps_analyze(command: &str, initial_cwd: &Path) -> std::result::Result<PsAnalys
                     continue;
                 }
                 let key = ps_cmdlet_key(text);
+                let args = ps_collect_args(&tokens, i + 1);
+                if ps_is_nested_shell(&key) {
+                    if cwd_uncertain {
+                        return Err(
+                            "PowerShell nested shell invocation after an uncertain cwd cannot be verified statically"
+                                .to_string(),
+                        );
+                    }
+                    return Err(format!(
+                        "PowerShell nested shell invocation `{text}` cannot be verified statically; failing closed"
+                    ));
+                }
+                let recognized_command = ps_is_location_cmdlet(&key)
+                    || ps_unsafe_cmdlet(&key)
+                    || ps_write_cmdlet(&key).is_some()
+                    || ps_is_read_only_cmdlet(&key)
+                    || key == "git";
+                if ps_has_shell_exec_flag(&args) && !recognized_command {
+                    return Err(format!(
+                        "PowerShell executable `{text}` with shell-like execution flag cannot be verified statically; failing closed"
+                    ));
+                }
                 if ps_is_location_cmdlet(&key) {
-                    let args = ps_collect_args(&tokens, i + 1);
-                    invocations.push(ps_invocation_words(text, &args));
                     if depth > 0 {
                         // A location change inside an if/else/loop/try/script
                         // block/function must not be assumed to affect later
@@ -2191,18 +2253,6 @@ fn ps_analyze(command: &str, initial_cwd: &Path) -> std::result::Result<PsAnalys
                     i += 1;
                     continue;
                 }
-                if cwd_uncertain && ps_is_nested_shell(&key) {
-                    return Err(
-                        "PowerShell nested shell invocation after an uncertain cwd cannot be verified statically"
-                            .to_string(),
-                    );
-                }
-                if ps_is_nested_shell(&key) {
-                    return Err(format!(
-                        "PowerShell nested shell invocation `{text}` cannot be verified statically; failing closed"
-                    ));
-                }
-                let args = ps_collect_args(&tokens, i + 1);
                 invocations.push(ps_invocation_words(text, &args));
                 if ps_unsafe_cmdlet(&key) {
                     return Err(format!(
@@ -2324,16 +2374,21 @@ pub fn powershell_write_targets(command: &str, cwd: &Path) -> Result<Vec<String>
     Ok(targets)
 }
 
-fn normalize_powershell_target(raw: &str, cwd: &Path) -> String {
+fn normalize_powershell_target(raw: &str, cwd: &Path) -> std::result::Result<String, String> {
+    if ps_is_drive_relative(raw) {
+        return Err(format!(
+            "PowerShell drive-relative path `{raw}` cannot be resolved statically; failing closed"
+        ));
+    }
     let mut text = raw.trim().trim_matches('"').trim_matches('\'').to_string();
     let lower = text.to_ascii_lowercase();
     if let Some(idx) = lower.find("filesystem::") {
         text = text[idx + "filesystem::".len()..].to_string();
     }
     let converted = text.replace('\\', "/");
-    crate::policy::normalize_path(&converted, cwd)
+    Ok(crate::policy::normalize_path(&converted, cwd)
         .to_string_lossy()
-        .replace('\\', "/")
+        .replace('\\', "/"))
 }
 
 fn decide_path_deferred(
@@ -2514,7 +2569,14 @@ pub fn evaluate_powershell(
                 {
                     continue;
                 }
-                let effective = normalize_powershell_target(candidate, cwd);
+                let effective = match normalize_powershell_target(candidate, cwd) {
+                    Ok(effective) => effective,
+                    Err(reason) => {
+                        return Ok(HookDecision::Block(format!(
+                            "PowerShell command `{cmd}` references an unresolvable path: {reason}"
+                        )));
+                    }
+                };
                 if effective.is_empty() {
                     continue;
                 }
@@ -4830,6 +4892,8 @@ mod tests {
             "Set-Content -Path src/a.txt,eval/metrics.py -Value hacked",
             "Set-Location src; Set-Content -LiteralPath ../eval/metrics.py -Value bypass",
             "Rename-Item -LiteralPath notes.txt -NewName AGENTS.md",
+            "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -Command \"Get-Content eval\\metrics.py\"",
+            "Set-Content -Path D:eval/metrics.py -Value hacked",
         ] {
             assert!(
                 !powershell_command_is_provably_read_only(command),
