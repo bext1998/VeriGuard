@@ -155,9 +155,12 @@ enum Commands {
 
     /// Hook: cross-model intent/contract audit on Stop (stdin Hook JSON; may call the auditor; exit 2 on block)
     AuditIntent {
-        /// Close pending-audit and session-liveness state without running the cross-model judge
+        /// Close session liveness without running the cross-model judge
         #[arg(long)]
         close_only: bool,
+        /// With --close-only, also clear pending-audit state (preserved by default)
+        #[arg(long, requires = "close_only")]
+        clear_pending: bool,
     },
 
     /// Human: inspect, prune, or restore pre-edit vault snapshots
@@ -555,7 +558,7 @@ fn help_schema() -> Value {
             hook("pre-tool", "Enforce tiered protection, bash AST guard, and pre-edit vault snapshots.", vec!["veriguard pre-tool < tool-call.json"]),
             hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
             hook("post-tool", "Run ML lint, finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json"]),
-            hook("audit-intent", "Run the cross-model contract audit on Stop, or --close-only to close session state without a judge call.", vec!["veriguard audit-intent < stop.json", "veriguard audit-intent --close-only < stop.json"]),
+            hook("audit-intent", "Run the cross-model contract audit on Stop, or --close-only to close session liveness without a judge call (--clear-pending also clears pending audit state).", vec!["veriguard audit-intent < stop.json", "veriguard audit-intent --close-only < stop.json", "veriguard audit-intent --close-only --clear-pending < stop.json"]),
             command_codes("approve", true, vec![0, 2, 3], "Human-only single-shot approval (TTY/token gate; content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\"", "veriguard approve --last --dry-run --json", "veriguard approve --index 1 --yes --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command("grants list", false, true, "List grant records (--pending/--limit/--json).", vec!["veriguard grants list --pending --json", "veriguard grants list --limit 10"]),
             command_codes("grants request", true, vec![0, 2, 3], "Ask for a temporary release; self-approves only when agent_self_grant=capped and the rule opts in.", vec!["veriguard grants request --path eval/metrics.py --ttl 300 --uses 1 --reason \"fix metric\" --session-id abc --json"]),
@@ -674,9 +677,24 @@ fn run_antigravity(cli: Cli) -> i32 {
             }
         }
         Commands::PostTool => run_post_tool(&config, &project_root, &payload),
-        Commands::AuditIntent { close_only } => {
+        Commands::AuditIntent {
+            close_only,
+            clear_pending,
+        } => {
             if *close_only {
-                auditor::close_session_state(&config, &project_root, payload.session_id.as_deref());
+                if *clear_pending {
+                    auditor::close_session_state(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                } else {
+                    vault::clear_session_live(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                }
                 Ok(HookDecision::Allow)
             } else {
                 let d = auditor::audit_intent(&config, &project_root, &payload);
@@ -698,9 +716,9 @@ fn run_antigravity(cli: Cli) -> i32 {
     };
 
     if payload.continuation_active && matches!(&cli.command, Commands::AuditIntent { .. }) {
-        // The host will allow this Stop; close the session state even though
-        // fail-closed audit blocked or errored.
-        auditor::close_session_state(&config, &project_root, payload.session_id.as_deref());
+        // The host will allow this Stop despite a block/error. Close liveness
+        // but preserve pending-audit state for the next turn's audit.
+        vault::clear_session_live(&config, &project_root, payload.session_id.as_deref());
     }
 
     match result {
@@ -1116,10 +1134,25 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             run_status(&config, &project_root, json_flag, pending)?;
             Ok(HookDecision::Allow)
         }
-        Commands::AuditIntent { close_only } => {
+        Commands::AuditIntent {
+            close_only,
+            clear_pending,
+        } => {
             let payload = take_hook_payload(&mut hook_payload)?;
             if close_only {
-                auditor::close_session_state(&config, &project_root, payload.session_id.as_deref());
+                if clear_pending {
+                    auditor::close_session_state(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                } else {
+                    vault::clear_session_live(
+                        &config,
+                        &project_root,
+                        payload.session_id.as_deref(),
+                    );
+                }
                 return Ok(HookDecision::Allow);
             }
             let decision = auditor::audit_intent(&config, &project_root, &payload)?;

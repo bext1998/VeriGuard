@@ -76,7 +76,9 @@ The JSON contains `name`, `version`, `exit_codes`, `notes`, and `commands[]` wit
 
 Hook subcommands (`session-init`, `pre-tool`, `post-ml-lint`, `post-tool`,
 `audit-intent`) read one Hook JSON object from stdin and are normally invoked by the
-agent host, not by hand.
+agent host, not by hand. `veriguard audit-intent --close-only` closes session liveness
+without running the judge while preserving pending-audit state; add `--clear-pending`
+when intent auditing is disabled entirely.
 
 ## When a write is blocked
 

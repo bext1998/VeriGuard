@@ -173,10 +173,27 @@ fn checked_live_audit_dir(vault_root: &Path, create: bool) -> Result<PathBuf> {
     ensure_vault_layout_safe(vault_root)?;
     let audit_dir = vault_root.join("audit");
     reject_symlink(&audit_dir, "audit directory")?;
-    if create {
-        fs::create_dir_all(&audit_dir)?;
-        ensure_vault_layout_safe(vault_root)?;
-        reject_symlink(&audit_dir, "audit directory")?;
+    match fs::metadata(&audit_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Err(VeriGuardError::Vault(format!(
+                "audit path {} is not a directory",
+                audit_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if create {
+                fs::create_dir_all(&audit_dir)?;
+                ensure_vault_layout_safe(vault_root)?;
+                reject_symlink(&audit_dir, "audit directory")?;
+            }
+        }
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to inspect audit directory {}: {err}",
+                audit_dir.display()
+            )));
+        }
     }
     Ok(audit_dir)
 }
@@ -218,6 +235,21 @@ pub fn record_session_live(
 ) -> Result<()> {
     let _lock = lock_project_vault(config, project_root)?;
     write_session_live_marker_locked(config, project_root, session_id)
+}
+
+/// Non-blocking best-effort liveness refresh: returns `Ok(false)` when another
+/// holder owns the vault lock (e.g. a long restore/prune). This keeps post-tool
+/// ML lint and other hooks from waiting behind the Vault lock.
+pub fn try_record_session_live(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<bool> {
+    let Some(_lock) = try_lock_project_vault(config, project_root)? else {
+        return Ok(false);
+    };
+    write_session_live_marker_locked(config, project_root, session_id)?;
+    Ok(true)
 }
 
 /// Clear a session liveness marker when the turn/session stops. Refuses unsafe
@@ -328,12 +360,9 @@ pub struct ProjectVaultLock {
     _file: fs::File,
 }
 
-pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<ProjectVaultLock> {
-    let vault_root = project_vault_dir(config, project_root);
-    fs::create_dir_all(&vault_root)?;
-    ensure_vault_layout_safe(&vault_root)?;
+fn open_vault_lock_file(vault_root: &Path) -> Result<fs::File> {
     let lock_path = vault_root.join(".lock");
-    let file = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
@@ -344,7 +373,14 @@ pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<Projec
                 "failed to open vault lock {}: {err}",
                 lock_path.display()
             ))
-        })?;
+        })
+}
+
+pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<ProjectVaultLock> {
+    let vault_root = project_vault_dir(config, project_root);
+    fs::create_dir_all(&vault_root)?;
+    ensure_vault_layout_safe(&vault_root)?;
+    let file = open_vault_lock_file(&vault_root)?;
     file.lock().map_err(|err| {
         VeriGuardError::Vault(format!(
             "failed to lock project vault {}: {err}",
@@ -352,6 +388,25 @@ pub fn lock_project_vault(config: &Config, project_root: &Path) -> Result<Projec
         ))
     })?;
     Ok(ProjectVaultLock { _file: file })
+}
+
+/// Non-blocking lock attempt: `Ok(None)` means another process/thread holds it.
+pub fn try_lock_project_vault(
+    config: &Config,
+    project_root: &Path,
+) -> Result<Option<ProjectVaultLock>> {
+    let vault_root = project_vault_dir(config, project_root);
+    fs::create_dir_all(&vault_root)?;
+    ensure_vault_layout_safe(&vault_root)?;
+    let file = open_vault_lock_file(&vault_root)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(ProjectVaultLock { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(VeriGuardError::Vault(format!(
+            "failed to try-lock project vault {}: {err}",
+            vault_root.display()
+        ))),
+    }
 }
 
 /// Write a file through a temporary file + rename so readers never observe a
@@ -365,6 +420,7 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "tmp".to_string());
     let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    reject_symlink(&tmp, "temporary file")?;
     fs::write(&tmp, bytes)?;
     if let Err(rename_err) = fs::rename(&tmp, path) {
         // Windows cannot rename over an existing file. Holders of the project
@@ -2539,6 +2595,87 @@ mod tests {
 
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn record_session_activity_does_not_block_on_held_vault_lock() {
+        let project = make_temp_dir("activity_nonblock_proj");
+        let vault_base = make_temp_dir("activity_nonblock_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/train.py"), "v1\n").unwrap();
+
+        let guard = lock_project_vault(&cfg, &project).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cfg_thread = cfg.clone();
+        let project_thread = project.clone();
+        let handle = std::thread::spawn(move || {
+            let result = crate::auditor::record_session_activity(
+                &cfg_thread,
+                &project_thread,
+                Some("nonblock-session"),
+                "Edit",
+            );
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(Duration::from_millis(500));
+        if result.is_err() {
+            drop(guard);
+            let _ = handle.join();
+            panic!("record_session_activity must not block on the vault lock");
+        }
+        drop(guard);
+        let result = result.unwrap();
+        assert!(result.is_ok(), "record_session_activity failed: {result:?}");
+        handle.join().unwrap();
+        assert!(
+            !is_session_live(&cfg, &project, Some("nonblock-session")),
+            "liveness refresh must be skipped while the vault lock is busy"
+        );
+        assert!(crate::auditor::has_session_activity(
+            &cfg,
+            &project,
+            Some("nonblock-session")
+        ));
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn liveness_write_rejects_symlinked_temp_file() {
+        use std::os::unix::fs::symlink;
+
+        let project = make_temp_dir("live_tmp_proj");
+        let vault_base = make_temp_dir("live_tmp_vault");
+        let outside = make_temp_dir("live_tmp_outside");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        let vault_root = project_vault_dir(&cfg, &project);
+        let audit_dir = vault_root.join("audit");
+        fs::create_dir_all(&audit_dir).unwrap();
+        let target = outside.join("target.txt");
+        fs::write(&target, "OUTSIDE_TARGET\n").unwrap();
+        let tmp = audit_dir.join(".sess.live.tmp");
+        symlink(&target, &tmp).unwrap();
+
+        assert!(
+            record_session_live(&cfg, &project, Some("sess")).is_err(),
+            "pre-existing symlinked temp file must be rejected before writing"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "OUTSIDE_TARGET\n",
+            "writing the liveness temporary file must not follow a symlink outside the vault"
+        );
+        assert!(!audit_dir.join("sess.live").exists());
+        let _ = fs::remove_file(&tmp);
+
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]

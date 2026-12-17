@@ -202,21 +202,23 @@ export function apply(ctx, rawConfig) {
    * @param {object} agent - session agent.
    * @param {{ root: string, configFile: string }} project - active project.
    * @param {AbortSignal | undefined} signal - caller cancellation.
+   * @param {boolean} [clearPending] - also clear pending-audit state (when auditing is disabled entirely).
    * @returns {Promise<void>} after the close hook settles.
    */
-  async function closeSessionTurn(agent, project, signal) {
+  async function closeSessionTurn(agent, project, signal, clearPending = false) {
     const payload = buildHookPayload({
       sessionId: agent.id,
       cwd: project.root,
       eventName: 'Stop',
     })
+    const args = clearPending ? ['--close-only', '--clear-pending'] : ['--close-only']
     const run = await runHook(
       'audit-intent',
       payload,
       project,
       config.postToolTimeoutMs,
       signal,
-      ['--close-only'],
+      args,
     )
     if (run.aborted) return
     const decision = decisionOf(run)
@@ -446,7 +448,7 @@ export function apply(ctx, rawConfig) {
     if (project === null) return
     if (signal?.aborted === true) return
     if (!config.intentAudit) {
-      await closeSessionTurn(agent, project, signal)
+      await closeSessionTurn(agent, project, signal, true)
       return
     }
     let texts = {}
@@ -475,6 +477,7 @@ export function apply(ctx, rawConfig) {
     if (decision.kind === 'warn') {
       lastAudits.set(agent.id, { turn, verdict: 'warn', message: decision.message, steered: false })
       log('warn', `audit-intent for ${project.root}: ${decision.message}`)
+      await closeSessionTurn(agent, project, signal)
       return
     }
     if (decision.kind === 'error' && !config.failClosed) {

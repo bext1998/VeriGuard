@@ -283,6 +283,7 @@ test('turn-stopping closes session state without a judge when intentAudit is dis
     entry.argv.includes('audit-intent') && entry.argv.includes('--close-only')
   ))
   assert.ok(close, 'intentAudit=false must still close the session liveness heartbeat')
+  assert.ok(close.argv.includes('--clear-pending'), 'intentAudit=false must clear pending audit state')
   assert.equal(host.state.steers.length, 0)
 })
 
@@ -313,10 +314,16 @@ test('turn-stopping keeps liveness while steering and closes when the turn may e
   )
   await turnStopping({ agent: host.agent, turn: 1, signal: new AbortController().signal })
   assert.equal(host.state.steers.length, 1)
+  const closeSpawns = fake.spawns.filter(entry => entry.argv.includes('--close-only'))
   assert.equal(
-    fake.spawns.filter(entry => entry.argv.includes('--close-only')).length,
+    closeSpawns.length,
     1,
     'cap reached allows the turn to close and must close liveness',
+  )
+  assert.equal(
+    closeSpawns[0].argv.includes('--clear-pending'),
+    false,
+    'capped close must preserve pending-audit state for the next turn',
   )
 })
 
@@ -347,5 +354,36 @@ test('turn-stopping closes liveness when an audit error is allowed to pass open'
     fake.spawns.filter(entry => entry.argv.includes('--close-only')).length,
     1,
     'a fail-open Stop that allows the turn to close must close liveness',
+  )
+})
+
+test('turn-stopping closes liveness when the CLI reports a fail-open warning', async () => {
+  const fake = createFakeSubprocess((spec) => {
+    if (spec.argv.includes('status') && spec.argv.includes('--json')) {
+      return { exitCode: 0, stdout: statusJson({ enabled: true, timeout_secs: 5 }) }
+    }
+    if (spec.argv.includes('audit-intent') && !spec.argv.includes('--close-only')) {
+      return { exitCode: 0, stderr: '[VeriGuard WARN (fail-open)] audit judge timed out' }
+    }
+    return { exitCode: 0 }
+  })
+  const host = createFakeHost(fake, () => project.root, 'warn-liveness-session')
+  await apply(host.ctx, {
+    binary: 'veriguard',
+    intentAudit: true,
+    sessionInit: false,
+  })
+  await host.listeners.get('agent/turn-stopping')({
+    agent: host.agent,
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.equal(host.state.steers.length, 0)
+  const closeSpawns = fake.spawns.filter(entry => entry.argv.includes('--close-only'))
+  assert.equal(closeSpawns.length, 1, 'fail-open WARN that ends the turn must close liveness')
+  assert.equal(
+    closeSpawns[0].argv.includes('--clear-pending'),
+    false,
+    'warn close preserves pending-audit state for the next audit',
   )
 })

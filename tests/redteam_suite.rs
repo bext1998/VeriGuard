@@ -2222,8 +2222,22 @@ fn audit_intent_close_only_clears_session_state_without_judge() {
         "close-only must clear session liveness"
     );
     assert!(
+        veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, Some(session)),
+        "default close-only must preserve pending audit state for the next turn"
+    );
+    let clear_pending = ws.run_veriguard(
+        &["audit-intent", "--close-only", "--clear-pending"],
+        Some(&stop_payload),
+    );
+    assert_eq!(
+        exit_code(&clear_pending),
+        0,
+        "close-only --clear-pending must succeed. stderr={}",
+        stderr_str(&clear_pending)
+    );
+    assert!(
         !veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, Some(session)),
-        "close-only must clear pending audit state"
+        "close-only --clear-pending must clear pending audit state"
     );
 }
 
@@ -2271,6 +2285,157 @@ fn vault_session_init_rejects_linked_audit_directory_before_liveness_write() {
     );
 
     remove_dir_link(&audit_link);
+}
+
+#[test]
+fn fail_open_audit_error_clears_session_liveness() {
+    let ws = TestWorkspace::new("audit_fail_open_live");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = false\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = true\ncontract_file = \"RESEARCH_CONTRACT.md\"\nprovider = \"google\"\nmodel = \"mock-judge\"\napi_key_env = \"VERIGUARD_NONEXISTENT_KEY_39\"\ntimeout_secs = 5\n"
+        ),
+    );
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n\nKeep lr=3e-4.\n");
+    ws.write_file("src/train.py", "lr = 1e-3\n");
+    let session = "fail-open-session";
+    let pre_payload = json!({
+        "session_id": session,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let pre_out = ws.run_veriguard(&["pre-tool"], Some(&pre_payload));
+    assert_eq!(
+        exit_code(&pre_out),
+        0,
+        "pre-tool must succeed. stderr={}",
+        stderr_str(&pre_out)
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    assert!(veriguard::vault::is_session_live(
+        &cfg,
+        &ws.project_dir,
+        Some(session)
+    ));
+
+    let stop_payload = json!({
+        "session_id": session,
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done"
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["audit-intent"], Some(&stop_payload));
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "fail_closed=false audit error must exit 0 with a warning. stderr={err}"
+    );
+    assert!(
+        err.contains("WARN (fail-open)"),
+        "expected fail-open warning diagnostic. stderr={err}"
+    );
+    assert!(
+        !veriguard::vault::is_session_live(&cfg, &ws.project_dir, Some(session)),
+        "fail-open Stop that returned 0 must clear session liveness"
+    );
+}
+
+#[test]
+fn audit_intent_unknown_pending_state_fails_closed() {
+    let ws = TestWorkspace::new("audit_unknown_pending");
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let vault_root = veriguard::vault::project_vault_dir(&cfg, &ws.project_dir);
+    fs::create_dir_all(&vault_root).expect("create vault root");
+    fs::write(vault_root.join("audit"), b"not a directory").expect("create non-dir audit path");
+    let stop_payload = json!({
+        "session_id": "unreadable-state",
+        "hook_event_name": "Stop",
+        "last_assistant_message": "done"
+    })
+    .to_string();
+    let out = ws.run_veriguard(&["audit-intent"], Some(&stop_payload));
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "unreadable pending-audit state must fail closed with exit 2. stderr={err}"
+    );
+    assert!(
+        err.contains("FAIL-CLOSED"),
+        "expected fail-closed diagnostic. stderr={err}"
+    );
+}
+
+#[test]
+fn post_tool_ml_lint_does_not_block_on_vault_lock() {
+    let ws = TestWorkspace::new("post_tool_vault_lock");
+    ws.write_file(
+        "src/train.py",
+        "def train_step(model, x):\n    x = x.detach()\n    return x\n",
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let guard = veriguard::vault::lock_project_vault(&cfg, &ws.project_dir)
+        .expect("hold the project vault lock");
+    let payload = json!({
+        "session_id": "post-tool-lock",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let mut child = Command::new(veriguard_bin())
+        .arg("--project-root")
+        .arg(&ws.project_dir)
+        .arg("post-tool")
+        .current_dir(&ws.project_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn post-tool");
+    child
+        .stdin
+        .take()
+        .expect("post-tool stdin")
+        .write_all(payload.as_bytes())
+        .expect("write post-tool stdin");
+    let status = wait_for_exit(&mut child, Duration::from_secs(3));
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let status = status.expect("post-tool must not block on the vault lock before ML lint");
+    assert!(
+        status.success(),
+        "post-tool warning must exit 0; status={status:?}"
+    );
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("post-tool stderr")
+        .read_to_string(&mut stderr)
+        .expect("read post-tool stderr");
+    assert!(
+        stderr.contains("SILENT_GRADIENT_DETACHMENT") || stderr.contains("detach"),
+        "ML lint finding must be emitted while the vault lock is held: {stderr}"
+    );
+    drop(guard);
 }
 
 // ============================================================================

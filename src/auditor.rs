@@ -365,20 +365,46 @@ pub fn record_session_activity(
     fs::write(&path, body.as_bytes())?;
     // Independently refresh Vault session liveness so retention can clean up
     // snapshots once Stop closes the session even if pending audit state stays.
-    crate::vault::record_session_live(config, project_root, session_id)?;
+    // Use a non-blocking lock attempt so post-tool ML lint never waits behind a
+    // long restore/prune holding the Vault lock.
+    let _ = crate::vault::try_record_session_live(config, project_root, session_id)?;
     Ok(())
 }
 
 /// Check whether the current session has recorded auditable code/command activity since
 /// the last cleared audit or session start.
+pub fn try_has_session_activity(
+    config: &Config,
+    project_root: &Path,
+    session_id: Option<&str>,
+) -> Result<bool> {
+    let path = crate::vault::checked_audit_marker_path(
+        config,
+        project_root,
+        session_id,
+        "activity",
+        false,
+    )?;
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(VeriGuardError::Vault(format!(
+            "pending audit marker {} is not a regular file",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(VeriGuardError::Vault(format!(
+            "failed to inspect pending audit marker {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 pub fn has_session_activity(
     config: &Config,
     project_root: &Path,
     session_id: Option<&str>,
 ) -> bool {
-    crate::vault::checked_audit_marker_path(config, project_root, session_id, "activity", false)
-        .map(|path| path.is_file())
-        .unwrap_or(false)
+    try_has_session_activity(config, project_root, session_id).unwrap_or(false)
 }
 
 /// Clear the session activity marker so subsequent plain Q&A turns do not re-trigger audits.
@@ -417,7 +443,13 @@ pub fn audit_intent(
     payload: &HookPayload,
 ) -> Result<HookDecision> {
     let result = audit_intent_inner(config, project_root, payload);
-    if matches!(&result, Ok(decision) if !decision.is_block()) {
+    let stop_allowed = match &result {
+        Ok(decision) => !decision.is_block(),
+        // With fail_closed=false the CLI returns exit 0 (WARN) for an audit
+        // error, which lets the host end the turn; clear liveness accordingly.
+        Err(_) => !config.general.fail_closed,
+    };
+    if stop_allowed {
         crate::vault::clear_session_live(config, project_root, payload.session_id.as_deref());
     }
     result
@@ -434,7 +466,9 @@ fn audit_intent_inner(
     }
 
     // Only audit turns where the agent actually edited code or ran commands.
-    if !has_session_activity(config, project_root, payload.session_id.as_deref()) {
+    // Errors inspecting pending-audit state propagate (fail-closed) rather than
+    // being treated as "no activity".
+    if !try_has_session_activity(config, project_root, payload.session_id.as_deref())? {
         return Ok(HookDecision::Allow);
     }
 
@@ -2366,6 +2400,37 @@ mod tests {
             "expected Auditor error, got {err2:?}"
         );
 
+        // 3. fail_closed = false maps an audit error to exit 0 (WARN), which
+        // lets the host close the turn; liveness must be cleared even though
+        // audit_intent returns Err to the CLI layer.
+        let mut open_cfg = Config::default();
+        open_cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        open_cfg.general.fail_closed = false;
+        open_cfg.cross_auditor.enabled = true;
+        open_cfg.cross_auditor.provider = AuditorProvider::Google;
+        open_cfg.cross_auditor.api_key_env = "VERIGUARD_NONEXISTENT_TEST_KEY_999".to_string();
+        record_session_activity(&open_cfg, &root, Some("fail-open-test"), "Bash").unwrap();
+        assert!(crate::vault::is_session_live(
+            &open_cfg,
+            &root,
+            Some("fail-open-test")
+        ));
+        let open_payload = HookPayload::from_json_str(
+            r#"{"session_id":"fail-open-test","last_assistant_message":"done"}"#,
+        )
+        .unwrap();
+        let err3 = audit_intent(&open_cfg, &root, &open_payload)
+            .expect_err("missing API key must still return Err internally");
+        assert!(matches!(err3, VeriGuardError::Auditor(_)));
+        assert!(
+            !crate::vault::is_session_live(&open_cfg, &root, Some("fail-open-test")),
+            "fail-open audit error must clear liveness because the host allows the turn to close"
+        );
+        assert!(
+            has_session_activity(&open_cfg, &root, Some("fail-open-test")),
+            "fail-open audit error preserves pending-audit state"
+        );
+
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(&root);
     }
@@ -2549,6 +2614,11 @@ mod tests {
             "a blocked Stop keeps liveness because the session may continue"
         );
 
+        // Closing liveness after a capped/ended turn must preserve pending
+        // audit state so the next Stop still audits the unapproved work.
+        crate::vault::clear_session_live(&cfg, &root, Some("qa-gate-session"));
+        assert!(has_session_activity(&cfg, &root, Some("qa-gate-session")));
+
         // 3. Re-audit after fix -> PASS clears the marker and liveness.
         let d3 = audit_intent(&cfg, &root, &payload).unwrap();
         assert_eq!(d3, HookDecision::Allow);
@@ -2566,6 +2636,28 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
         let _ = server_handle.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_pending_audit_state_fails_closed() {
+        let root = unique_temp_dir("activity_unreadable");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.cross_auditor.enabled = true;
+        let vault_root = crate::vault::project_vault_dir(&cfg, &root);
+        fs::create_dir_all(&vault_root).unwrap();
+        // A regular `audit` file makes pending-marker inspection fail.
+        fs::write(vault_root.join("audit"), b"not a directory").unwrap();
+        let payload =
+            HookPayload::from_json_str(r#"{"session_id":"unreadable","hook_event_name":"Stop"}"#)
+                .unwrap();
+        let err = audit_intent(&cfg, &root, &payload)
+            .expect_err("an unreadable pending-audit state must fail closed");
+        assert!(
+            format!("{err}").contains("audit") || format!("{err}").contains("marker"),
+            "expected marker inspection error, got {err:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
