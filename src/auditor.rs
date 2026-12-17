@@ -105,6 +105,7 @@ struct CollectedDiff {
     body: String,
     untracked_files: Vec<UntrackedFileSummary>,
     notes: Vec<String>,
+    rename_exclusions: Vec<String>,
 }
 
 /// Content classification for a project file opened through the safe reader.
@@ -985,6 +986,7 @@ pub fn assemble_audit_input(
         project_root,
         repo_state,
         &config.cross_auditor.contract_file,
+        &collected.rename_exclusions,
     )?;
     let ml_findings =
         ml_linter::load_session_findings(config, project_root, payload.session_id.as_deref())?;
@@ -1253,13 +1255,26 @@ const SENSITIVE_TRACKED_GLOBS: &[&str] = &[
     "**/.kube/**",
 ];
 
+/// Case-preserving forward-slash path used for git pathspec arguments.
+fn git_exclusion_path(rel: &Path) -> String {
+    policy::to_forward_slash(&policy::strip_verbatim_prefix(rel))
+}
+
+/// Case-folded comparison key on Windows for matching collected paths.
 fn relative_path_key(rel: &Path) -> String {
-    let normalized = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
+    let normalized = git_exclusion_path(rel);
     if cfg!(windows) {
         normalized.to_ascii_lowercase()
     } else {
         normalized
     }
+}
+
+fn path_matches_exclusions(rel: &Path, exclusions: &[String]) -> bool {
+    let key = relative_path_key(rel);
+    exclusions
+        .iter()
+        .any(|excluded| relative_path_key(Path::new(excluded)) == key)
 }
 
 fn tracked_path_excluded(
@@ -1291,10 +1306,33 @@ fn collect_rename_exclusions(
 ) -> Result<Vec<String>> {
     let commands: &[&[&str]] = match state {
         RepoState::NotGit => &[],
-        RepoState::Head => &[&["diff", "HEAD", "-M", "--name-status", "-z"]],
+        RepoState::Head => &[&[
+            "diff",
+            "HEAD",
+            "-M",
+            "-C",
+            "--find-copies-harder",
+            "--name-status",
+            "-z",
+        ]],
         RepoState::NoHead => &[
-            &["diff", "--cached", "-M", "--name-status", "-z"],
-            &["diff", "-M", "--name-status", "-z"],
+            &[
+                "diff",
+                "--cached",
+                "-M",
+                "-C",
+                "--find-copies-harder",
+                "--name-status",
+                "-z",
+            ],
+            &[
+                "diff",
+                "-M",
+                "-C",
+                "--find-copies-harder",
+                "--name-status",
+                "-z",
+            ],
         ],
     };
     let mut exclusions = Vec::new();
@@ -1323,14 +1361,15 @@ fn collect_rename_exclusions(
                 if tracked_path_excluded(&first, managed_prefixes, configured_key_rel)
                     || tracked_path_excluded(&second, managed_prefixes, configured_key_rel)
                 {
-                    exclusions.push(relative_path_key(&first));
-                    exclusions.push(relative_path_key(&second));
+                    exclusions.push(git_exclusion_path(&first));
+                    exclusions.push(git_exclusion_path(&second));
                 }
             }
         }
     }
     exclusions.sort();
     exclusions.dedup();
+    exclusions.retain(|path| !path.is_empty());
     Ok(exclusions)
 }
 
@@ -1651,6 +1690,7 @@ fn collect_git_diff(
         body,
         untracked_files,
         notes,
+        rename_exclusions,
     })
 }
 
@@ -1869,6 +1909,7 @@ fn collect_modified_markdown_files(
     project_root: &Path,
     state: RepoState,
     contract_file: &str,
+    rename_exclusions: &[String],
 ) -> Result<Vec<(String, String)>> {
     if state == RepoState::NotGit {
         return Ok(Vec::new());
@@ -1900,6 +1941,9 @@ fn collect_modified_markdown_files(
             let _ = entries.next();
         }
         let rel = path_from_git_bytes(&entry[3..]);
+        if path_matches_exclusions(&rel, rename_exclusions) {
+            continue;
+        }
         if is_managed_relative_path(&rel, &managed_prefixes) {
             continue;
         }
@@ -3976,6 +4020,7 @@ mod tests {
             &root,
             state,
             "RESEARCH_CONTRACT.md",
+            &[],
         )
         .unwrap();
         assert!(

@@ -254,7 +254,11 @@ detect_benchmark_gaming = true
 # (.env* incl. .envrc, credentials*, secret*, id_rsa*, *.key/*.pem, and secrets/,
 # .ssh/, .aws/, .gnupg/, .kube/ directories) are excluded from tracked, staged, and
 # untracked input; rename/copy groups with either endpoint excluded are dropped
-# whole. Symlinks are never followed; the configured contract file is canonicalized
+# whole (-M -C --find-copies-harder), using original Git path casing, and the
+# same exclusion set covers the modified-Markdown collector. Path rules cannot
+# detect sensitive content after a large modification/move below Git's similarity
+# threshold; keep external review disabled or avoid storing secrets in the working
+# tree. Symlinks are never followed; the configured contract file is canonicalized
 # under the project root and re-checked against sensitive/managed/key exclusions
 # (unsafe traversal fails closed). Disabled means no outbound request.
 # Provider/network/timeout/key/verdict failures are a non-blocking WARN (exit 0);
