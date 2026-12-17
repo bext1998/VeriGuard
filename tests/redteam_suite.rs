@@ -4209,6 +4209,107 @@ fn preset_rerun_preserves_detector_settings_and_does_not_rewrite_unchanged_confi
 }
 
 // ============================================================================
+// #41 review: scan --apply creates missing config; validation precedes no-op
+// ============================================================================
+#[test]
+fn scan_apply_creates_missing_config_even_without_suggestions() {
+    let ws = TestWorkspace::new("scan_apply_missing_config");
+    let config_path = ws.project_dir.join("veriguard.toml");
+    fs::remove_file(&config_path).expect("remove fixture config");
+    assert!(!config_path.exists());
+
+    let first = ws.run_veriguard(&["scan", "--apply"], None);
+    let first_err = stderr_str(&first);
+    assert_eq!(
+        exit_code(&first),
+        0,
+        "scan --apply in an empty project must create the config. stderr={first_err}"
+    );
+    assert!(
+        config_path.exists(),
+        "scan --apply must create veriguard.toml even when there are no suggestions"
+    );
+    let cfg = Config::load(Some(&config_path), &ws.project_dir).expect("load created Core config");
+    assert!(cfg.general.fail_closed);
+    assert!(
+        !cfg.ml_linter.enabled,
+        "created Core config keeps ML lint disabled by default"
+    );
+    assert!(
+        !cfg.cross_auditor.enabled,
+        "created Core config keeps external model review off"
+    );
+
+    // Once the config exists and has no changes, a rerun must not rewrite it.
+    let marked = format!(
+        "{}# sentinel: existing no-op scan --apply must not rewrite\n",
+        fs::read_to_string(&config_path).expect("read created config")
+    );
+    fs::write(&config_path, &marked).expect("write marked config");
+    let second = ws.run_veriguard(&["scan", "--apply"], None);
+    assert_eq!(
+        exit_code(&second),
+        0,
+        "no-op scan --apply must succeed. stderr={}",
+        stderr_str(&second)
+    );
+    assert_eq!(
+        fs::read_to_string(&config_path).expect("read config after rerun"),
+        marked,
+        "existing unchanged config must not be rewritten"
+    );
+}
+
+#[test]
+fn scan_preset_validates_invalid_config_before_no_change_return() {
+    let ws = TestWorkspace::new("scan_preset_validate_no_change");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            r#"[general]
+fail_closed = true
+desktop_alert = false
+vault_dir = "{vault_dir}"
+
+[protection]
+grant_ttl_secs = 0
+
+[ml_linter]
+enabled = true
+
+[cross_auditor]
+enabled = false
+
+[[protection.rules]]
+paths = ["RESEARCH_CONTRACT.md", "golden/**"]
+tier = "locked"
+
+[[protection.rules]]
+paths = ["eval/**", "benchmarks/**", "data/raw/**", "tests/**"]
+tier = "locked"
+"#
+        ),
+    );
+
+    let out = ws.run_veriguard(&["scan", "--preset", "ml-research"], None);
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "invalid config must still fail semantic validation before no-change return. stderr={err}"
+    );
+    assert!(
+        err.contains("grant_ttl_secs"),
+        "validation error must name grant_ttl_secs. stderr={err}"
+    );
+    assert!(
+        !stdout_str(&out).contains("設定已是最新"),
+        "invalid config must not be reported as up to date"
+    );
+}
+
+// ============================================================================
 // Compatibility: explicitly written [immutable].paths behave exactly as before
 // ==========================================================================
 #[test]

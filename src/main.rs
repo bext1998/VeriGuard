@@ -1982,15 +1982,18 @@ fn run_scan(
         let applied_scan = scanner::apply_suggestions(&mut cfg, &scan.suggestions);
         applied += applied_scan;
     }
-    if cfg == *config {
+    cfg.validate()
+        .map_err(|errs| veriguard::VeriGuardError::Config(errs.join("; ")))?;
+    // Only an existing, semantically valid config with no changes may skip
+    // writing. A missing config must still be created (Core initialization),
+    // even when the scanner has no new suggestions to merge.
+    if config_path.exists() && cfg == *config {
         println!(
             "沒有需要寫入的變更：{}（設定已是最新）",
             config_path.display()
         );
         return Ok(());
     }
-    cfg.validate()
-        .map_err(|errs| veriguard::VeriGuardError::Config(errs.join("; ")))?;
     cfg.save(config_path)?;
     auditlog::try_append_event(
         config,
