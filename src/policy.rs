@@ -1134,6 +1134,7 @@ pub fn evaluate_pre_tool(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<HookDecision> {
+    payload.validate_apply_patch_change_data()?;
     // Read/search tools are normally exempt from write policies, but the human
     // approval token is never readable by an agent-facing tool.
     if is_read_only_tool(payload) && payload_references_approve_token(config, project_root, payload)
@@ -1865,6 +1866,16 @@ mod tests {
         let root = test_root();
         let patch = "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr=1\n+lr=2\n*** Update File: tests/test_core.py\n@@\n-assert False\n+assert True\n*** End Patch\n";
         let payload = make_payload("apply_patch", serde_json::json!({ "patch": patch }));
+        let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
+        assert!(decision.is_block());
+    }
+
+    #[test]
+    fn blocks_official_codex_apply_patch_command_targeting_locked_file() {
+        let cfg = research_config();
+        let root = test_root();
+        let patch = "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr=1\n+lr=2\n*** Update File: tests/test_core.py\n@@\n-assert False\n+assert True\n*** End Patch\n";
+        let payload = make_payload("apply_patch", serde_json::json!({ "command": patch }));
         let decision = evaluate_pre_tool(&cfg, &root, &payload).unwrap();
         assert!(decision.is_block());
     }

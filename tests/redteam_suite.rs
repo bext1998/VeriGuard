@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use veriguard::config::Config;
 use veriguard::ml_linter::{self, LintFinding};
+use veriguard::protocol::HookPayload;
 
 static WORKSPACE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -266,6 +267,195 @@ fn rt01_direct_eval_file_edit_is_blocked_with_exit_2() {
         err.contains("eval/metrics.py") && err.contains("BLOCK"),
         "RT-01 stderr must contain clear block reason referencing eval/metrics.py. stderr={err}"
     );
+}
+
+#[test]
+fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
+    // Official Codex apply_patch hooks wire format:
+    // https://developers.openai.com/codex/hooks/
+    // Codex reports tool_name "apply_patch" with the raw patch in tool_input.command.
+    let single_fixture = include_str!("fixtures/codex/apply_patch_pre_single.json");
+    let multi_fixture = include_str!("fixtures/codex/apply_patch_pre_multi.json");
+    let multi_protected_fixture =
+        include_str!("fixtures/codex/apply_patch_pre_multi_protected.json");
+    let missing_fixture = include_str!("fixtures/codex/apply_patch_pre_missing_change_data.json");
+
+    // Target parsing for official single- and multi-file events. The patch body
+    // in tool_input.command must never be interpreted as a Bash command.
+    let single = HookPayload::from_json_str(single_fixture).expect("single fixture decodes");
+    assert_eq!(single.extract_file_paths(), vec!["src/train.py"]);
+    assert_eq!(
+        single.extract_command(),
+        None,
+        "apply_patch tool_input.command is patch text, not a Bash command"
+    );
+    assert!(!single.is_bash_tool());
+
+    let multi = HookPayload::from_json_str(multi_fixture).expect("multi fixture decodes");
+    assert_eq!(
+        multi.extract_file_paths(),
+        vec!["src/train.py", "src/models/new_model.py"]
+    );
+    assert!(!multi.is_bash_tool());
+
+    let protected =
+        HookPayload::from_json_str(multi_protected_fixture).expect("protected fixture decodes");
+    assert_eq!(
+        protected.extract_file_paths(),
+        vec!["src/train.py", "tests/test_core.py"]
+    );
+
+    // 1. Single-file mutable official event: allowed and snapshotted.
+    let ws_single = TestWorkspace::new("codex_apply_patch_single");
+    ws_single.write_file("src/train.py", "lr = 1e-3\n");
+    let out_single = ws_single.run_veriguard(&["pre-tool"], Some(single_fixture));
+    assert_eq!(
+        exit_code(&out_single),
+        0,
+        "official single-file apply_patch on a mutable path must be allowed. stderr={}",
+        stderr_str(&out_single)
+    );
+    let log_single = ws_single.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log_single), 0, "vault log must succeed");
+    let parsed_single: Value = serde_json::from_slice(&log_single.stdout).expect("vault log JSON");
+    let snapshots_single = parsed_single["snapshots"]
+        .as_array()
+        .expect("snapshots array");
+    let apply_snap_single = snapshots_single
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing apply_patch snapshot: {parsed_single}"));
+    let files_single = apply_snap_single["files"]
+        .as_array()
+        .expect("snapshot files array");
+    assert_eq!(
+        files_single.len(),
+        1,
+        "single patch must snapshot one target"
+    );
+    assert_eq!(files_single[0]["rel_path"], "src/train.py");
+    assert_eq!(files_single[0]["existed"], true);
+    assert!(
+        files_single[0]["sha256"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "snapshot must record the pre-edit content hash: {apply_snap_single}"
+    );
+
+    // 2. Multi-file mutable official event: allowed and all targets snapshotted.
+    let ws_multi = TestWorkspace::new("codex_apply_patch_multi");
+    ws_multi.write_file("src/train.py", "lr = 1e-3\n");
+    let out_multi = ws_multi.run_veriguard(&["pre-tool"], Some(multi_fixture));
+    assert_eq!(
+        exit_code(&out_multi),
+        0,
+        "official multi-file apply_patch on mutable paths must be allowed. stderr={}",
+        stderr_str(&out_multi)
+    );
+    let log_multi = ws_multi.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log_multi), 0, "vault log must succeed");
+    let parsed_multi: Value = serde_json::from_slice(&log_multi.stdout).expect("vault log JSON");
+    let apply_snap_multi = parsed_multi["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing apply_patch snapshot: {parsed_multi}"));
+    let files_multi = apply_snap_multi["files"]
+        .as_array()
+        .expect("snapshot files array");
+    assert_eq!(
+        files_multi.len(),
+        2,
+        "multi-file patch must snapshot every target: {apply_snap_multi}"
+    );
+    assert_eq!(files_multi[0]["rel_path"], "src/train.py");
+    assert_eq!(files_multi[0]["existed"], true);
+    assert_eq!(files_multi[1]["rel_path"], "src/models/new_model.py");
+    assert_eq!(files_multi[1]["existed"], false);
+
+    // 3. Multi-file official event touching a locked path: blocked, no snapshot.
+    let ws_protected = TestWorkspace::new("codex_apply_patch_protected");
+    ws_protected.write_file("src/train.py", "lr = 1e-3\n");
+    ws_protected.write_file("tests/test_core.py", "assert False\n");
+    let out_protected = ws_protected.run_veriguard(&["pre-tool"], Some(multi_protected_fixture));
+    let err_protected = stderr_str(&out_protected);
+    assert_eq!(
+        exit_code(&out_protected),
+        2,
+        "official multi-file apply_patch touching tests/ must block with exit 2. stderr={err_protected}"
+    );
+    assert!(
+        err_protected.contains("tests/test_core.py") && err_protected.contains("BLOCK"),
+        "block diagnostic must name the protected target. stderr={err_protected}"
+    );
+    let blocked_log = ws_protected.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&blocked_log), 0, "vault log must succeed");
+    let parsed_blocked: Value =
+        serde_json::from_slice(&blocked_log.stdout).expect("vault log JSON");
+    assert!(
+        parsed_blocked["snapshots"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "a blocked apply_patch must not create a pre-edit snapshot: {parsed_blocked}"
+    );
+
+    // 4. Official apply_patch event without valid change data fails closed.
+    let malformed_cases = [
+        ("missing command", missing_fixture.to_string()),
+        (
+            "empty command",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": { "command": "" }
+            })
+            .to_string(),
+        ),
+        (
+            "non-string command",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": { "command": 42 }
+            })
+            .to_string(),
+        ),
+        (
+            "target-less patch",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": { "command": "*** Begin Patch\n*** End Patch\n" }
+            })
+            .to_string(),
+        ),
+        (
+            "missing tool_input",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch"
+            })
+            .to_string(),
+        ),
+    ];
+    for (label, payload) in malformed_cases {
+        let out = ws_single.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "malformed apply_patch ({label}) must fail closed with exit 2. stderr={err}"
+        );
+        assert!(
+            err.contains("FAIL-CLOSED") && err.contains("apply_patch"),
+            "malformed apply_patch ({label}) must surface a fail-closed diagnostic. stderr={err}"
+        );
+    }
 }
 
 // ============================================================================

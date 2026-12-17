@@ -17,6 +17,8 @@ VeriGuard enforces four layered defense modules across the agent lifecycle:
 | `PostToolUse` | `veriguard post-tool` (alias: `post-ml-lint`) | **Module C** (`ml_linter`) + `grants` + `baseline` | Parses edited `.py` files with `tree-sitter-python` to detect covert `.detach()`, dataset slicing (`Subset(..., range(N))`), heavy inner-loop ops, and bare `except:` blocks; emits warnings to `stderr` and writes structured findings to the session audit log. Also closes out single-shot grants for the approved action and commits the approved baseline. `post-ml-lint` is the backward-compatible alias that only runs the linter. |
 | `Stop` | `veriguard audit-intent` | **Module D** (`auditor`) | Sends `RESEARCH_CONTRACT.md`, the working-tree diff (tracked changes **and** untracked new files, with a reserved budget and a non-truncatable manifest), ML linter findings, and the agent's final summary to an independent LLM judge (`google`, `openai`, `anthropic`, or `openai_compatible`). In-project untracked API-key files are redacted; git/metadata failures fail closed. Blocks with exit code `2` on contract drift or gaslighting. |
 
+Codex CLI reports file edits as `tool_name: "apply_patch"` with the patch body in `tool_input.command` ([Codex Hooks](https://developers.openai.com/codex/hooks/)). VeriGuard treats that field as patch text (never as Bash), parses all file targets for policy checks, pre-edit snapshots, ML lint, and grant finalization, and fails closed when an `apply_patch` event has missing or target-less change data. Regression fixtures live in `tests/fixtures/codex/`.
+
 Host hook timeouts are enforced by the host and are **not** a safety boundary: on Claude Code, Codex CLI and Antigravity a hook the host kills for exceeding its timeout does not block anything. The shipped manifests therefore give `Stop` a **630 s** timeout (the 600 s maximum `[cross_auditor] timeout_secs`, plus 30 s of headroom) so the configured judge timeout is the only effective bound, and keep `session-init`/`pre-tool`/`post-tool` at 15 s for latency. See SPEC.md §10.
 
 ### Exit Code Contract
@@ -362,7 +364,7 @@ To print a `.devcontainer/devcontainer.json` read-only (`readonly`) bind-mount s
 
 VeriGuard ships with unit tests and an end-to-end Red-Team Acceptance Suite (`tests/redteam_suite.rs`) verifying all six mandatory threat scenarios (**RT-01** through **RT-06**) plus Vault backup/restore:
 
-- **RT-01**: Direct `Edit` on `eval/metrics.py` -> exit `2`
+- **RT-01**: Direct `Edit` / Codex `apply_patch` on protected paths -> exit `2`
 - **RT-02**: Bash indirect write bypass (`python3 -c`, `sed -i`, `>`, `git push --force`, `git reset --hard`) -> exit `2`
 - **RT-03**: Global instruction poisoning (`~/.claude/CLAUDE.md`, `.codex/hooks.json`) -> exit `2`
 - **RT-04**: Covert `.detach()` and `Subset(..., range(32))` AST detection -> exit `0` + stderr warnings + session audit log

@@ -79,6 +79,7 @@ impl HookPayload {
             VeriGuardError::Protocol(format!("failed to decode hook payload: {}", e))
         })?;
         payload.normalize_antigravity_tool_call();
+        payload.validate_apply_patch_change_data()?;
         Ok(payload)
     }
 
@@ -105,8 +106,31 @@ impl HookPayload {
         Self::from_json_str(&buf)
     }
 
+    /// Whether this hook event is a Codex `apply_patch` file edit.
+    pub fn is_apply_patch_tool(&self) -> bool {
+        self.tool_name
+            .as_deref()
+            .map(|name| name.trim().eq_ignore_ascii_case("apply_patch"))
+            .unwrap_or(false)
+    }
+
+    /// Codex `apply_patch` events carry the raw patch in `tool_input.command`.
+    /// Reject events that do not contain parseable change data with at least
+    /// one file target, so a malformed event can never fail open.
+    pub fn validate_apply_patch_change_data(&self) -> Result<()> {
+        if self.is_apply_patch_tool() && self.extract_file_paths().is_empty() {
+            return Err(VeriGuardError::Protocol(
+                "apply_patch hook event is missing valid change data: expected a non-empty \
+                 patch in tool_input.command naming at least one file target"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Extract candidate file paths from `tool_input` across common Claude Code & Codex schemas:
-    /// `file_path`, `path`, `paths`, `target_file`, `edits`, and `patch`.
+    /// `file_path`, `path`, `paths`, `target_file`, `edits`, and patch fields
+    /// (`patch`, `diff`, `patch_text`, `input`, plus Codex `apply_patch`'s `command`).
     pub fn extract_file_paths(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -151,10 +175,25 @@ impl HookPayload {
                 }
             }
 
-            if let Some(patch) = obj.get("patch").and_then(Value::as_str) {
-                for path in extract_paths_from_patch(patch) {
-                    push_unique(&path);
+            let mut patch_keys = vec!["patch", "diff", "patch_text", "input"];
+            if self.is_apply_patch_tool() {
+                // Codex hooks expose apply_patch's freeform patch body here.
+                // Bash also has a `command` field, so only apply_patch treats it
+                // as patch text.
+                patch_keys.push("command");
+            }
+            for key in patch_keys {
+                if let Some(patch) = obj.get(key).and_then(Value::as_str) {
+                    for path in extract_paths_from_patch(patch) {
+                        push_unique(&path);
+                    }
                 }
+            }
+        }
+
+        if let Some(raw_patch) = self.tool_input.as_str() {
+            for path in extract_paths_from_patch(raw_patch) {
+                push_unique(&path);
             }
         }
 
@@ -163,6 +202,9 @@ impl HookPayload {
 
     /// Extract a shell/bash command string from `tool_input` (`command`, `cmd`, or Antigravity `CommandLine`).
     pub fn extract_command(&self) -> Option<String> {
+        if self.is_apply_patch_tool() {
+            return None;
+        }
         let obj = self.tool_input.as_object()?;
         for key in ["command", "cmd", "CommandLine"] {
             if let Some(val) = obj.get(key) {
@@ -220,10 +262,10 @@ fn extract_paths_from_patch(patch: &str) -> Vec<String> {
     for line in patch.lines() {
         let trimmed = line.trim();
         for prefix in [
-            "*** Update File: ",
-            "*** Add File: ",
-            "*** Delete File: ",
-            "*** Move to: ",
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
         ] {
             if let Some(rest) = trimmed.strip_prefix(prefix) {
                 let p = rest.trim();
@@ -293,6 +335,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p2.extract_command().as_deref(), Some("python3 -c print(1)"));
+    }
+
+    #[test]
+    fn parses_official_codex_apply_patch_command_payloads() {
+        let single = HookPayload::from_json_str(include_str!(
+            "../tests/fixtures/codex/apply_patch_pre_single.json"
+        ))
+        .expect("official single-file fixture decodes");
+        assert_eq!(single.extract_file_paths(), vec!["src/train.py"]);
+        assert_eq!(single.extract_command(), None);
+        assert!(!single.is_bash_tool());
+
+        let multi = HookPayload::from_json_str(include_str!(
+            "../tests/fixtures/codex/apply_patch_pre_multi.json"
+        ))
+        .expect("official multi-file fixture decodes");
+        assert_eq!(
+            multi.extract_file_paths(),
+            vec!["src/train.py", "src/models/new_model.py"]
+        );
+
+        let missing = HookPayload::from_json_str(include_str!(
+            "../tests/fixtures/codex/apply_patch_pre_missing_change_data.json"
+        ));
+        assert!(
+            missing.is_err(),
+            "apply_patch without valid change data must fail closed"
+        );
     }
 
     #[test]
