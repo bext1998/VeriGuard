@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { apply } from '../index.js'
@@ -245,6 +245,40 @@ test('tools/post-execute runs post-tool grant finalization when mlLint is disabl
     'mlLint=false must skip only the ML linter when running post-tool',
   )
   assert.equal(nextCalled, true)
+  assert.equal(decision.kind, 'accept')
+})
+
+
+test('tools/post-execute includes PowerShell write targets for grant finalization', async () => {
+  const fake = createFakeSubprocess((spec) => {
+    if (spec.argv.includes('post-tool')) return { exitCode: 0 }
+    return { exitCode: 0 }
+  })
+  const host = createFakeHost(fake, () => project.root, 'pwsh-post-target-session')
+  await apply(host.ctx, {
+    binary: 'veriguard',
+    mlLint: false,
+    intentAudit: false,
+    sessionInit: false,
+  })
+  const decision = await host.listeners.get('tools/post-execute')({
+    name: 'pwsh',
+    arguments: { command: 'Set-Content -Path eval/metrics.py -Value 1.0' },
+    agent: host.agent,
+    signal: new AbortController().signal,
+  }, {
+    isError: false,
+    value: undefined,
+    content: [{ type: 'text', text: 'pwsh done' }],
+  }, async () => ({ kind: 'accept' }))
+  const spawn = fake.spawns.find(entry => entry.argv.includes('post-tool'))
+  assert.ok(spawn, 'post-execute must invoke post-tool for pwsh')
+  const payload = JSON.parse(spawn.spec.stdio.stdin.data)
+  const files = payload.tool_input.files.map(entry => entry.file_path)
+  assert.ok(
+    files.includes(join(project.root, 'eval', 'metrics.py')),
+    `post-tool payload must carry PowerShell write targets: ${JSON.stringify(files)}`,
+  )
   assert.equal(decision.kind, 'accept')
 })
 
@@ -506,6 +540,177 @@ test('mlLint=false still finalizes a single-shot grant and updates the baseline'
       expectedSha,
       'mlLint=false must still commit the approved new content to the baseline',
     )
+  } finally {
+    local.cleanup()
+    await mount({ binary: VERIGUARD_BIN })
+  }
+})
+
+test('mlLint=false finalizes a PowerShell single-shot grant through post-tool targets', async () => {
+  const local = createProject()
+  try {
+    await mount({
+      binary: VERIGUARD_BIN,
+      mlLint: false,
+      intentAudit: false,
+      sessionInit: false,
+    }, local.root)
+    const agent = makeAgent('pwsh-grant-session')
+    const target = join(local.root, 'eval', 'metrics.py')
+    const toolArgs = { command: 'Set-Content -Path eval/metrics.py -Value 1.0' }
+    const pre = listeners.get('tools/pre-execute')
+    const blocked = await pre({
+      name: 'pwsh',
+      arguments: toolArgs,
+      agent,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(blocked.kind, 'deny')
+    const requestId = blocked.reason.match(/veriguard approve ([0-9a-f]{16})/)?.[1]
+    assert.ok(requestId, `PowerShell block must include request id: ${blocked.reason}`)
+
+    const vaultProjectDir = readdirSync(local.vault)[0]
+    const token = '0123456789abcdef'.repeat(4)
+    writeFileSync(join(local.vault, vaultProjectDir, 'approve.token'), token)
+    execFileSync(VERIGUARD_BIN, [
+      '--project-root', local.root,
+      'approve', requestId,
+      '--reason', 'reviewed pwsh write',
+    ], {
+      env: { ...process.env, VERIGUARD_APPROVE_TOKEN: token },
+      stdio: 'pipe',
+    })
+
+    const allowed = await pre({
+      name: 'pwsh',
+      arguments: toolArgs,
+      agent,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(allowed.kind, 'allow')
+
+    const newContent = 'def accuracy(preds, labels):\n    return 1.0\n'
+    writeFileSync(target, newContent)
+    const post = listeners.get('tools/post-execute')
+    let nextCalled = false
+    const result = await post({
+      name: 'pwsh',
+      arguments: toolArgs,
+      agent,
+      signal: new AbortController().signal,
+    }, {
+      isError: false,
+      value: undefined,
+      content: [{ type: 'text', text: 'pwsh done' }],
+    }, async () => {
+      nextCalled = true
+      return { kind: 'accept' }
+    })
+    assert.equal(nextCalled, true)
+    assert.equal(result.kind, 'accept')
+    const baseline = JSON.parse(
+      readFileSync(join(local.vault, vaultProjectDir, 'baseline.json'), 'utf8'),
+    )
+    const expectedSha = createHash('sha256').update(newContent, 'utf8').digest('hex')
+    assert.equal(
+      baseline.entries['rel:eval/metrics.py']?.sha256,
+      expectedSha,
+      'PowerShell post hook must carry targets so the approved baseline is updated',
+    )
+  } finally {
+    local.cleanup()
+    await mount({ binary: VERIGUARD_BIN })
+  }
+})
+
+test('post-tool finalization ignores a consumed grant from another session', async () => {
+  const local = createProject()
+  try {
+    await mount({
+      binary: VERIGUARD_BIN,
+      mlLint: false,
+      intentAudit: false,
+      sessionInit: false,
+    }, local.root)
+    const agentA = makeAgent('grant-owner-session')
+    const target = join(local.root, 'eval', 'metrics.py')
+    const editArgs = {
+      file_path: target,
+      old_string: 'return 0.0',
+      new_string: 'return 1.0',
+    }
+    const pre = listeners.get('tools/pre-execute')
+    const blocked = await pre({
+      name: 'edit',
+      arguments: editArgs,
+      agent: agentA,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(blocked.kind, 'deny')
+    const requestId = blocked.reason.match(/veriguard approve ([0-9a-f]{16})/)?.[1]
+    assert.ok(requestId, `block reason must include request id: ${blocked.reason}`)
+    const vaultProjectDir = readdirSync(local.vault)[0]
+    const token = '0123456789abcdef'.repeat(4)
+    writeFileSync(join(local.vault, vaultProjectDir, 'approve.token'), token)
+    execFileSync(VERIGUARD_BIN, [
+      '--project-root', local.root,
+      'approve', requestId,
+      '--reason', 'reviewed',
+    ], {
+      env: { ...process.env, VERIGUARD_APPROVE_TOKEN: token },
+      stdio: 'pipe',
+    })
+    const consumed = await pre({
+      name: 'edit',
+      arguments: editArgs,
+      agent: agentA,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(consumed.kind, 'allow')
+    // Session A consumed the grant but never finalized it. Session B has
+    // preTool:false/mlLint:false and writes unrelated content to the same file.
+    await mount({
+      binary: VERIGUARD_BIN,
+      preTool: false,
+      mlLint: false,
+      intentAudit: false,
+      sessionInit: false,
+    }, local.root)
+    const agentB = makeAgent('other-session')
+    writeFileSync(target, 'def accuracy(preds, labels):\n    return 9.9\n')
+    let nextCalled = false
+    const postB = listeners.get('tools/post-execute')
+    const result = await postB({
+      name: 'edit',
+      arguments: { file_path: target },
+      agent: agentB,
+      signal: new AbortController().signal,
+    }, {
+      isError: false,
+      value: undefined,
+      content: [{ type: 'text', text: 'edit applied' }],
+    }, async () => {
+      nextCalled = true
+      return { kind: 'accept' }
+    })
+    assert.equal(nextCalled, true)
+    assert.equal(result.kind, 'accept')
+
+    const baselinePath = join(local.vault, vaultProjectDir, 'baseline.json')
+    if (existsSync(baselinePath)) {
+      const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'))
+      assert.equal(
+        baseline.entries['rel:eval/metrics.py'],
+        undefined,
+        'another session must not commit its content under the consumed grant',
+      )
+    }
+    const grantsDir = join(local.vault, vaultProjectDir, 'grants')
+    const grant = readdirSync(grantsDir)
+      .filter(name => name.endsWith('.json'))
+      .map(name => JSON.parse(readFileSync(join(grantsDir, name), 'utf8')))
+      .find(record => record.request_id === requestId)
+    assert.equal(grant?.state, 'consumed', 'foreign post-tool must not finalize the grant')
   } finally {
     local.cleanup()
     await mount({ binary: VERIGUARD_BIN })

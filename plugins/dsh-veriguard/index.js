@@ -287,6 +287,25 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * Extract PowerShell write targets using the same workdir resolution as the
+   * pre-check so post-tool grant finalization can resolve the identical paths.
+   * @param {object} exec - tool call.
+   * @param {{ root: string, configFile: string, cwd: string }} project - active project.
+   * @returns {{ base: string, targets: string[] } | null} write info, or null.
+   */
+  function powerShellWriteInfo(exec, project) {
+    const command = exec.arguments?.command
+    if (typeof command !== 'string' || command.trim() === '') return null
+    const workdir = exec.arguments?.workdir
+    const base = typeof workdir === 'string' && workdir.trim() !== ''
+      ? (isAbsolute(workdir) ? workdir : resolve(project.cwd, workdir))
+      : project.cwd
+    const targets = extractPowerShellWriteTargets(command, base)
+    if (targets.length === 0) return null
+    return { base, targets }
+  }
+
+  /**
    * Supplement VeriGuard's POSIX shell parser with a PowerShell write-target
    * check. VeriGuard remains the immutable-path authority: this only extracts
    * likely targets and asks `pre-tool` about them as a synthetic write.
@@ -296,20 +315,14 @@ export function apply(ctx, rawConfig) {
    * @returns {Promise<object | null>} a denial/cancel decision, or null to continue.
    */
   async function checkPowerShellWrites(exec, project, signal) {
-    const command = exec.arguments?.command
-    if (typeof command !== 'string' || command.trim() === '') return null
-    const workdir = exec.arguments?.workdir
-    const base = typeof workdir === 'string' && workdir.trim() !== ''
-      ? (isAbsolute(workdir) ? workdir : resolve(project.cwd, workdir))
-      : project.cwd
-    const targets = extractPowerShellWriteTargets(command, base)
-    if (targets.length === 0) return null
+    const info = powerShellWriteInfo(exec, project)
+    if (info === null) return null
     const payload = buildHookPayload({
       sessionId: exec.agent?.id,
-      cwd: base,
+      cwd: info.base,
       eventName: 'PreToolUse',
       toolName: 'Write',
-      toolInput: { files: targets.map(file_path => ({ file_path })) },
+      toolInput: { files: info.targets.map(file_path => ({ file_path })) },
     })
     const run = await runHook('pre-tool', payload, project, config.preToolTimeoutMs, signal)
     if (run.aborted) return { kind: 'cancel' }
@@ -400,7 +413,21 @@ export function apply(ctx, rawConfig) {
     const project = resolveProject(exec.agent)
     if (project === null) return next()
     if (exec.signal?.aborted === true) return next()
-    const toolInput = absolutizeToolInput(exec.arguments, project.cwd)
+    let toolInput = absolutizeToolInput(exec.arguments, project.cwd)
+    if (exec.name.toLowerCase() === 'pwsh') {
+      const info = powerShellWriteInfo(exec, project)
+      if (info !== null) {
+        const baseInput = toolInput !== null && typeof toolInput === 'object' ? toolInput : {}
+        const existingFiles = Array.isArray(baseInput.files) ? baseInput.files : []
+        toolInput = {
+          ...baseInput,
+          files: [
+            ...existingFiles,
+            ...info.targets.map(file_path => ({ file_path })),
+          ],
+        }
+      }
+    }
     // post-tool is a superset of post-ml-lint: it also finalizes single-shot
     // grants and updates the approved baseline. The binary itself decides when
     // the Python linter applies (`.py` targets only). When mlLint is false,

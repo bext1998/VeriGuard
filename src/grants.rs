@@ -1322,6 +1322,7 @@ pub fn finalize_after_tool(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let payload_session = payload.session_id.as_deref();
     let mut notes = Vec::new();
     for raw in &targets {
         let resolved = crate::policy::resolve_payload_target_path(raw, payload, project_root);
@@ -1330,6 +1331,13 @@ pub fn finalize_after_tool(
 
         for record in list(config, project_root) {
             if record.state != GrantState::Consumed {
+                continue;
+            }
+            // Only the session that consumed the grant may finalize it. Another
+            // session editing the same path must not commit its own content or
+            // close out this grant; content binding remains the approved
+            // old_sha256 check below.
+            if record.session_id.as_deref() != payload_session {
                 continue;
             }
             if !record_matches_path(&record, &rel, &resolved_str) {
@@ -2215,6 +2223,93 @@ mod tests {
             list_strict_bounded(&cfg, &project, None).is_err(),
             "strict scan must reject a mismatched journal entry"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn finalize_after_tool_requires_matching_session_and_content_binding() {
+        let (cfg, project, base) = setup("finalize_session_bind");
+        let file = project.join("tests/golden.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "acc = 0.9\n").unwrap();
+        let resolved = file.to_string_lossy().replace('\\', "/");
+        let sha = current_file_sha(&resolved).unwrap();
+        let pending = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/golden.json",
+                resolved_path: &resolved,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "Edit",
+                old_sha256: Some(&sha),
+                session_id: Some("session-a"),
+            },
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let lock = vault::lock_project_vault(&cfg, &project).unwrap();
+        let consumed =
+            consume_if_active_locked(&cfg, &project, &resolved, "tests/golden.json", Some(&sha))
+                .expect("session A consumes grant");
+        drop(lock);
+        assert_eq!(consumed.state, GrantState::Consumed);
+        fs::write(&file, "acc = 9.9\n").unwrap();
+
+        let payload_for = |session: &str| {
+            HookPayload::from_json_str(
+                &json!({
+                    "session_id": session,
+                    "hook_event_name": "PostToolUse",
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": "tests/golden.json" }
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let notes = finalize_after_tool(&cfg, &project, &payload_for("session-b")).unwrap();
+        assert!(
+            notes.is_empty(),
+            "foreign session must not finalize: {notes:?}"
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending.request_id).unwrap().state,
+            GrantState::Consumed,
+            "foreign session must leave the grant unfinalized"
+        );
+        assert!(
+            !vault::project_vault_dir(&cfg, &project)
+                .join("baseline.json")
+                .exists()
+                || !fs::read_to_string(
+                    vault::project_vault_dir(&cfg, &project).join("baseline.json")
+                )
+                .unwrap()
+                .contains("rel:tests/golden.json"),
+            "foreign session content must not enter the baseline"
+        );
+
+        let notes = finalize_after_tool(&cfg, &project, &payload_for("session-a")).unwrap();
+        assert!(
+            notes.iter().any(|note| note.contains("基準")),
+            "owning session must finalize content: {notes:?}"
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending.request_id).unwrap().state,
+            GrantState::Finalized
+        );
+        let baseline_raw =
+            fs::read_to_string(vault::project_vault_dir(&cfg, &project).join("baseline.json"))
+                .unwrap();
+        assert!(baseline_raw.contains("rel:tests/golden.json"));
         let _ = fs::remove_dir_all(&base);
     }
 }
