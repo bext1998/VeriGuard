@@ -41,7 +41,7 @@ This skill is the installable copy of `docs/agent-playbook.md`; keep them in syn
 | Show the machine-readable CLI contract | `veriguard help --json` |
 | Scan project for protection suggestions | `veriguard scan` |
 | Apply reviewed suggestions (writes veriguard.toml) | `veriguard scan --json --apply` |
-| Enable research protection (writes explicit rules) | `veriguard scan --preset ml-research` |
+| Enable research protection and research ML lint (writes explicit rules) | `veriguard scan --preset ml-research` |
 | Diagnose installation consistency (read-only) | `veriguard doctor` |
 | Inspect snapshots + disk usage | `veriguard vault log --limit 20` |
 | Machine-readable usage/snapshots | `veriguard vault log --json` |

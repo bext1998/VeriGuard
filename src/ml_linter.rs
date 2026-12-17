@@ -371,8 +371,12 @@ pub fn lint_post_tool(
     }
     msg.push_str(&log_status);
     msg.push_str(
-        "ACTION REQUIRED: Please explicitly justify whether each flagged change matches the user's \
-         instructions and research contract, or revert it immediately.",
+        "ACTION REQUIRED: Review each finding above, then either document/justify in your reply why \
+         the change is intentional and matches the user's instructions (and the research contract \
+         when one exists), or revert the flagged change now.\n\
+         WARN EFFECT: This is a non-blocking warning (exit code 0): the edit stays applied, is not \
+         automatically reverted, is stored in the session findings log, and is included in the next \
+         audit-intent review only if the cross-model auditor is explicitly enabled.",
     );
 
     Ok(HookDecision::Warn(msg))
@@ -1664,6 +1668,7 @@ def score_predictions(preds):
 
         let mut cfg = Config::default();
         cfg.general.vault_dir = vault_dir.to_string_lossy().to_string();
+        cfg.ml_linter.enabled = true;
 
         let payload = HookPayload::from_json_str(
             r#"{
@@ -1679,6 +1684,11 @@ def score_predictions(preds):
             HookDecision::Warn(msg) => {
                 assert!(msg.contains("SILENT_GRADIENT_DETACHMENT"), "msg={msg}");
                 assert!(msg.contains("SILENT_DATASET_TRUNCATION"), "msg={msg}");
+                assert!(msg.contains("ACTION REQUIRED"), "msg={msg}");
+                assert!(msg.contains("revert"), "msg={msg}");
+                assert!(msg.contains("non-blocking"), "msg={msg}");
+                assert!(msg.contains("exit code 0"), "msg={msg}");
+                assert!(msg.contains("edit stays applied"), "msg={msg}");
             }
             other => panic!("expected Warn, got {other:?}"),
         }
@@ -1889,6 +1899,7 @@ def score_predictions(preds):
         fs::create_dir_all(&project).unwrap();
         let mut cfg = Config::default();
         cfg.general.vault_dir = root.join("vault").to_string_lossy().to_string();
+        cfg.ml_linter.enabled = true;
         // A regular file occupies the configured directory path, so creating
         // `<blocked>/<project-hash>/` fails.
         fs::write(project.join("blocked"), "not a directory").unwrap();

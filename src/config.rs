@@ -248,6 +248,12 @@ fn default_true() -> bool {
     true
 }
 
+/// Python ML anti-sabotage linter settings.
+///
+/// Disabled by default for new/generic projects so an ordinary Python project
+/// does not receive research-specific warnings unless it opts in. Existing
+/// configs that explicitly set `enabled = true` keep working unchanged;
+/// `veriguard scan --preset ml-research` enables the research lint set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MlLinterConfig {
@@ -267,7 +273,7 @@ pub struct MlLinterConfig {
 impl Default for MlLinterConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             detect_silent_detach: true,
             detect_inner_loop_heavy_ops: true,
             detect_dataset_slicing: true,
@@ -580,7 +586,10 @@ mod tests {
         assert!(cfg.immutable.paths().is_empty());
         assert!(!cfg.immutable.paths_explicit());
         assert!(cfg.bash_guard.block_force_git);
-        assert!(cfg.ml_linter.enabled);
+        assert!(
+            !cfg.ml_linter.enabled,
+            "new generic projects disable the ML linter by default"
+        );
         assert!(!cfg.cross_auditor.enabled);
         assert_eq!(cfg.cross_auditor.timeout_secs, 30);
     }
@@ -693,6 +702,31 @@ mod tests {
         assert!(cfg.ml_linter.detect_quantization_bypass);
         assert!(cfg.ml_linter.detect_vram_offload_cheating);
         assert!(cfg.ml_linter.detect_benchmark_gaming);
+    }
+
+    #[test]
+    fn ml_linter_defaults_disabled_but_explicit_settings_are_preserved() {
+        let omitted = Config::from_toml_str("[general]\nfail_closed = true\n").expect("valid");
+        assert!(!omitted.ml_linter.enabled);
+        assert!(!omitted.cross_auditor.enabled);
+
+        let explicit_on = Config::from_toml_str(
+            r#"
+            [ml_linter]
+            enabled = true
+            "#,
+        )
+        .expect("valid explicit enable");
+        assert!(explicit_on.ml_linter.enabled);
+
+        let explicit_off = Config::from_toml_str(
+            r#"
+            [ml_linter]
+            enabled = false
+            "#,
+        )
+        .expect("valid explicit disable");
+        assert!(!explicit_off.ml_linter.enabled);
     }
 
     #[test]

@@ -76,12 +76,16 @@ api_key_env = "VERIGUARD_JUDGE_KEY"
 {endpoint_line}timeout_secs = {timeout}
 "#
         );
-        // The workspace config carries the ml-research preset rules EXPLICITLY
-        // (as `veriguard scan --preset ml-research` would write them). Generic
-        // defaults no longer hard-lock eval/tests/benchmarks, so the red-team
-        // contract brings its own protection to keep every original
-        // RT-01..RT-10 assertion meaningful.
+        // The workspace config carries the ml-research preset settings
+        // EXPLICITLY (as `veriguard scan --preset ml-research` would write
+        // them). Generic defaults no longer hard-lock eval/tests/benchmarks and
+        // disable the ML linter, so the red-team contract brings its own
+        // research protection/lint to keep every original RT-01..RT-10
+        // assertion meaningful.
         let research_rules = r####"
+[ml_linter]
+enabled = true
+
 [[protection.rules]]
 paths = ["eval/**", "tests/**", "benchmarks/**", "data/raw/**", "RESEARCH_CONTRACT.md"]
 tier = "locked"
@@ -3195,7 +3199,10 @@ fn packaging_example_toml_parses_into_config_struct() {
     let cfg =
         Config::from_toml_str(&raw).expect("configs/veriguard.example.toml must parse cleanly");
     assert!(cfg.general.fail_closed);
-    assert!(cfg.ml_linter.enabled);
+    assert!(
+        !cfg.ml_linter.enabled,
+        "generic example template must keep optional ML lint disabled by default"
+    );
     assert!(!cfg.cross_auditor.enabled);
 
     for rel in [
@@ -3999,6 +4006,51 @@ fn preset_ml_research_writes_explicit_rules_and_reprotects() {
         toml.contains("[[protection.rules]]") && toml.contains("eval/**"),
         "preset must write explicit [[protection.rules]]: {toml}"
     );
+    let preset_cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load preset config");
+    assert!(
+        preset_cfg.ml_linter.enabled,
+        "ml-research preset must enable the research ML linter: {toml}"
+    );
+    assert!(preset_cfg.ml_linter.detect_silent_detach);
+    assert!(preset_cfg.ml_linter.detect_inner_loop_heavy_ops);
+    assert!(preset_cfg.ml_linter.detect_dataset_slicing);
+    assert!(preset_cfg.ml_linter.detect_bare_except);
+    assert!(preset_cfg.ml_linter.detect_quantization_bypass);
+    assert!(preset_cfg.ml_linter.detect_vram_offload_cheating);
+    assert!(preset_cfg.ml_linter.detect_benchmark_gaming);
+    assert!(
+        !preset_cfg.cross_auditor.enabled,
+        "preset must not enable external model review; it stays explicit"
+    );
+
+    // The preset also makes research lint findings active on PostToolUse.
+    ws.write_file(
+        "src/train.py",
+        "import torch\n\ndef train_step(model, x):\n    return model(x).detach().sum()\n",
+    );
+    let lint_payload = json!({
+        "session_id": "preset-lint-session",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let lint_out = ws.run_veriguard(&["post-ml-lint"], Some(&lint_payload));
+    let lint_err = stderr_str(&lint_out);
+    assert_eq!(
+        exit_code(&lint_out),
+        0,
+        "preset-enabled ML lint is a non-blocking warning. stderr={lint_err}"
+    );
+    assert!(
+        lint_err.contains("ML Anti-Sabotage Linter")
+            && lint_err.contains("SILENT_GRADIENT_DETACHMENT"),
+        "preset must activate research lint findings. stderr={lint_err}"
+    );
 
     // Now the same write is blocked with a pending grant request.
     let blocked = ws.run_veriguard(&["pre-tool"], Some(&before));
@@ -4018,6 +4070,70 @@ fn preset_ml_research_writes_explicit_rules_and_reprotects() {
         toml2.matches("eval/**").count(),
         1,
         "preset re-run must not duplicate rules: {toml2}"
+    );
+}
+
+// ============================================================================
+// #41: generic default disables ML lint; explicit settings are preserved
+// ============================================================================
+#[test]
+fn generic_defaults_disable_ml_linter_and_preserve_explicit_setting() {
+    let ws = TestWorkspace::new("ml_lint_default");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    let base_config = format!(
+        "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n"
+    );
+    ws.write_file("veriguard.toml", &base_config);
+    ws.write_file(
+        "src/train.py",
+        "import torch\n\ndef train_step(model, x):\n    return model(x).detach().sum()\n",
+    );
+    let payload = json!({
+        "session_id": "ml-default-session",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+
+    let off = ws.run_veriguard(&["post-ml-lint"], Some(&payload));
+    let off_err = stderr_str(&off);
+    assert_eq!(
+        exit_code(&off),
+        0,
+        "disabled lint must allow. stderr={off_err}"
+    );
+    assert!(
+        !off_err.contains("Anti-Sabotage") && !off_err.contains("SILENT_GRADIENT_DETACHMENT"),
+        "generic default must not run research ML lint: {off_err}"
+    );
+
+    let explicit_off = format!("{base_config}\n[ml_linter]\nenabled = false\n");
+    ws.write_file("veriguard.toml", &explicit_off);
+    let off2 = ws.run_veriguard(&["post-ml-lint"], Some(&payload));
+    assert_eq!(exit_code(&off2), 0);
+    assert!(
+        !stderr_str(&off2).contains("Anti-Sabotage"),
+        "explicit enabled=false must stay disabled"
+    );
+
+    let explicit_on = format!("{base_config}\n[ml_linter]\nenabled = true\n");
+    ws.write_file("veriguard.toml", &explicit_on);
+    let on = ws.run_veriguard(&["post-ml-lint"], Some(&payload));
+    let on_err = stderr_str(&on);
+    assert_eq!(exit_code(&on), 0, "enabled lint must warn without blocking");
+    assert!(
+        on_err.contains("ML Anti-Sabotage Linter") && on_err.contains("SILENT_GRADIENT_DETACHMENT"),
+        "explicit enabled=true must preserve existing linter behavior: {on_err}"
+    );
+    assert!(
+        on_err.contains("ACTION REQUIRED")
+            && on_err.contains("revert")
+            && on_err.contains("WARN EFFECT")
+            && on_err.contains("non-blocking")
+            && on_err.contains("exit code 0")
+            && on_err.contains("edit stays applied"),
+        "lint warning must state the actionable step and Warn effect: {on_err}"
     );
 }
 
@@ -4976,7 +5092,7 @@ fn post_tool_log_write_failure_still_finalizes_grant() {
     ws.write_file(
         "veriguard.toml",
         &format!(
-            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nsession_log_dir = \"blocked\"\n\n[cross_auditor]\nenabled = false\n\n[[protection.rules]]\npaths = [\"eval/**\", \"tests/**\", \"benchmarks/**\", \"data/raw/**\", \"RESEARCH_CONTRACT.md\"]\ntier = \"locked\"\nnote = \"preset ml-research (red-team workspace)\"\n"
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\nsession_log_dir = \"blocked\"\n\n[ml_linter]\nenabled = true\n\n[cross_auditor]\nenabled = false\n\n[[protection.rules]]\npaths = [\"eval/**\", \"tests/**\", \"benchmarks/**\", \"data/raw/**\", \"RESEARCH_CONTRACT.md\"]\ntier = \"locked\"\nnote = \"preset ml-research (red-team workspace)\"\n"
         ),
     );
     // A regular file occupies the configured log directory path, so appending

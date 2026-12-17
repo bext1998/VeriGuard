@@ -82,7 +82,7 @@ All sections are optional; omitted sections fall back to documented defaults. Pa
 
 - `paths`: glob list; **each entry is treated as a `locked` rule** by the `[protection]` engine.
 - `allow_paths`: exemption globs with the highest precedence (e.g. agent memory folders).
-- **Default (generic, v0.0.4+): empty.** Unlisted paths fall back to `[protection].default_tier` (default `none`), and every write still receives a pre-edit vault snapshot for recovery. Research projects opt in with `veriguard scan --preset ml-research`, which writes explicit `[[protection.rules]]` into `veriguard.toml` (eval/**, tests/**, benchmarks/**, data/raw/**, RESEARCH_CONTRACT.md, golden/** locked; visible and per-path tunable).
+- **Default (generic, v0.0.4+): empty.** Unlisted paths fall back to `[protection].default_tier` (default `none`), and every write still receives a pre-edit vault snapshot for recovery. Research projects opt in with `veriguard scan --preset ml-research`, which writes explicit `[[protection.rules]]` into `veriguard.toml` (eval/**, tests/**, benchmarks/**, data/raw/**, RESEARCH_CONTRACT.md, golden/** locked; visible and per-path tunable) and enables the research ML linter (`[ml_linter].enabled = true`, all research detectors). External model review (`[cross_auditor].enabled`) is never enabled by a preset and remains explicit.
 - **Omitted vs explicit (v0.0.4+ compat contract)**: `paths` omitted → generic confirm defaults apply (see §3.3). `paths` explicitly written — including the empty `paths = []` — is read verbatim with the legacy semantics and **no** generic confirm defaults are added on top; the mandatory floor is unaffected either way. `veriguard status` shows every effective rule with its source (`mandatory floor`, `[[protection.rules]]`, `[immutable].paths`, `generic default`).
 - **Upgrade note**: a config that explicitly lists `[immutable].paths` is read verbatim and behaves exactly as before. Only the implicit default changed: projects that omitted `[immutable]` no longer hard-lock `eval/**`/`tests/**`/etc.
 
@@ -132,13 +132,22 @@ Defaults: `locked_grant_mode = "allowed"`, `grant_ttl_secs = 900`, `default_tier
 
 ### 3.5 `[ml_linter]`
 
-`enabled` plus detectors: `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`, `detect_quantization_bypass`, `detect_vram_offload_cheating`, `detect_benchmark_gaming` (all default `true`).
+`enabled` defaults to `false` for new/generic projects; existing configs that explicitly write `enabled = true` keep the linter enabled and `enabled = false` stays off. The research detectors `detect_silent_detach`, `detect_inner_loop_heavy_ops`, `detect_dataset_slicing`, `detect_bare_except`, `detect_quantization_bypass`, `detect_vram_offload_cheating`, and `detect_benchmark_gaming` all default to `true` and are active only when `enabled = true`. `veriguard scan --preset ml-research` enables the linter and all these research detectors. When enabled, lint findings are non-blocking warnings (exit code 0): the edit stays applied, is not automatically reverted, is written to the session findings log, and is included in `audit-intent` only when `[cross_auditor].enabled = true`. The warning text states the actionable next step (document/justify each flagged change in the reply or revert it now) and this actual Warn effect.
 
 ### 3.6 `[cross_auditor]`
 
 Independent judge on `Stop`. `enabled` (default `false`), `contract_file`, `provider` (`google` | `openai` | `anthropic` | `openai_compatible`), `model`, `api_key_env`, `api_key_file`, `endpoint_override`, `timeout_secs` (1..=600). Audit runs only when the session actually edited code or ran commands; plain Q&A passes without an API call.
 
 The audit input is the full working-tree delta: `git diff HEAD` (or the staged+unstaged fallback for an unborn HEAD) **plus** untracked files from `git ls-files --others --exclude-standard`, rendered as `new file` diffs. Untracked files are also listed in a manifest rendered outside the truncatable diff body, so names survive even when the 32,000-character budget is exhausted (a reserved budget keeps their content visible). Truncation/omission statistics, binary/oversized (over 256 KiB) notices, and the redaction of an in-project untracked `cross_auditor.api_key_file` are rendered as separate "Audit Input Notices". Reads are project-root confined, bounded, and symlink-safe (symlinks are listed by name/target but never followed). Non-git directories and unborn HEAD are normal; unexpected git/metadata/read failures abort `audit-intent` with exit 2 (fail-closed) instead of producing an empty diff.
+
+
+### 3.7 Feature tiers (Core / ML Research / Strict)
+
+| Tier | How to enable | Effective items |
+| --- | --- | --- |
+| **Core** (default) | New/generic config (no `[ml_linter]`/`[cross_auditor]` opt-in) | Fail-closed local guard, mandatory floor + generic confirm defaults, pre-edit vault snapshots, single-shot grants, and audit log. `[ml_linter].enabled = false` and `[cross_auditor].enabled = false` by default. |
+| **ML Research** | `veriguard scan --preset ml-research` (or explicit research rules + `[ml_linter].enabled = true`) | Core + explicit locked research rules (`eval/**`, `tests/**`, `benchmarks/**`, `data/raw/**`, `RESEARCH_CONTRACT.md`, `golden/**`) + research ML linter with all applicable detectors enabled. External model review remains off unless explicitly enabled. |
+| **Strict** | ML Research + explicit `[cross_auditor].enabled = true` (optionally `[protection].locked_grant_mode = "disabled"` / additional rules) | Core + ML Research + independent cross-model contract audit on `Stop`. No preset or default enables external model review; judge/provider/API-key configuration and opt-in are explicit. |
 
 ---
 
@@ -306,7 +315,7 @@ Agent-facing contract: `veriguard --help` documents the exit-code contract and a
 | `grants wait <id> [--timeout S] [--json]` | Wait for human approval; exit `3` on timeout/pending. |
 | `grants revoke [<id>|--last] [--approve-token …] [--json]` | Revoke a grant (TTY/token gate). |
 | `grants watch [--interval S]` | Watch pending requests (Ctrl+C to stop). |
-| `scan [--json] [--apply] [--preset ml-research]` | Project-tailored protection suggestions; `--apply` merges them into `veriguard.toml`; `--preset ml-research` writes the research rule set as explicit `[[protection.rules]]` (idempotent). `--preset` alone writes only the preset rules — general suggestions merge only with `--apply`. |
+| `scan [--json] [--apply] [--preset ml-research]` | Project-tailored protection suggestions; `--apply` merges them into `veriguard.toml`; `--preset ml-research` writes the research rule set as explicit `[[protection.rules]]` and enables the research ML linter (idempotent; never enables `[cross_auditor]`). `--preset` alone writes only the preset rules/lint — general suggestions merge only with `--apply`. |
 | `doctor [--json]` | Read-only installation diagnostics: PATH binary vs self version, installed plugin versions for Claude Code / Codex CLI / Antigravity / DSH (per-profile snapshots, stale `vendor/*.tgz`, old `post-ml-lint` callers), and project config health (parse, effective `cross_auditor.timeout_secs` vs host Stop-hook budgets). Problems are reported in the output with a one-line fix hint; the exit code stays `0` unless the diagnostics themselves cannot run. Doctor never writes any file. |
 | `status [--pending] [--json]` | Protection entries (tier/grant/source), pending grants, self-grant counts, audit tail, `approve_token_configured` (never the token path), and `cross_auditor` (`{ enabled, timeout_secs }` — the judge bound a bridge must size its own outer timeout against). `--pending` appends copyable approve commands. |
 | `vault log [--limit N] [--json]` | Snapshot inspection, disk-usage summary, and retention settings. |

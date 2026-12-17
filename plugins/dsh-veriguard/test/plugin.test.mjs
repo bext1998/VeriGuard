@@ -185,6 +185,7 @@ test('a custom project config file is passed to VeriGuard with --config', async 
   }, allow)
   assert.equal(decision.kind, 'deny')
   assert.match(decision.reason, /secret[\\/]answer\.py/)
+  await mount({ binary: VERIGUARD_BIN })
 })
 
 test('tools/post-execute appends the ML linter warning to the result', async () => {

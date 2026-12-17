@@ -165,7 +165,7 @@ Object.assign(Config, {
     failClosed: field('boolean', { default: true, description: 'Block mutating calls when VeriGuard cannot run or the audit cannot verify completion.' }),
     sessionInit: field('boolean', { default: true, description: 'Capture a baseline vault snapshot for new and resumed root agents.' }),
     preTool: field('boolean', { default: true, description: 'Run the pre-tool policy and snapshot check before mutating tools.' }),
-    mlLint: field('boolean', { default: true, description: 'Run the Python ML linter after successful edits that name a .py path; disabling skips only lint, while grant finalization and baseline updates still run.' }),
+    mlLint: field('boolean', { default: true, description: 'Allow the Python ML linter after successful edits that name a .py path when project [ml_linter].enabled is true (generic default false; ml-research enables it); disabling skips only lint, while grant finalization and baseline updates still run.' }),
     intentAudit: field('boolean', { default: true, description: 'Run the cross-model intent audit when a turn is about to close; it can add a judge request per turn and sends the contract, diff, task prompt, summary, findings, and modified Markdown to the configured provider.' }),
     maxAuditSteers: field('number', { default: 2, min: 0, max: 10, step: 1, description: 'Maximum auditor objections injected per turn. WARN verdicts and block outcomes suppressed by this cap stay in the Host log and veriguard_status.' }),
     sessionInitTimeoutMs: field('number', { default: 15_000, min: 100, max: 600_000, step: 1, description: 'session-init timeout in milliseconds.' }),

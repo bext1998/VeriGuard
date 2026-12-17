@@ -135,7 +135,9 @@ enum Commands {
         apply: bool,
         /// Write the preset's explicit rules into veriguard.toml.
         /// `ml-research` locks eval/**, tests/**, benchmarks/**, data/raw/**,
-        /// RESEARCH_CONTRACT.md and golden/** as visible [[protection.rules]].
+        /// RESEARCH_CONTRACT.md and golden/** as visible [[protection.rules]],
+        /// and enables the research ML linter detectors (external model review
+        /// stays explicit).
         #[arg(long)]
         preset: Option<String>,
     },
@@ -569,7 +571,7 @@ fn help_schema() -> Value {
             command_codes("grants revoke", true, vec![0, 2], "Revoke a grant (TTY/token gate).", vec!["veriguard grants revoke <request_id> --json", "veriguard grants revoke --last --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command_codes("grants wait", true, vec![0, 2, 3], "Wait for a human to approve a request (3 = still pending/timeout).", vec!["veriguard grants wait <request_id> --timeout 120 --json"]),
             command("grants watch", false, false, "Watch pending requests (Ctrl+C to stop).", vec!["veriguard grants watch --interval 2"]),
-            command("scan", false, true, "Suggest tiered protection rules; --apply merges suggestions; --preset ml-research writes explicit research rules.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply", "veriguard scan --preset ml-research"]),
+            command("scan", false, true, "Suggest tiered protection rules; --apply merges suggestions; --preset ml-research writes explicit research rules and enables research ML lint.", vec!["veriguard scan", "veriguard scan --json", "veriguard scan --json --apply", "veriguard scan --preset ml-research"]),
             command("status", false, true, "Show protection tiers, pending grants, self-grant counts, and the audit tail.", vec!["veriguard status --json", "veriguard status --pending"]),
             command("doctor", false, true, "Read-only installation diagnostics: PATH binary, host plugin versions (Claude/Codex/Antigravity/DSH), DSH profile snapshots, and project config compatibility. Problems are reported in the output (exit 0).", vec!["veriguard doctor", "veriguard doctor --json"]),
             command("vault log", false, true, "Show snapshots plus snapshot/CAS disk usage.", vec!["veriguard vault log --limit 20 --json"]),
