@@ -81,8 +81,12 @@ enum Commands {
     /// Hook: run the post-edit ML/Python AST linter (stdin Hook JSON; writes session findings)
     PostMlLint,
 
-    /// Hook: ML lint + grant finalize + baseline update (stdin Hook JSON; writes vault/baseline)
-    PostTool,
+    /// Hook: ML lint (unless --skip-lint) + grant finalize + baseline update (stdin Hook JSON; writes vault/baseline)
+    PostTool {
+        /// Skip the ML linter but still finalize single-shot grants and update the baseline
+        #[arg(long)]
+        skip_lint: bool,
+    },
 
     /// Human: approve one pending single-shot release (TTY or approval token required)
     Approve {
@@ -414,7 +418,7 @@ fn is_hook_command(command: &Commands) -> bool {
         Commands::SessionInit
             | Commands::PreTool
             | Commands::PostMlLint
-            | Commands::PostTool
+            | Commands::PostTool { .. }
             | Commands::AuditIntent { .. }
     )
 }
@@ -424,7 +428,7 @@ fn command_label(command: &Commands) -> &'static str {
         Commands::SessionInit => "session-init",
         Commands::PreTool => "pre-tool",
         Commands::PostMlLint => "post-ml-lint",
-        Commands::PostTool => "post-tool",
+        Commands::PostTool { .. } => "post-tool",
         Commands::AuditIntent { .. } => "audit-intent",
         Commands::Approve { .. } => "approve",
         Commands::Grants { .. } => "grants",
@@ -557,7 +561,7 @@ fn help_schema() -> Value {
             hook("session-init", "Initialize session baselines and vault state.", vec!["veriguard session-init < hook.json"]),
             hook("pre-tool", "Enforce tiered protection, bash AST guard, and pre-edit vault snapshots.", vec!["veriguard pre-tool < tool-call.json"]),
             hook("post-ml-lint", "Run the post-edit ML/Python AST linter.", vec!["veriguard post-ml-lint < tool-result.json"]),
-            hook("post-tool", "Run ML lint, finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json"]),
+            hook("post-tool", "Run ML lint (unless --skip-lint), finalize grants, and commit an approved baseline.", vec!["veriguard post-tool < tool-result.json", "veriguard post-tool --skip-lint < tool-result.json"]),
             hook("audit-intent", "Run the cross-model contract audit on Stop, or --close-only to close session liveness without a judge call (--clear-pending also clears pending audit state).", vec!["veriguard audit-intent < stop.json", "veriguard audit-intent --close-only < stop.json", "veriguard audit-intent --close-only --clear-pending < stop.json"]),
             command_codes("approve", true, vec![0, 2, 3], "Human-only single-shot approval (TTY/token gate; content-hash verified).", vec!["veriguard approve 0123456789abcdef --reason \"approved by reviewer\"", "veriguard approve --last --dry-run --json", "veriguard approve --index 1 --yes --approve-token \"$VERIGUARD_APPROVE_TOKEN\""]),
             command("grants list", false, true, "List grant records (--pending/--limit/--json).", vec!["veriguard grants list --pending --json", "veriguard grants list --limit 10"]),
@@ -676,7 +680,9 @@ fn run_antigravity(cli: Cli) -> i32 {
                 d
             }
         }
-        Commands::PostTool => run_post_tool(&config, &project_root, &payload),
+        Commands::PostTool { skip_lint } => {
+            run_post_tool(&config, &project_root, &payload, *skip_lint)
+        }
         Commands::AuditIntent {
             close_only,
             clear_pending,
@@ -773,7 +779,7 @@ fn emit_antigravity_decision(cmd: &Commands, decision: &HookDecision, continuati
         },
         Commands::SessionInit
         | Commands::PostMlLint
-        | Commands::PostTool
+        | Commands::PostTool { .. }
         | Commands::Vault { .. }
         | Commands::Ui { .. }
         | Commands::Approve { .. }
@@ -812,7 +818,7 @@ fn emit_antigravity_error(cmd: &Commands, reason: &str, continuation_active: boo
             }]
         }),
         Commands::PostMlLint
-        | Commands::PostTool
+        | Commands::PostTool { .. }
         | Commands::Vault { .. }
         | Commands::Ui { .. }
         | Commands::Approve { .. }
@@ -899,6 +905,7 @@ fn run_post_tool(
     config: &Config,
     project_root: &std::path::Path,
     payload: &HookPayload,
+    skip_lint: bool,
 ) -> Result<HookDecision> {
     let mut warnings = Vec::new();
 
@@ -911,7 +918,7 @@ fn run_post_tool(
         );
     }
 
-    if config.ml_linter.enabled {
+    if !skip_lint && config.ml_linter.enabled {
         let decision = ml_linter::lint_post_tool(config, project_root, payload)?;
         match decision {
             HookDecision::Block(ref reason) => {
@@ -1077,9 +1084,9 @@ fn execute(cli: Cli) -> Result<HookDecision> {
             maybe_alert(&config, "ML Linter Blocked", &decision);
             Ok(decision)
         }
-        Commands::PostTool => {
+        Commands::PostTool { skip_lint } => {
             let payload = take_hook_payload(&mut hook_payload)?;
-            run_post_tool(&config, &project_root, &payload)
+            run_post_tool(&config, &project_root, &payload, skip_lint)
         }
         Commands::Approve {
             request_id,

@@ -3093,6 +3093,97 @@ fn vault_restore_succeeds_while_target_is_open_for_read() {
     assert_eq!(fs::read_to_string(&target).unwrap(), "v1\n");
 }
 
+#[test]
+fn post_tool_skip_lint_finalizes_grant_without_running_linter() {
+    let ws = TestWorkspace::new("post_tool_skip_lint");
+    ws.write_file(
+        "tests/golden.py",
+        "import torch\n\ndef train_step(model, x):\n    return model(x).sum()\n",
+    );
+    let edit_payload = json!({
+        "session_id": "skip-lint-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "tests/golden.py",
+            "old_string": "return model(x).sum()",
+            "new_string": "return model(x).detach().sum()"
+        }
+    })
+    .to_string();
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    let err = stderr_str(&blocked);
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "initial block expected. stderr={err}"
+    );
+    let request_id = extract_request_id(&err);
+    let token = ws.write_approve_token();
+    let approved = ws.run_veriguard_with_env(
+        &["approve", &request_id, "--reason", "reviewed"],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
+    assert_eq!(
+        exit_code(&approved),
+        0,
+        "approve failed: {}",
+        stderr_str(&approved)
+    );
+    let retry = ws.run_veriguard(&["pre-tool"], Some(&edit_payload));
+    assert_eq!(
+        exit_code(&retry),
+        0,
+        "approved retry must pass. stderr={}",
+        stderr_str(&retry)
+    );
+    ws.write_file(
+        "tests/golden.py",
+        "import torch\n\ndef train_step(model, x):\n    return model(x).detach().sum()\n",
+    );
+    let post_payload = json!({
+        "session_id": "skip-lint-session",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "tests/golden.py" },
+        "tool_response": { "is_error": false }
+    })
+    .to_string();
+    let post = ws.run_veriguard(&["post-tool", "--skip-lint"], Some(&post_payload));
+    let post_err = stderr_str(&post);
+    assert_eq!(
+        exit_code(&post),
+        0,
+        "post-tool --skip-lint must succeed. stderr={post_err}"
+    );
+    assert!(
+        !post_err.contains("SILENT_GRADIENT_DETACHMENT") && !post_err.contains("Anti-Sabotage"),
+        "--skip-lint must skip the ML linter while finalizing the grant: {post_err}"
+    );
+    assert!(
+        post_err.contains("基準"),
+        "grant finalization note must still be emitted: {post_err}"
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load test config");
+    let baseline_path =
+        veriguard::vault::project_vault_dir(&cfg, &ws.project_dir).join("baseline.json");
+    let baseline_raw = fs::read_to_string(&baseline_path).unwrap_or_else(|e| {
+        panic!(
+            "baseline.json must exist at {}: {e}",
+            baseline_path.display()
+        )
+    });
+    assert!(
+        baseline_raw.contains("rel:tests/golden.py"),
+        "baseline must record the approved file: {baseline_raw}"
+    );
+}
+
 // ============================================================================
 // Packaging & Config template smoke validation
 // ============================================================================

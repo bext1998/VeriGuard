@@ -395,7 +395,7 @@ export function apply(ctx, rawConfig) {
   })
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
-    if (!config.mlLint || !config.enabled) return next()
+    if (!config.enabled) return next()
     if (result.isError || !isLikelyMutatingTool(exec.name, exec.arguments)) return next()
     const project = resolveProject(exec.agent)
     if (project === null) return next()
@@ -403,7 +403,8 @@ export function apply(ctx, rawConfig) {
     const toolInput = absolutizeToolInput(exec.arguments, project.cwd)
     // post-tool is a superset of post-ml-lint: it also finalizes single-shot
     // grants and updates the approved baseline. The binary itself decides when
-    // the Python linter applies (`.py` targets only).
+    // the Python linter applies (`.py` targets only). When mlLint is false,
+    // --skip-lint disables only the linter; grant/baseline finalization still runs.
     const payload = buildHookPayload({
       sessionId: exec.agent?.id,
       cwd: project.cwd,
@@ -412,7 +413,15 @@ export function apply(ctx, rawConfig) {
       toolInput,
       toolResponse: result.value === undefined ? undefined : { value: result.value },
     })
-    const run = await runHook('post-tool', payload, project, config.postToolTimeoutMs, exec.signal)
+    const args = config.mlLint ? [] : ['--skip-lint']
+    const run = await runHook(
+      'post-tool',
+      payload,
+      project,
+      config.postToolTimeoutMs,
+      exec.signal,
+      args,
+    )
     if (run.aborted) return next()
     const decision = decisionOf(run)
     if (decision.kind === 'block') {
@@ -425,9 +434,10 @@ export function apply(ctx, rawConfig) {
     }
     if (decision.kind !== 'warn' && decision.kind !== 'error') return next()
 
+    const label = config.mlLint ? 'ML linter' : 'post-tool'
     const note = decision.kind === 'warn'
-      ? `[VeriGuard] ML linter warning:\n${decision.message}`
-      : `[VeriGuard] ML linter could not run: ${decision.message}. The edit already applied; do not assume the lint passed.`
+      ? `[VeriGuard] ${label} warning:\n${decision.message}`
+      : `[VeriGuard] ${label} could not run: ${decision.message}. The edit already applied; do not assume the post-tool step passed.`
     log('warn', note)
     const downstream = await next()
     if (downstream.kind !== 'accept') return downstream

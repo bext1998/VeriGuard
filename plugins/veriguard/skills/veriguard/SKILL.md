@@ -55,7 +55,8 @@ Hook subcommands (`session-init`, `pre-tool`, `post-ml-lint`, `post-tool`,
 `audit-intent`) read Hook JSON from stdin and are usually invoked by the host, not by
 hand. `veriguard audit-intent --close-only` closes session liveness without running the
 judge while preserving pending-audit state; add `--clear-pending` when intent auditing
-is disabled entirely.
+is disabled entirely. `veriguard post-tool --skip-lint` skips only the ML linter while
+still finalizing single-shot grants and the baseline.
 
 ## Blocked-write workflow
 

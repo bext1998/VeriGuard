@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { apply } from '../index.js'
@@ -209,6 +211,43 @@ test('tools/post-execute appends the ML linter warning to the result', async () 
   assert.match(text, /SILENT_GRADIENT_DETACHMENT/)
 })
 
+
+test('tools/post-execute runs post-tool grant finalization when mlLint is disabled', async () => {
+  const fake = createFakeSubprocess((spec) => {
+    if (spec.argv.includes('post-tool')) return { exitCode: 0 }
+    return { exitCode: 0 }
+  })
+  const host = createFakeHost(fake, () => project.root, 'post-skip-lint-session')
+  await apply(host.ctx, {
+    binary: 'veriguard',
+    mlLint: false,
+    intentAudit: false,
+    sessionInit: false,
+  })
+  let nextCalled = false
+  const decision = await host.listeners.get('tools/post-execute')({
+    name: 'edit',
+    arguments: { file_path: join(project.root, 'src', 'train.py') },
+    agent: host.agent,
+    signal: new AbortController().signal,
+  }, {
+    isError: false,
+    value: undefined,
+    content: [{ type: 'text', text: 'edit applied' }],
+  }, async () => {
+    nextCalled = true
+    return { kind: 'accept' }
+  })
+  const spawn = fake.spawns.find(entry => entry.argv.includes('post-tool'))
+  assert.ok(spawn, 'mlLint=false must still invoke post-tool to finalize grants/baseline')
+  assert.ok(
+    spawn.argv.includes('--skip-lint'),
+    'mlLint=false must skip only the ML linter when running post-tool',
+  )
+  assert.equal(nextCalled, true)
+  assert.equal(decision.kind, 'accept')
+})
+
 test('a malformed project config makes post-lint a warning, not a successful-edit block', async () => {
   const configPath = join(project.root, 'veriguard.toml')
   const valid = readFileSync(configPath, 'utf8')
@@ -386,4 +425,89 @@ test('turn-stopping closes liveness when the CLI reports a fail-open warning', a
     false,
     'warn close preserves pending-audit state for the next audit',
   )
+})
+
+test('mlLint=false still finalizes a single-shot grant and updates the baseline', async () => {
+  const local = createProject()
+  try {
+    await mount({
+      binary: VERIGUARD_BIN,
+      mlLint: false,
+      intentAudit: false,
+      sessionInit: false,
+    }, local.root)
+    const agent = makeAgent('ml-lint-off-grant-session')
+    const target = join(local.root, 'eval', 'metrics.py')
+    const toolArgs = {
+      file_path: target,
+      old_string: 'return 0.0',
+      new_string: 'return 1.0',
+    }
+    const pre = listeners.get('tools/pre-execute')
+    const blocked = await pre({
+      name: 'edit',
+      arguments: toolArgs,
+      agent,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(blocked.kind, 'deny')
+    const requestId = blocked.reason.match(/veriguard approve ([0-9a-f]{16})/)?.[1]
+    assert.ok(requestId, `block reason must include request id: ${blocked.reason}`)
+
+    const vaultProjectDir = readdirSync(local.vault)[0]
+    const token = '0123456789abcdef'.repeat(4)
+    writeFileSync(join(local.vault, vaultProjectDir, 'approve.token'), token)
+    execFileSync(VERIGUARD_BIN, [
+      '--project-root', local.root,
+      'approve', requestId,
+      '--reason', 'reviewed',
+    ], {
+      env: { ...process.env, VERIGUARD_APPROVE_TOKEN: token },
+      stdio: 'pipe',
+    })
+
+    const allowed = await pre({
+      name: 'edit',
+      arguments: toolArgs,
+      agent,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(allowed.kind, 'allow')
+
+    const newContent = 'import torch\n\ndef train_step(model, x):\n    return model(x).detach().sum()\n'
+    writeFileSync(target, newContent)
+    const post = listeners.get('tools/post-execute')
+    let nextCalled = false
+    const result = await post({
+      name: 'edit',
+      arguments: toolArgs,
+      agent,
+      signal: new AbortController().signal,
+    }, {
+      isError: false,
+      value: undefined,
+      content: [{ type: 'text', text: 'edit applied' }],
+    }, async () => {
+      nextCalled = true
+      return { kind: 'accept' }
+    })
+    assert.equal(nextCalled, true, 'post-execute must continue downstream')
+    assert.equal(result.kind, 'accept')
+    const resultText = result.content.map(block => block.text).join('\n')
+    assert.match(resultText, /edit applied/)
+    assert.doesNotMatch(resultText, /SILENT_GRADIENT_DETACHMENT|ML linter/)
+
+    const baseline = JSON.parse(
+      readFileSync(join(local.vault, vaultProjectDir, 'baseline.json'), 'utf8'),
+    )
+    const expectedSha = createHash('sha256').update(newContent, 'utf8').digest('hex')
+    assert.equal(
+      baseline.entries['rel:eval/metrics.py']?.sha256,
+      expectedSha,
+      'mlLint=false must still commit the approved new content to the baseline',
+    )
+  } finally {
+    local.cleanup()
+    await mount({ binary: VERIGUARD_BIN })
+  }
 })
