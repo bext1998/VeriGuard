@@ -96,6 +96,47 @@ fn project_config_exists(project_root: &std::path::Path) -> bool {
     project_root.join("veriguard.toml").exists()
 }
 
+/// Check existing per-project activity markers (via `vault::project_hash`) for
+/// a project whose config is now missing. This uses only markers already
+/// written by `session-init`/tool activity; it never creates new state.
+fn project_was_previously_activated(
+    project_root: &std::path::Path,
+) -> std::result::Result<bool, veriguard::VeriGuardError> {
+    let mut vault_roots = vec![Config::default().resolved_vault_dir()];
+    if let Some(parent) = project_root.parent() {
+        for candidate in [
+            project_root.join(".vault"),
+            project_root.join(".veriguard"),
+            project_root.join("vault"),
+            parent.join(".vault"),
+            parent.join(".veriguard"),
+            parent.join("vault"),
+        ] {
+            if !vault_roots.iter().any(|existing| existing == &candidate) {
+                vault_roots.push(candidate);
+            }
+        }
+    }
+    for vault_root in vault_roots {
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_root.to_string_lossy().to_string();
+        if vault::project_has_activity_markers(&cfg, project_root)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn missing_config_for_active_project_error(
+    project_root: &std::path::Path,
+) -> veriguard::VeriGuardError {
+    veriguard::VeriGuardError::Config(format!(
+        "veriguard.toml is missing at {} for a project with existing VeriGuard activity markers; \
+         restore the project config or remove the stale vault state (fail-closed)",
+        project_root.join("veriguard.toml").display()
+    ))
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Hook: initialize session baselines and vault state (stdin Hook JSON; writes vault snapshots; exit 0/2)
@@ -682,11 +723,33 @@ fn run_antigravity(cli: Cli) -> i32 {
     let project_root = match discover_antigravity_root(&cli, &payload) {
         Some(root) => root,
         None if cli.config.is_none() && !global_protection => {
-            emit_antigravity_decision(
-                &cli.command,
-                &HookDecision::Allow,
-                payload.continuation_active,
-            );
+            let probe_root = antigravity_default_root(&cli, &payload);
+            match project_was_previously_activated(&probe_root) {
+                Ok(false) => {
+                    emit_antigravity_decision(
+                        &cli.command,
+                        &HookDecision::Allow,
+                        payload.continuation_active,
+                    );
+                }
+                Ok(true) => {
+                    emit_antigravity_error(
+                        &cli.command,
+                        &format!(
+                            "[VeriGuard FAIL-CLOSED] {}",
+                            missing_config_for_active_project_error(&probe_root)
+                        ),
+                        payload.continuation_active,
+                    );
+                }
+                Err(err) => {
+                    emit_antigravity_error(
+                        &cli.command,
+                        &format!("[VeriGuard FAIL-CLOSED] {err}"),
+                        payload.continuation_active,
+                    );
+                }
+            }
             return 0;
         }
         None => antigravity_default_root(&cli, &payload),
@@ -1124,9 +1187,13 @@ fn execute(cli: Cli) -> Result<HookDecision> {
         && cli.config.is_none()
         && !has_project_config
         && !global_protection
-        && !matches!(&hook_payload, Some(Err(_)))
     {
-        return Ok(HookDecision::Allow);
+        if project_was_previously_activated(&project_root)? {
+            return Err(missing_config_for_active_project_error(&project_root));
+        }
+        if !matches!(&hook_payload, Some(Err(_))) {
+            return Ok(HookDecision::Allow);
+        }
     }
     let config = if cli.config.is_none() && has_project_config {
         Config::load(Some(&config_path), &project_root)?

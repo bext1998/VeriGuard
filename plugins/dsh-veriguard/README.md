@@ -11,7 +11,7 @@
 
 ## Scope
 
-By default the plugin only runs for a session whose working directory has a `veriguard.toml` in its ancestor chain (or a pinned `projectRoot` that contains the config). That keeps a profile-wide installation harmless for unrelated projects and matches the inert-by-default rule of the Claude Code, Codex CLI, and Antigravity hooks. Corrupt/unreadable project configs still fail closed.
+By default the plugin only runs for a session whose working directory has a `veriguard.toml` in its ancestor chain (or a pinned `projectRoot` that contains the config). That keeps a profile-wide installation harmless for unrelated projects and matches the inert-by-default rule of the Claude Code, Codex CLI, and Antigravity hooks. Corrupt/unreadable project configs still fail closed, and if a previously initialized project loses its `veriguard.toml`, the bridge probes the binary so existing per-project activity markers make the hook fail closed instead of silently allowing.
 
 For explicit **global protection** of every session in the profile, set `requireProjectConfig: false` (the bridge passes `--global-protection` to the binary when no config exists) or set `VERIGUARD_GLOBAL_PROTECTION=1` in the environment; VeriGuard defaults then apply everywhere. With global protection and `failClosed: true`, an unavailable or broken binary blocks every mutating tool call and the policy prompt appears everywhere. A pinned `projectRoot` without a config remains inactive unless `requireProjectConfig: false` or `VERIGUARD_GLOBAL_PROTECTION` is set. Keep the defaults unless you intend profile-wide enforcement.
 

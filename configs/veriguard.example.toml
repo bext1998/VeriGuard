@@ -1,6 +1,13 @@
 # VeriGuard v0.0.4 Policy Configuration Template
 # Copy this file to `veriguard.toml` in your project root and customize as needed.
 #
+# PROJECT ACTIVATION:
+# Hooks are inert unless this veriguard.toml (or an explicit --config) is found.
+# Enable global protection for projects without a config with --global-protection
+# or VERIGUARD_GLOBAL_PROTECTION=1 (DSH: requireProjectConfig: false). A corrupt
+# config, or a previously initialized project whose veriguard.toml went missing
+# (existing activity markers detected), fails closed with exit code 2.
+#
 # CRITICAL INVARIANT:
 # VeriGuard runs fail-closed by default (`fail_closed = true`). Any policy violation,
 # malformed config, invalid hook payload, or auditor failure exits with code 2

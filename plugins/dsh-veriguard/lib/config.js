@@ -159,7 +159,7 @@ Object.assign(Config, {
   dict: {
     enabled: field('boolean', { default: true, description: 'Master switch for all guard checks.' }),
     binary: field('string', { default: 'veriguard', description: 'Executable name or absolute path.' }),
-    projectRoot: field('string', { default: '', description: 'Absolute project root to pin; empty discovers the project config upward from each session. A non-empty value applies enforcement to every session.' }),
+    projectRoot: field('string', { default: '', description: 'Absolute project root to pin; empty discovers the project config upward from each session. A non-empty value pins the root for every session and activates only when that config exists unless global protection (requireProjectConfig:false or VERIGUARD_GLOBAL_PROTECTION) is enabled.' }),
     requireProjectConfig: field('boolean', { default: true, description: 'When true, a missing project config disables enforcement (unless VERIGUARD_GLOBAL_PROTECTION is set); false is the explicit global-protection opt-in, passing --global-protection so VeriGuard defaults apply to every session.' }),
     projectConfigFile: field('string', { default: 'veriguard.toml', description: 'Project config file name to discover; also named in the policy prompt.' }),
     failClosed: field('boolean', { default: true, description: 'Block mutating calls when VeriGuard cannot run or the audit cannot verify completion.' }),

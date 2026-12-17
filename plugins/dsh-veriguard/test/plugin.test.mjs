@@ -828,11 +828,13 @@ test('DSH stays inert without config unless requireProjectConfig is false', asyn
       return { kind: 'allow' }
     })
     assert.equal(inertNext, true)
-    assert.equal(
-      inertFake.spawns.length,
-      0,
-      'default requireProjectConfig:true must not invoke the binary without a project config',
+    const inertSpawn = inertFake.spawns.find(entry => entry.argv.includes('pre-tool'))
+    assert.ok(
+      inertSpawn,
+      'missing-config hook must probe the binary so previously initialized projects can fail closed',
     )
+    assert.equal(inertSpawn.argv.includes('--config'), false)
+    assert.equal(inertSpawn.argv.includes('--global-protection'), false)
 
     const globalFake = createFakeSubprocess(() => ({ exitCode: 0 }))
     const globalHost = createFakeHost(globalFake, () => local.root, 'global-session')
@@ -860,6 +862,56 @@ test('DSH stays inert without config unless requireProjectConfig is false', asyn
     )
     assert.equal(spawn.argv.includes('--config'), false)
     assert.equal(globalNext, true)
+  } finally {
+    local.cleanup()
+    await mount({ binary: VERIGUARD_BIN })
+  }
+})
+
+test('DSH fails closed when a previously initialized project loses its config', async () => {
+  const local = createProject()
+  try {
+    await mount({
+      binary: VERIGUARD_BIN,
+      intentAudit: false,
+    }, local.root)
+    const agent = makeAgent('dsh-config-lost-session')
+    await listeners.get('agent/created')({
+      agent,
+      source: 'startup',
+      signal: new AbortController().signal,
+    })
+    const auditDir = join(
+      local.vault,
+      readdirSync(local.vault).find(name => name.length === 64) ?? '',
+      'audit',
+    )
+    assert.ok(
+      readdirSync(auditDir).some(name => name.endsWith('.live')),
+      'session-init must create a per-project activity marker before config loss',
+    )
+
+    rmSync(join(local.root, 'veriguard.toml'))
+    const pre = listeners.get('tools/pre-execute')
+    const decision = await pre({
+      name: 'edit',
+      arguments: {
+        file_path: join(local.root, 'eval', 'metrics.py'),
+        old_string: 'return 0.0',
+        new_string: 'return 1.0',
+      },
+      agent,
+      signal: new AbortController().signal,
+    }, allow)
+    assert.equal(
+      decision.kind,
+      'deny',
+      'previously initialized project with missing config must fail closed',
+    )
+    assert.match(
+      decision.reason,
+      /veriguard\.toml.*missing|missing.*veriguard\.toml|activity markers/i,
+    )
   } finally {
     local.cleanup()
     await mount({ binary: VERIGUARD_BIN })

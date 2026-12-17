@@ -12,7 +12,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { Config, DEFAULTS, normalizeConfig } from './lib/config.js'
 import {
   absolutizeToolInput,
@@ -157,6 +157,33 @@ export function apply(ctx, rawConfig) {
     if (cwd === undefined) return null
     const project = findProjectRoot(cwd, config)
     return project === null ? null : { ...project, cwd }
+  }
+
+  /**
+   * Resolve a project for actual guard hooks. When no config is discovered,
+   * still give the binary a chance to inspect existing per-project activity
+   * markers: a previously initialized project fails closed on missing config,
+   * while a never-enabled project gets the binary's inert allow (exit 0).
+   * Status/prompt resolution keeps using resolveProject() so unconfigured
+   * sessions remain visibly inactive.
+   * @param {object | undefined} agent - calling agent.
+   * @returns {{ root: string, configFile: string, cwd: string, probeMissingConfig?: boolean } | null} hook project.
+   */
+  function resolveHookProject(agent) {
+    if (!config.enabled) return null
+    const cwd = sessionWorkingDirectory(ctx, agent)
+    if (cwd === undefined) return null
+    const project = findProjectRoot(cwd, config)
+    if (project !== null) return { ...project, cwd }
+    const fileName = config.projectConfigFile ?? 'veriguard.toml'
+    const pinned = typeof config.projectRoot === 'string' && config.projectRoot.trim() !== ''
+    const root = pinned ? resolve(config.projectRoot) : resolve(cwd)
+    return {
+      root,
+      configFile: join(root, fileName),
+      cwd,
+      probeMissingConfig: true,
+    }
   }
 
   /**
@@ -357,7 +384,7 @@ export function apply(ctx, rawConfig) {
     const header = agent.session?.header
     if (header?.origin === 'subagent' || (header?.delegationDepth ?? 0) > 0) return
     if (initializedSessions.has(agent.id)) return
-    const project = resolveProject(agent)
+    const project = resolveHookProject(agent)
     if (project === null) return
     initializedSessions.add(agent.id)
     const payload = buildHookPayload({
@@ -385,10 +412,10 @@ export function apply(ctx, rawConfig) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (!config.preTool || !config.enabled) return next()
     if (!isLikelyMutatingTool(exec.name, exec.arguments)) return next()
-    const project = resolveProject(exec.agent)
+    const project = resolveHookProject(exec.agent)
     if (project === null) return next()
     if (exec.signal?.aborted === true) return { kind: 'cancel' }
-    if (exec.name.toLowerCase() === 'pwsh') {
+    if (exec.name.toLowerCase() === 'pwsh' && project.probeMissingConfig !== true) {
       const powershellDenial = await checkPowerShellWrites(exec, project, exec.signal)
       if (powershellDenial !== null) return powershellDenial
     }
@@ -420,7 +447,7 @@ export function apply(ctx, rawConfig) {
   ctx.on('tools/post-execute', async (exec, result, next) => {
     if (!config.enabled) return next()
     if (result.isError || !isLikelyMutatingTool(exec.name, exec.arguments)) return next()
-    const project = resolveProject(exec.agent)
+    const project = resolveHookProject(exec.agent)
     if (project === null) return next()
     if (exec.signal?.aborted === true) return next()
     let toolInput = absolutizeToolInput(exec.arguments, project.cwd)
@@ -491,10 +518,10 @@ export function apply(ctx, rawConfig) {
 
   ctx.on('agent/turn-stopping', async ({ agent, turn, signal }) => {
     if (!config.enabled) return
-    const project = resolveProject(agent)
+    const project = resolveHookProject(agent)
     if (project === null) return
     if (signal?.aborted === true) return
-    if (!config.intentAudit) {
+    if (!config.intentAudit && project.probeMissingConfig !== true) {
       await closeSessionTurn(agent, project, signal, true)
       return
     }

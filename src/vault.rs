@@ -164,6 +164,39 @@ pub fn project_vault_dir(config: &Config, project_root: &Path) -> PathBuf {
     config.resolved_vault_dir().join(project_hash(project_root))
 }
 
+/// Whether the project vault contains any persisted per-project activity
+/// marker (`.live` or `.activity`) under `<vault>/<project-hash>/audit`.
+/// Existing installations write these markers on `session-init` and auditable
+/// tool activity; their presence means the project was previously activated
+/// even if `veriguard.toml` has since gone missing.
+pub fn project_has_activity_markers(config: &Config, project_root: &Path) -> Result<bool> {
+    let audit_dir = project_vault_dir(config, project_root).join("audit");
+    let entries = match fs::read_dir(&audit_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(VeriGuardError::Vault(format!(
+                "failed to inspect project activity markers in {}: {err}",
+                audit_dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            VeriGuardError::Vault(format!(
+                "failed to inspect project activity markers in {}: {err}",
+                audit_dir.display()
+            ))
+        })?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".live") || name.ends_with(".activity") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Session liveness marker path: `<vault>/<project-hash>/audit/<session>.live`.
 /// This is separate from the cross-auditor's pending-audit `.activity` marker.
 pub fn session_live_marker_path(
