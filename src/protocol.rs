@@ -314,17 +314,26 @@ struct ParsedPatch {
 #[derive(Debug, Clone, Copy)]
 enum PatchSection {
     Outside,
-    Add { has_body: bool },
-    Update { has_change: bool, moved: bool },
+    Add,
+    Update {
+        moved: bool,
+        has_change: bool,
+        chunk_open: bool,
+        current_chunk_has_lines: bool,
+    },
     Delete,
 }
 
 impl PatchSection {
     fn is_valid(self) -> bool {
         match self {
-            PatchSection::Outside | PatchSection::Delete => true,
-            PatchSection::Add { has_body } => has_body,
-            PatchSection::Update { has_change, .. } => has_change,
+            PatchSection::Outside | PatchSection::Add | PatchSection::Delete => true,
+            PatchSection::Update {
+                has_change,
+                chunk_open,
+                current_chunk_has_lines,
+                ..
+            } => has_change && (!chunk_open || current_chunk_has_lines),
         }
     }
 }
@@ -358,7 +367,18 @@ fn push_parsed_path(parsed: &mut ParsedPatch, result: std::result::Result<&str, 
 }
 
 fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
-    let lines: Vec<&str> = patch.lines().collect();
+    // Match Codex's lenient parser: trim the patch text and unwrap a heredoc
+    // envelope (`<<EOF` / `<<'EOF'` / `<<\"EOF\"` ... `EOF`) before parsing.
+    let trimmed_patch = patch.trim();
+    let mut lines: Vec<&str> = trimmed_patch.lines().collect();
+    if lines.len() >= 4 {
+        let first = lines[0];
+        let last = lines.last().copied().unwrap_or("");
+        if matches!(first, "<<EOF" | "<<'EOF'" | "<<\"EOF\"") && last.ends_with("EOF") {
+            lines = lines[1..lines.len() - 1].to_vec();
+        }
+    }
+
     let has_codex_markers = lines
         .iter()
         .any(|line| line_starts_codex_marker(line) || line.trim_end() == "*** Begin Patch");
@@ -417,7 +437,8 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
                 parsed.valid = false;
             }
             push_parsed_path(&mut parsed, result);
-            section = PatchSection::Add { has_body: false };
+            // Codex accepts an empty Add File hunk (e.g. an empty `__init__.py`).
+            section = PatchSection::Add;
             continue;
         }
         if let Some(result) = header_path(line, "*** Update File:") {
@@ -426,8 +447,10 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
             }
             push_parsed_path(&mut parsed, result);
             section = PatchSection::Update {
-                has_change: false,
                 moved: false,
+                has_change: false,
+                chunk_open: false,
+                current_chunk_has_lines: false,
             };
             continue;
         }
@@ -442,13 +465,17 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
         if let Some(result) = header_path(line, "*** Move to:") {
             match section {
                 PatchSection::Update {
-                    has_change: false,
                     moved: false,
+                    has_change: false,
+                    chunk_open: false,
+                    ..
                 } => {
                     push_parsed_path(&mut parsed, result);
                     section = PatchSection::Update {
-                        has_change: false,
                         moved: true,
+                        has_change: false,
+                        chunk_open: false,
+                        current_chunk_has_lines: false,
                     };
                 }
                 _ => parsed.valid = false,
@@ -471,21 +498,28 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
                 }
                 parsed.valid = false;
             }
-            PatchSection::Add { has_body } => {
-                if line.starts_with('+') {
-                    *has_body = true;
-                } else {
+            PatchSection::Add => {
+                if !line.starts_with('+') {
                     parsed.valid = false;
                 }
             }
             PatchSection::Delete => {
                 parsed.valid = false;
             }
-            PatchSection::Update { has_change, .. } => {
+            PatchSection::Update {
+                has_change,
+                chunk_open,
+                current_chunk_has_lines,
+                ..
+            } => {
                 if line == "@@" || line.starts_with("@@ ") {
-                    // Context marker; change lines must follow.
+                    if *chunk_open && !*current_chunk_has_lines {
+                        parsed.valid = false;
+                    }
+                    *chunk_open = true;
+                    *current_chunk_has_lines = false;
                 } else if line.trim_end() == "*** End of File" {
-                    if !*has_change {
+                    if !*has_change || (*chunk_open && !*current_chunk_has_lines) {
                         parsed.valid = false;
                     }
                 } else if line.is_empty()
@@ -494,6 +528,7 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
                     || line.starts_with('-')
                 {
                     *has_change = true;
+                    *current_chunk_has_lines = true;
                 } else {
                     parsed.valid = false;
                 }
@@ -510,19 +545,51 @@ fn parse_codex_apply_patch(patch: &str, require_envelope: bool) -> ParsedPatch {
     parsed
 }
 
+fn parse_unified_range(token: &str, prefix: char) -> Option<u32> {
+    let rest = token.strip_prefix(prefix)?;
+    match rest.split_once(',') {
+        Some((_, count)) => count.parse().ok(),
+        None => Some(1),
+    }
+}
+
+fn parse_unified_hunk_counts(line: &str) -> Option<(u32, u32)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "@@" {
+        return None;
+    }
+    let old = parse_unified_range(parts.next()?, '-')?;
+    let new = parse_unified_range(parts.next()?, '+')?;
+    Some((old, new))
+}
+
 fn extract_paths_from_unified_diff(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
-    let mut in_hunk = false;
+    let mut hunk_remaining: Option<(u32, u32)> = None;
     for line in patch.lines() {
+        if let Some((old, new)) = hunk_remaining {
+            if old == 0 && new == 0 {
+                hunk_remaining = None;
+            } else {
+                hunk_remaining = Some(match line.as_bytes().first().copied() {
+                    Some(b' ') => (old.saturating_sub(1), new.saturating_sub(1)),
+                    Some(b'-') => (old.saturating_sub(1), new),
+                    Some(b'+') => (old, new.saturating_sub(1)),
+                    Some(b'\\') => (old, new),
+                    _ => (old, new),
+                });
+                continue;
+            }
+        }
+        if let Some((old, new)) = parse_unified_hunk_counts(line) {
+            hunk_remaining = if old == 0 && new == 0 {
+                None
+            } else {
+                Some((old, new))
+            };
+            continue;
+        }
         if line.starts_with("diff --git ") {
-            in_hunk = false;
-            continue;
-        }
-        if line.starts_with("@@") {
-            in_hunk = true;
-            continue;
-        }
-        if in_hunk {
             continue;
         }
         if let Some(rest) = line
@@ -582,7 +649,7 @@ mod tests {
             vec!["src/old.py", "src/new.py"]
         );
 
-        let unified_raw = r##"{"tool_name":"apply_patch","tool_input":{"diff":"diff --git a/tests/a.py b/tests/a.py\n--- a/tests/a.py\n+++ b/tests/a.py\n@@\n--- a/fake.py\n+++ b/fake.py\n"}}"##;
+        let unified_raw = r##"{"tool_name":"apply_patch","tool_input":{"diff":"diff --git a/tests/a.py b/tests/a.py\n--- a/tests/a.py\n+++ b/tests/a.py\n@@ -1,2 +1,2 @@\n keep\n--- a/fake.py\n+++ b/fake.py\n"}}"##;
         let unified = HookPayload::from_json_str(unified_raw).expect("unified diff decodes");
         assert_eq!(unified.extract_file_paths(), vec!["tests/a.py"]);
 
@@ -630,6 +697,87 @@ mod tests {
                 "{label} must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn accepts_codex_empty_add_and_heredoc_wrapped_patch() {
+        let empty_add = "*** Begin Patch\n*** Add File: pkg/__init__.py\n*** End Patch\n";
+        let cases = [
+            ("plain empty add", empty_add.to_string()),
+            ("<<EOF", format!("<<EOF\n{empty_add}EOF\n")),
+            ("<<'EOF'", format!("<<'EOF'\n{empty_add}EOF\n")),
+            ("<<\"EOF\"", format!("<<\"EOF\"\n{empty_add}EOF\n")),
+        ];
+        for (label, command) in cases {
+            let raw = json!({
+                "tool_name": "apply_patch",
+                "tool_input": { "command": command }
+            })
+            .to_string();
+            let payload = HookPayload::from_json_str(&raw)
+                .unwrap_or_else(|err| panic!("{label} must be accepted: {err}"));
+            assert_eq!(
+                payload.extract_file_paths(),
+                vec!["pkg/__init__.py"],
+                "{label} must parse the empty Add File target"
+            );
+        }
+
+        let heredoc_update = "<<'EOF'\n*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** End Patch\nEOF\n";
+        let raw = json!({
+            "tool_name": "apply_patch",
+            "tool_input": { "command": heredoc_update }
+        })
+        .to_string();
+        let payload = HookPayload::from_json_str(&raw).expect("heredoc update must be accepted");
+        assert_eq!(payload.extract_file_paths(), vec!["src/train.py"]);
+    }
+
+    #[test]
+    fn rejects_codex_empty_followup_update_chunk() {
+        for (label, command) in [
+            (
+                "same-file empty second chunk",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n@@\n*** End Patch\n",
+            ),
+            (
+                "empty chunk before next hunk",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-old\n+new\n@@\n*** Add File: src/other.py\n+x\n*** End Patch\n",
+            ),
+            (
+                "same-file second Update File with empty hunk",
+                "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** Update File: src/train.py\n@@\n*** End Patch\n",
+            ),
+        ] {
+            let raw = json!({
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": command,
+                    "file_path": "src/train.py"
+                }
+            })
+            .to_string();
+            assert!(
+                HookPayload::from_json_str(&raw).is_err(),
+                "{label} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_all_files_from_legacy_multifile_unified_diff() {
+        let diff = "--- a/src/train.py\n+++ b/src/train.py\n@@ -1 +1 @@\n-lr = 1e-3\n+lr = 3e-4\n--- a/tests/test_core.py\n+++ b/tests/test_core.py\n@@ -1 +1 @@\n-assert False\n+assert True\n";
+        let raw = json!({
+            "tool_name": "apply_patch",
+            "tool_input": { "patch": diff }
+        })
+        .to_string();
+        let payload =
+            HookPayload::from_json_str(&raw).expect("legacy multi-file unified diff decodes");
+        assert_eq!(
+            payload.extract_file_paths(),
+            vec!["src/train.py", "tests/test_core.py"]
+        );
     }
 
     #[test]

@@ -956,30 +956,37 @@ fn execute(cli: Cli) -> Result<HookDecision> {
     // Hook payloads are read before project-root discovery so a Codex event's
     // cwd (which may be a subdirectory) drives root discovery and relative
     // path resolution. Parse errors are deferred until fail_closed is loaded.
-    let mut hook_payload: Option<Result<HookPayload>> = if is_hook_command(&cli.command) {
+    let mut hook_payload: Option<Result<HookPayload>> = None;
+    let mut payload_cwd: Option<String> = None;
+    if is_hook_command(&cli.command) {
         let mut raw = String::new();
-        let parsed = std::io::stdin()
-            .read_to_string(&mut raw)
+        let read_result = std::io::stdin().read_to_string(&mut raw);
+        if read_result.is_ok() {
+            // Extract cwd from the raw JSON object even when validation later
+            // rejects the payload: project config discovery must always follow
+            // the event cwd, never the hook process directory.
+            if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+                payload_cwd = value
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(str::to_string);
+            }
+        }
+        let parsed = read_result
             .map_err(veriguard::VeriGuardError::from)
             .and_then(|_| HookPayload::from_json_str(&raw));
-        Some(parsed)
-    } else {
-        None
-    };
-    let event_cwd = hook_payload
-        .as_ref()
-        .and_then(|result| result.as_ref().ok())
-        .and_then(|payload| payload.cwd.as_deref())
-        .map(str::trim)
-        .filter(|cwd| !cwd.is_empty())
-        .map(|raw_cwd| {
-            let path = PathBuf::from(raw_cwd);
-            if path.is_absolute() {
-                policy::normalize_lexical(&path)
-            } else {
-                policy::normalize_lexical(&cwd.join(path))
-            }
-        });
+        hook_payload = Some(parsed);
+    }
+    let event_cwd = payload_cwd.map(|raw_cwd| {
+        let path = PathBuf::from(raw_cwd);
+        if path.is_absolute() {
+            policy::normalize_lexical(&path)
+        } else {
+            policy::normalize_lexical(&cwd.join(path))
+        }
+    });
 
     let project_root = match explicit_project_root {
         Some(p) => p,

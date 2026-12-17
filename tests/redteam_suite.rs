@@ -608,6 +608,19 @@ fn rt01_codex_apply_patch_official_payload_targets_policy_and_snapshots() {
             })
             .to_string(),
         ),
+        (
+            "empty follow-up update chunk with generic path",
+            json!({
+                "session_id": "codex-apply-patch-missing",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch",
+                "tool_input": {
+                    "command": "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n@@\n*** End Patch\n",
+                    "file_path": "src/train.py"
+                }
+            })
+            .to_string(),
+        ),
     ];
     for (label, payload) in malformed_cases {
         let out = ws_single.run_veriguard(&["pre-tool"], Some(&payload));
@@ -741,6 +754,222 @@ fn rt01_codex_apply_patch_resolves_relative_paths_from_event_cwd() {
     assert!(
         err_discovered.contains("tests/test_core.py") && err_discovered.contains("BLOCK"),
         "event-cwd root discovery block must name the protected path. stderr={err_discovered}"
+    );
+}
+
+#[test]
+fn rt01_codex_apply_patch_accepts_empty_add_and_heredoc_payloads() {
+    let ws_empty = TestWorkspace::new("codex_apply_patch_empty_add");
+    let cwd_empty = ws_empty.project_dir.to_string_lossy().replace('\\', "/");
+    let empty_add_payload = json!({
+        "session_id": "codex-empty-add",
+        "transcript_path": null,
+        "cwd": cwd_empty,
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5-codex",
+        "permission_mode": "default",
+        "turn_id": "turn-empty-add",
+        "tool_name": "apply_patch",
+        "tool_use_id": "call_empty_add",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Add File: pkg/__init__.py\n*** End Patch\n"
+        }
+    })
+    .to_string();
+    let out_empty = ws_empty.run_veriguard(&["pre-tool"], Some(&empty_add_payload));
+    assert_eq!(
+        exit_code(&out_empty),
+        0,
+        "empty Add File (empty __init__.py) must be accepted. stderr={}",
+        stderr_str(&out_empty)
+    );
+    let log_empty = ws_empty.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log_empty), 0, "vault log must succeed");
+    let parsed_empty: Value = serde_json::from_slice(&log_empty.stdout).expect("vault log JSON");
+    let snap_empty = parsed_empty["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing empty-add snapshot: {parsed_empty}"));
+    let files_empty = snap_empty["files"]
+        .as_array()
+        .expect("snapshot files array");
+    assert_eq!(files_empty.len(), 1);
+    assert_eq!(files_empty[0]["rel_path"], "pkg/__init__.py");
+    assert_eq!(files_empty[0]["existed"], false);
+
+    let ws_heredoc = TestWorkspace::new("codex_apply_patch_heredoc");
+    let train_file = ws_heredoc.write_file("src/train.py", "lr = 1e-3\n");
+    let cwd_heredoc = ws_heredoc.project_dir.to_string_lossy().replace('\\', "/");
+    let heredoc_command = "<<'EOF'\n*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n*** End Patch\nEOF\n";
+    let heredoc_payload = json!({
+        "session_id": "codex-heredoc",
+        "transcript_path": null,
+        "cwd": cwd_heredoc,
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5-codex",
+        "permission_mode": "default",
+        "turn_id": "turn-heredoc",
+        "tool_name": "apply_patch",
+        "tool_use_id": "call_heredoc",
+        "tool_input": { "command": heredoc_command }
+    })
+    .to_string();
+    let out_heredoc = ws_heredoc.run_veriguard(&["pre-tool"], Some(&heredoc_payload));
+    assert_eq!(
+        exit_code(&out_heredoc),
+        0,
+        "heredoc-wrapped Codex patch must be accepted. stderr={}",
+        stderr_str(&out_heredoc)
+    );
+    let log_heredoc = ws_heredoc.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log_heredoc), 0, "vault log must succeed");
+    let parsed_heredoc: Value =
+        serde_json::from_slice(&log_heredoc.stdout).expect("vault log JSON");
+    let snap_heredoc = parsed_heredoc["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing heredoc snapshot: {parsed_heredoc}"));
+    let files_heredoc = snap_heredoc["files"]
+        .as_array()
+        .expect("snapshot files array");
+    assert_eq!(files_heredoc.len(), 1);
+    assert_eq!(files_heredoc[0]["rel_path"], "src/train.py");
+    assert_eq!(files_heredoc[0]["existed"], true);
+    let snap_id = snap_heredoc["id"]
+        .as_str()
+        .expect("snapshot id")
+        .to_string();
+    fs::write(&train_file, "lr = 3e-4\n").expect("simulate heredoc patch edit");
+    let restore = ws_heredoc.run_veriguard(&["vault", "restore", &snap_id], None);
+    assert_eq!(
+        exit_code(&restore),
+        0,
+        "heredoc snapshot restore must succeed. stderr={}",
+        stderr_str(&restore)
+    );
+    assert_eq!(
+        fs::read_to_string(&train_file).expect("read restored train file"),
+        "lr = 1e-3\n"
+    );
+}
+
+#[test]
+fn rt01_codex_invalid_patch_uses_event_cwd_for_config_discovery() {
+    let ws = TestWorkspace::new("codex_invalid_event_cwd_config");
+    ws.write_file("src/train.py", "lr = 1e-3\n");
+    let other_cwd = ws.root.join("other-hook-cwd");
+    fs::create_dir_all(&other_cwd).expect("create other cwd");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    fs::write(
+        other_cwd.join("veriguard.toml"),
+        format!(
+            "[general]\nfail_closed = false\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n"
+        ),
+    )
+    .expect("write fail-open config in process cwd");
+    let event_cwd = ws.project_dir.to_string_lossy().replace('\\', "/");
+    let invalid_patch_payload = json!({
+        "session_id": "codex-invalid-config-cwd",
+        "transcript_path": null,
+        "cwd": event_cwd,
+        "hook_event_name": "PreToolUse",
+        "model": "gpt-5-codex",
+        "permission_mode": "default",
+        "turn_id": "turn-invalid-config-cwd",
+        "tool_name": "apply_patch",
+        "tool_use_id": "call_invalid_config_cwd",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: src/train.py\n@@\n-lr = 1e-3\n+lr = 3e-4\n@@\n*** End Patch\n",
+            "file_path": "src/train.py"
+        }
+    })
+    .to_string();
+    let out = ws.run_veriguard_in(&other_cwd, &["pre-tool"], Some(&invalid_patch_payload));
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "invalid patch must use event cwd config (fail_closed=true), not process cwd config (fail_closed=false). stderr={err}"
+    );
+    assert!(
+        err.contains("FAIL-CLOSED") && err.contains("apply_patch"),
+        "invalid patch with event cwd must surface fail-closed diagnostic. stderr={err}"
+    );
+}
+
+#[test]
+fn rt01_codex_legacy_multifile_unified_diff_targets_all_files() {
+    let allowed_diff = "--- a/src/train.py\n+++ b/src/train.py\n@@ -1 +1 @@\n-lr = 1e-3\n+lr = 3e-4\n--- a/src/extra.py\n+++ b/src/extra.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n";
+    let ws_allowed = TestWorkspace::new("codex_unified_multi_allowed");
+    ws_allowed.write_file("src/train.py", "lr = 1e-3\n");
+    ws_allowed.write_file("src/extra.py", "x = 1\n");
+    let cwd_allowed = ws_allowed.project_dir.to_string_lossy().replace('\\', "/");
+    let allowed_payload = json!({
+        "session_id": "codex-unified-multi",
+        "cwd": cwd_allowed,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": { "diff": allowed_diff }
+    })
+    .to_string();
+    let out_allowed = ws_allowed.run_veriguard(&["pre-tool"], Some(&allowed_payload));
+    assert_eq!(
+        exit_code(&out_allowed),
+        0,
+        "legacy multi-file unified diff on mutable files must be allowed. stderr={}",
+        stderr_str(&out_allowed)
+    );
+    let log_allowed = ws_allowed.run_veriguard(&["vault", "log", "--json"], None);
+    assert_eq!(exit_code(&log_allowed), 0, "vault log must succeed");
+    let parsed_allowed: Value =
+        serde_json::from_slice(&log_allowed.stdout).expect("vault log JSON");
+    let snap_allowed = parsed_allowed["snapshots"]
+        .as_array()
+        .expect("snapshots array")
+        .iter()
+        .find(|snap| snap["tool_name"] == "apply_patch")
+        .unwrap_or_else(|| panic!("missing unified-diff snapshot: {parsed_allowed}"));
+    let files_allowed = snap_allowed["files"]
+        .as_array()
+        .expect("snapshot files array");
+    let mut rel_paths: Vec<&str> = files_allowed
+        .iter()
+        .filter_map(|file| file["rel_path"].as_str())
+        .collect();
+    rel_paths.sort_unstable();
+    assert_eq!(
+        rel_paths,
+        vec!["src/extra.py", "src/train.py"],
+        "multi-file unified diff must snapshot every file: {snap_allowed}"
+    );
+
+    let blocked_diff = "--- a/src/train.py\n+++ b/src/train.py\n@@ -1 +1 @@\n-lr = 1e-3\n+lr = 3e-4\n--- a/tests/test_core.py\n+++ b/tests/test_core.py\n@@ -1 +1 @@\n-assert False\n+assert True\n";
+    let ws_blocked = TestWorkspace::new("codex_unified_multi_blocked");
+    ws_blocked.write_file("src/train.py", "lr = 1e-3\n");
+    ws_blocked.write_file("tests/test_core.py", "assert False\n");
+    let cwd_blocked = ws_blocked.project_dir.to_string_lossy().replace('\\', "/");
+    let blocked_payload = json!({
+        "session_id": "codex-unified-multi-blocked",
+        "cwd": cwd_blocked,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": { "patch": blocked_diff }
+    })
+    .to_string();
+    let out_blocked = ws_blocked.run_veriguard(&["pre-tool"], Some(&blocked_payload));
+    let err_blocked = stderr_str(&out_blocked);
+    assert_eq!(
+        exit_code(&out_blocked),
+        2,
+        "legacy multi-file unified diff must enforce policy on second file. stderr={err_blocked}"
+    );
+    assert!(
+        err_blocked.contains("tests/test_core.py") && err_blocked.contains("BLOCK"),
+        "block diagnostic must name second-file target. stderr={err_blocked}"
     );
 }
 
