@@ -683,6 +683,77 @@ impl ImmutableMatcher {
     /// Link-aware: `allow_paths` exemptions and rule matching are re-checked
     /// against the PHYSICAL path (symlinks, junctions, `..`), so an alias can
     /// neither dodge a protected target nor exempt a write into it.
+    /// Whether a directory target may contain any path protected by a
+    /// blocking rule (used for PowerShell directory writes/removals/copies).
+    /// Conservative: a wildcard rule overlapping the directory prefix counts
+    /// as an intersection.
+    pub fn directory_intersects_blocking_rule(&self, dir_abs: &str) -> Option<String> {
+        let dir_path = normalize_path(dir_abs, &self.project_root);
+        let dir_fwd = to_forward_slash(&dir_path)
+            .trim_end_matches('/')
+            .to_string();
+        if self.approve_token_path.starts_with(&dir_path) {
+            return Some("<approval-token>".to_string());
+        }
+        let home = self
+            .home_dir
+            .clone()
+            .or_else(|| dirs::home_dir().map(|p| normalize_lexical(&p)));
+        for entry in &self.entries {
+            if !entry.blocking() {
+                continue;
+            }
+            for raw_pattern in &entry.patterns {
+                if raw_pattern == "<approval-token>" {
+                    continue;
+                }
+                let expanded = if let Some(rest) = raw_pattern
+                    .trim()
+                    .strip_prefix("~/")
+                    .or_else(|| raw_pattern.trim().strip_prefix("~\\"))
+                {
+                    match &home {
+                        Some(home_dir) => home_dir.join(rest),
+                        None => continue,
+                    }
+                } else if raw_pattern.trim() == "~" {
+                    match &home {
+                        Some(home_dir) => home_dir.clone(),
+                        None => continue,
+                    }
+                } else {
+                    PathBuf::from(raw_pattern.trim().replace('\\', "/"))
+                };
+                let absolute = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    self.project_root.join(expanded)
+                };
+                let normalized = normalize_lexical(&strip_verbatim_prefix(&absolute));
+                let pattern_fwd = to_forward_slash(&normalized)
+                    .trim_end_matches('/')
+                    .to_string();
+                let wildcard = pattern_fwd.find(['*', '?', '[', '{']);
+                let intersects = match wildcard {
+                    None => {
+                        pattern_fwd == dir_fwd || pattern_fwd.starts_with(&format!("{dir_fwd}/"))
+                    }
+                    Some(index) => {
+                        let prefix = pattern_fwd[..index].trim_end_matches('/');
+                        prefix.is_empty()
+                            || prefix == dir_fwd
+                            || prefix.starts_with(&format!("{dir_fwd}/"))
+                            || dir_fwd.starts_with(&format!("{prefix}/"))
+                    }
+                };
+                if intersects {
+                    return Some(raw_pattern.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub fn match_protection(&self, raw_path: &str) -> Option<(String, ProtectionEntry)> {
         let trimmed = raw_path.trim().trim_matches('"').trim_matches('\'');
         if trimmed.is_empty() {

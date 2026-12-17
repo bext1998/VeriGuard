@@ -192,11 +192,15 @@ block_inline_interpreters_on_immutable = true
 # only simple provably read-only cmdlets/aliases are allowed as read-only;
 # write cmdlets/redirections are resolved to paths and checked here (including
 # Rename-Item destinations, tracked Set-Location/Push-Location cwd changes, and
-# snapshot/grant finalization). Wildcard/array write targets are rejected;
-# call operators (&/.), string subexpressions ($(...)), instance method calls,
-# dynamic targets, unparseable input, .NET method calls, and Invoke-Expression
-# fail closed. Dangerous Git operations and blocked_commands below apply to both
-# Bash and PowerShell; unknown commands are treated as possible write activity.
+# snapshot/grant finalization; directory targets checked against descendant rules).
+# Wildcard/array write targets are rejected and Unicode parameter dashes are
+# normalized to ASCII '-'. Call operators (&/.), string subexpressions ($(...)),
+# instance method calls, nested shell invocations (pwsh/powershell/cmd/bash/sh
+# -Command/-c//c), dynamic targets, unparseable input, .NET method calls,
+# Invoke-Expression, and relative writes after conditional/block Set-Location
+# changes fail closed. Dangerous Git operations and blocked_commands below apply
+# to both Bash and PowerShell; unknown commands are treated as possible write
+# activity.
 # Unresolvable shell expansions in path-mutating commands fail closed regardless
 # of this list.
 blocked_commands = [

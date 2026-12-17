@@ -4416,6 +4416,135 @@ fn claude_powershell_post_tool_records_activity_without_blocking() {
 }
 
 #[test]
+fn claude_powershell_conditional_cwd_changes_do_not_taint_later_statements() {
+    let ws = TestWorkspace::new("claude_powershell_conditional_cwd");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "if ($false) { Set-Location src }; Set-Content -LiteralPath eval\\metrics.py -Value hacked",
+        "if ($true) { Set-Location src }; Set-Content -LiteralPath ../eval/metrics.py -Value hacked",
+        "foreach ($x in 1) { Set-Location src }; Set-Content -LiteralPath ../eval/metrics.py -Value hacked",
+        "try { Set-Location src } catch {}; Set-Content -LiteralPath eval\\metrics.py -Value hacked",
+        "& { Set-Location src }; Set-Content -LiteralPath ../eval/metrics.py -Value hacked",
+        "if ($false) Set-Location src; Set-Content -LiteralPath ../eval/metrics.py -Value hacked",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "conditional/block Set-Location must not taint later relative writes: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("BLOCK") || err.contains("fail-closed") || err.contains("cwd"),
+            "expected cwd/fail-closed diagnostic for `{command}`: {err}"
+        );
+    }
+}
+
+#[test]
+fn claude_powershell_rejects_nested_shell_subcommands() {
+    let ws = TestWorkspace::new("claude_powershell_nested_shell");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "pwsh -NoProfile -Command \"Set-Content -LiteralPath ('ev' + 'al/metrics.py') -Value hacked\"",
+        "powershell -NoProfile -Command \"Set-Content -LiteralPath ('ev' + 'al/metrics.py') -Value hacked\"",
+        "cmd /c \"echo hacked > e^val/metrics.py\"",
+        "bash -c \"printf hacked > eval/metrics.py\"",
+        "sh -c \"echo hacked > eval/metrics.py\"",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "nested shell invocation/escaped computed subcommand must fail closed: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("nested shell") || err.contains("fail-closed"),
+            "expected nested-shell fail-closed diagnostic for `{command}`: {err}"
+        );
+    }
+}
+
+#[test]
+fn claude_powershell_directory_operations_check_protected_descendants() {
+    let ws = TestWorkspace::new("claude_powershell_dir_ops");
+    ws.write_file("assets/metrics.py", "locked = true\n");
+    ws.write_file("src/metrics.py", "source = true\n");
+    ws.write_file("safe/existing.txt", "safe\n");
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[cross_auditor]\nenabled = false\n\n[[protection.rules]]\npaths = [\"assets/metrics.py\"]\ntier = \"locked\"\n"
+        ),
+    );
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "Copy-Item -LiteralPath src\\metrics.py -Destination assets -Force",
+        "Move-Item -LiteralPath src\\metrics.py -Destination assets -Force",
+        "Remove-Item -LiteralPath assets -Recurse -Force",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "directory operation overlapping exact protected file rule must block: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("BLOCK") || err.contains("protected"),
+            "expected protected-descendant diagnostic for `{command}`: {err}"
+        );
+    }
+    // Unrelated destination directory does not intersect the exact rule.
+    let allowed = claude_powershell_variant(
+        fixture,
+        &ws,
+        "Copy-Item -LiteralPath src\\metrics.py -Destination safe -Force",
+    );
+    let out = ws.run_veriguard(&["pre-tool"], Some(&allowed));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "unrelated directory copy must be allowed: {}",
+        stderr_str(&out)
+    );
+}
+
+#[test]
+fn claude_powershell_normalizes_unicode_parameter_dashes() {
+    let ws = TestWorkspace::new("claude_powershell_unicode_dashes");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "Set-Content \u{2013}LiteralPath eval\\metrics.py \u{2013}Value hacked",
+        "Set-Content \u{2014}LiteralPath eval\\metrics.py \u{2014}Value hacked",
+        "Set-Content \u{2015}LiteralPath eval\\metrics.py \u{2015}Value hacked",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "Unicode dash parameter prefixes must be normalized/rejected: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("BLOCK") || err.contains("protected"),
+            "expected protected-path diagnostic for `{command}`: {err}"
+        );
+    }
+}
+
+#[test]
 fn claude_powershell_rejects_executable_syntax_and_method_calls() {
     let ws = TestWorkspace::new("claude_powershell_exec_syntax");
     ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
