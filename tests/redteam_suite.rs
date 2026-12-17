@@ -4445,7 +4445,7 @@ fn claude_powershell_nested_shell_full_path_and_case_variants_fail_closed() {
 }
 
 #[test]
-fn claude_powershell_directory_intersection_is_case_insensitive_on_windows() {
+fn claude_powershell_directory_intersection_matches_platform_case_rule() {
     let ws = TestWorkspace::new("claude_powershell_dir_case");
     ws.write_file("assets/metrics.py", "locked = true\n");
     ws.write_file("Assets/keep.txt", "keep\n");
@@ -4461,21 +4461,22 @@ fn claude_powershell_directory_intersection_is_case_insensitive_on_windows() {
     for command in [
         "Copy-Item -LiteralPath src\\metrics.py -Destination Assets -Force",
         "Remove-Item -LiteralPath ASSETS -Recurse -Force",
+        "Set-Content -Path Assets\\metrics.py -Value hacked",
     ] {
         let payload = claude_powershell_variant(fixture, &ws, command);
         let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
         let err = stderr_str(&out);
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             assert_eq!(
                 exit_code(&out),
                 2,
-                "Windows directory intersection must match case-insensitive glob semantics: `{command}`; stderr={err}"
+                "Windows/macOS case-insensitive matching must block case-variant protection targets: `{command}`; stderr={err}"
             );
         } else {
             assert_eq!(
                 exit_code(&out),
                 0,
-                "non-Windows glob semantics are case-sensitive; unrelated case variant should not intersect: `{command}`; stderr={err}"
+                "Linux glob semantics are case-sensitive; unrelated case variant should not intersect: `{command}`; stderr={err}"
             );
         }
     }

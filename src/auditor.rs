@@ -1212,11 +1212,7 @@ fn push_managed_prefix(
 
 fn is_managed_relative_path(rel: &Path, prefixes: &[String]) -> bool {
     let norm = policy::to_forward_slash(&policy::strip_verbatim_prefix(rel));
-    let key = if cfg!(windows) {
-        norm.to_ascii_lowercase()
-    } else {
-        norm
-    };
+    let key = policy::fold_path_for_comparison(&norm);
     prefixes
         .iter()
         .any(|prefix| key == *prefix || key.starts_with(&format!("{prefix}/")))
@@ -1329,14 +1325,11 @@ fn git_exclusion_path(rel: &Path) -> String {
     policy::to_forward_slash(&policy::strip_verbatim_prefix(rel))
 }
 
-/// Case-folded comparison key on Windows for matching collected paths.
+/// Case-folded comparison key on case-insensitive platforms (Windows/macOS)
+/// for matching collected paths and exclusion groups.
 fn relative_path_key(rel: &Path) -> String {
     let normalized = git_exclusion_path(rel);
-    if cfg!(windows) {
-        normalized.to_ascii_lowercase()
-    } else {
-        normalized
-    }
+    policy::fold_path_for_comparison(&normalized)
 }
 
 fn path_matches_exclusions(rel: &Path, exclusions: &[String]) -> bool {
@@ -1521,11 +1514,8 @@ fn is_safe_relative_path(path: &Path) -> bool {
 
 fn normalized_path_key(path: &Path) -> String {
     let normalized = policy::normalize_lexical(&policy::strip_verbatim_prefix(path));
-    let mut rendered = policy::to_forward_slash(&normalized);
-    if cfg!(windows) {
-        rendered = rendered.to_ascii_lowercase();
-    }
-    rendered.trim_end_matches('/').to_string()
+    let rendered = policy::to_forward_slash(&normalized);
+    policy::fold_path_for_comparison(rendered.trim_end_matches('/'))
 }
 
 fn configured_key_path(config: &Config, project_root: &Path) -> Option<PathBuf> {
@@ -4310,6 +4300,31 @@ mod tests {
             effective_endpoint(&cfg),
             "https://judge.example.invalid/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn path_keys_fold_case_on_windows_and_macos_only() {
+        let insensitive = cfg!(any(windows, target_os = "macos"));
+        let rel = relative_path_key(Path::new("Managed/State.JSON"));
+        if insensitive {
+            assert_eq!(rel, "managed/state.json");
+        } else {
+            assert_eq!(rel, "Managed/State.JSON");
+        }
+        let normalized = normalized_path_key(Path::new("/tmp/Project/API_KEY.txt"));
+        if insensitive {
+            assert_eq!(normalized, "/tmp/project/api_key.txt");
+        } else {
+            assert_eq!(normalized, "/tmp/Project/API_KEY.txt");
+        }
+        let prefixes = vec!["managed/state.json".to_string()];
+        assert_eq!(
+            is_managed_relative_path(Path::new("Managed/State.JSON"), &prefixes),
+            insensitive
+        );
+        // Sensitive-file detection is case-insensitive on every platform.
+        assert!(is_sensitive_audit_path(Path::new("Secrets/TOKEN.PEM")));
+        assert!(is_sensitive_audit_path(Path::new(".ENV.PROD")));
     }
 
     #[test]

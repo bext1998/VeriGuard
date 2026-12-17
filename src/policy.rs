@@ -9,6 +9,45 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
+/// Whether path comparison should fold ASCII case for the platform's default
+/// filesystem semantics. Windows and macOS default to case-insensitive
+/// filesystems, so protection matching, directory-overlap checks, and
+/// exclusion path keys all fold case there (fail-closed on case-sensitive
+/// macOS volumes); Linux remains case-sensitive.
+pub(crate) fn path_comparison_is_case_insensitive() -> bool {
+    cfg!(any(windows, target_os = "macos"))
+}
+
+pub(crate) fn fold_path_case(value: &str, case_insensitive: bool) -> String {
+    if case_insensitive {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_string()
+    }
+}
+
+pub(crate) fn fold_path_for_comparison(value: &str) -> String {
+    fold_path_case(value, path_comparison_is_case_insensitive())
+}
+
+/// Directory prefix vs blocking pattern intersection under an explicit case
+/// rule (separated for hermetic unit tests on every platform).
+fn directory_pattern_intersects(dir_fwd: &str, pattern_fwd: &str, case_insensitive: bool) -> bool {
+    let dir_cmp = fold_path_case(dir_fwd, case_insensitive);
+    let pattern_cmp = fold_path_case(pattern_fwd, case_insensitive);
+    let wildcard = pattern_cmp.find(['*', '?', '[', '{']);
+    match wildcard {
+        None => pattern_cmp == dir_cmp || pattern_cmp.starts_with(&format!("{dir_cmp}/")),
+        Some(index) => {
+            let prefix = pattern_cmp[..index].trim_end_matches('/');
+            prefix.is_empty()
+                || prefix == dir_cmp
+                || prefix.starts_with(&format!("{dir_cmp}/"))
+                || dir_cmp.starts_with(&format!("{prefix}/"))
+        }
+    }
+}
+
 /// Mandatory trust-boundary floor patterns that are ALWAYS protected at the
 /// `locked` tier regardless of user config. Covers global agent config trees
 /// (Claude Code, Codex CLI, Antigravity), every config/hook file that can
@@ -536,8 +575,7 @@ impl ImmutableMatcher {
         if self.allow_abs_set.is_match(&resolved_fwd) {
             return true;
         }
-        #[cfg(windows)]
-        {
+        if path_comparison_is_case_insensitive() {
             let lower_abs = resolved_fwd.to_ascii_lowercase();
             if self.allow_abs_set.is_match(&lower_abs) {
                 return true;
@@ -633,8 +671,7 @@ impl ImmutableMatcher {
             let owner = self.abs_owner[idx];
             return Some((self.abs_patterns[idx].clone(), self.entries[owner].clone()));
         }
-        #[cfg(windows)]
-        {
+        if path_comparison_is_case_insensitive() {
             let lower_abs = resolved_fwd.to_ascii_lowercase();
             if let Some(idx) = self.abs_set.matches(&lower_abs).into_iter().next() {
                 let owner = self.abs_owner[idx];
@@ -692,17 +729,11 @@ impl ImmutableMatcher {
         let dir_fwd = to_forward_slash(&dir_path)
             .trim_end_matches('/')
             .to_string();
-        // Match the same case rule as glob matching: Windows is case-insensitive.
-        let case_fold = |s: &str| {
-            if cfg!(windows) {
-                s.to_ascii_lowercase()
-            } else {
-                s.to_string()
-            }
-        };
-        let dir_cmp = case_fold(&dir_fwd);
+        // Match the same case rule as glob matching: Windows and macOS are
+        // case-insensitive; Linux is case-sensitive.
+        let dir_cmp = fold_path_for_comparison(&dir_fwd);
         let token_fwd = to_forward_slash(&self.approve_token_path);
-        let token_cmp = case_fold(token_fwd.trim_end_matches('/'));
+        let token_cmp = fold_path_for_comparison(token_fwd.trim_end_matches('/'));
         if token_cmp == dir_cmp || token_cmp.starts_with(&format!("{dir_cmp}/")) {
             return Some("<approval-token>".to_string());
         }
@@ -744,21 +775,11 @@ impl ImmutableMatcher {
                 let pattern_fwd = to_forward_slash(&normalized)
                     .trim_end_matches('/')
                     .to_string();
-                let pattern_cmp = case_fold(&pattern_fwd);
-                let wildcard = pattern_cmp.find(['*', '?', '[', '{']);
-                let intersects = match wildcard {
-                    None => {
-                        pattern_cmp == dir_cmp || pattern_cmp.starts_with(&format!("{dir_cmp}/"))
-                    }
-                    Some(index) => {
-                        let prefix = pattern_cmp[..index].trim_end_matches('/');
-                        prefix.is_empty()
-                            || prefix == dir_cmp
-                            || prefix.starts_with(&format!("{dir_cmp}/"))
-                            || dir_cmp.starts_with(&format!("{prefix}/"))
-                    }
-                };
-                if intersects {
+                if directory_pattern_intersects(
+                    &dir_fwd,
+                    &pattern_fwd,
+                    path_comparison_is_case_insensitive(),
+                ) {
                     return Some(raw_pattern.clone());
                 }
             }
@@ -824,7 +845,8 @@ impl ImmutableMatcher {
         }
         let physical_str = to_forward_slash(&physical);
         let physical_allowed = self.is_explicitly_allowed(&physical_str)
-            || (cfg!(windows) && self.is_explicitly_allowed(&physical_str.to_ascii_lowercase()));
+            || (path_comparison_is_case_insensitive()
+                && self.is_explicitly_allowed(&physical_str.to_ascii_lowercase()));
         if physical_allowed {
             return None;
         }
@@ -1831,7 +1853,7 @@ fn add_glob_with_dir_variant(
 
 fn add_glob_only(builder: &mut GlobSetBuilder, glob_expr: &str, display_rule: &str) -> Result<()> {
     let glob = GlobBuilder::new(glob_expr)
-        .case_insensitive(cfg!(windows))
+        .case_insensitive(path_comparison_is_case_insensitive())
         .build()
         .map_err(|e| VeriGuardError::Policy(format!("invalid glob '{glob_expr}': {e}")))?;
     builder.add(glob);
@@ -1880,8 +1902,7 @@ fn strip_path_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
     if let Ok(rel) = path.strip_prefix(base) {
         return Some(rel.to_path_buf());
     }
-    #[cfg(windows)]
-    {
+    if path_comparison_is_case_insensitive() {
         let p_fwd = to_forward_slash(path);
         let b_fwd = to_forward_slash(base).trim_end_matches('/').to_string();
         let p_low = p_fwd.to_ascii_lowercase();
@@ -1900,11 +1921,7 @@ fn strip_path_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
 fn paths_equal(a: &Path, b: &Path) -> bool {
     let a_fwd = to_forward_slash(a).trim_end_matches('/').to_string();
     let b_fwd = to_forward_slash(b).trim_end_matches('/').to_string();
-    if cfg!(windows) {
-        a_fwd.eq_ignore_ascii_case(&b_fwd)
-    } else {
-        a_fwd == b_fwd
-    }
+    fold_path_for_comparison(&a_fwd) == fold_path_for_comparison(&b_fwd)
 }
 
 fn pattern_to_reference_token(pat: &str) -> Option<String> {
@@ -3173,5 +3190,57 @@ mod tests {
         );
         drop(lock);
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn path_case_rules_and_directory_intersection_are_explicit_and_testable() {
+        assert_eq!(
+            path_comparison_is_case_insensitive(),
+            cfg!(any(windows, target_os = "macos"))
+        );
+        assert_eq!(
+            fold_path_case("Assets/Metrics.py", true),
+            "assets/metrics.py"
+        );
+        assert_eq!(
+            fold_path_case("Assets/Metrics.py", false),
+            "Assets/Metrics.py"
+        );
+        assert!(fold_path_case("Assets/Metrics.py", false) != "assets/metrics.py");
+
+        // Mixed-case directory overlaps an exact rule only under the
+        // case-insensitive rule (Windows/macOS), not the Linux rule.
+        assert!(directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/metrics.py",
+            true
+        ));
+        assert!(!directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/metrics.py",
+            false
+        ));
+        assert!(directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/**",
+            true
+        ));
+        assert!(!directory_pattern_intersects(
+            "/p/Assets",
+            "/p/assets/**",
+            false
+        ));
+        assert!(directory_pattern_intersects(
+            "/p/assets",
+            "/p/assets/metrics.py",
+            false
+        ));
+
+        let mut builder = GlobSetBuilder::new();
+        add_glob_only(&mut builder, "assets/metrics.py", "assets/metrics.py").unwrap();
+        let set = builder.build().unwrap();
+        assert_eq!(
+            set.is_match("Assets/metrics.py"),
+            cfg!(any(windows, target_os = "macos"))
+        );
     }
 }

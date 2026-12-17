@@ -200,10 +200,10 @@ block_inline_interpreters_on_immutable = true
 # basenames, and unrecognized executables with shell-like flags), drive-relative
 # paths (D:eval/...), dynamic targets, unparseable input, .NET method calls,
 # Invoke-Expression, and relative writes after conditional/block Set-Location
-# changes fail closed. Directory overlap checks follow Windows case-insensitive
-# glob semantics. Dangerous Git operations and blocked_commands below apply to
-# both Bash and PowerShell; unknown commands are treated as possible write
-# activity.
+# changes fail closed. Directory overlap checks follow platform glob semantics
+# (case-insensitive on Windows/macOS, case-sensitive on Linux). Dangerous Git
+# operations and blocked_commands below apply to both Bash and PowerShell;
+# unknown commands are treated as possible write activity.
 # Unresolvable shell expansions in path-mutating commands fail closed regardless
 # of this list.
 blocked_commands = [
