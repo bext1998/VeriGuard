@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::policy::{
-    extract_write_target_paths, is_write_or_edit_tool, normalize_lexical,
+    extract_write_target_paths_for_project, is_write_or_edit_tool, normalize_lexical,
     resolve_payload_target_path, strip_verbatim_prefix, to_forward_slash,
 };
 use crate::protocol::{HookDecision, HookPayload};
@@ -828,13 +828,13 @@ fn snapshot_before_edit_inner(
     payload: &HookPayload,
     consume_grants: bool,
 ) -> Result<PreToolSnapshotOutcome> {
-    if !is_write_or_edit_tool(payload) {
+    if !is_write_or_edit_tool(payload) && !payload.is_powershell_tool() {
         return Ok(PreToolSnapshotOutcome::Continue {
             liveness_refreshed: false,
         });
     }
 
-    let raw_paths = extract_write_target_paths(payload);
+    let raw_paths = extract_write_target_paths_for_project(payload, project_root)?;
     if raw_paths.is_empty() {
         return Ok(PreToolSnapshotOutcome::Continue {
             liveness_refreshed: false,

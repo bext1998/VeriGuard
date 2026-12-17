@@ -1377,7 +1377,7 @@ pub fn finalize_after_tool(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<Vec<String>> {
-    let targets = crate::policy::extract_write_target_paths(payload);
+    let targets = crate::policy::extract_write_target_paths_for_project(payload, project_root)?;
     if targets.is_empty() {
         return Ok(Vec::new());
     }

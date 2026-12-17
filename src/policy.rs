@@ -898,6 +898,23 @@ pub(crate) fn enforce_protection_path_with_attempt(
     )
 }
 
+/// Provisionally allow a PowerShell write when an active single-shot grant
+/// exists; the pre-tool snapshot transaction consumes it under the vault lock.
+pub(crate) fn enforce_protection_path_deferred(
+    config: &Config,
+    project_root: &Path,
+    matcher: &ImmutableMatcher,
+    attempt: &ProtectionAttempt<'_>,
+) -> Result<EnforceOutcome> {
+    enforce_protection_path_with_attempt_mode(
+        config,
+        project_root,
+        matcher,
+        attempt,
+        GrantDisposition::Defer,
+    )
+}
+
 fn enforce_protection_path_with_attempt_mode(
     config: &Config,
     project_root: &Path,
@@ -1042,10 +1059,10 @@ pub fn consume_deferred_grants_locked(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<Option<String>> {
-    if !is_write_or_edit_tool(payload) {
+    if !is_write_or_edit_tool(payload) && !payload.is_powershell_tool() {
         return Ok(None);
     }
-    let target_paths = extract_write_target_paths(payload);
+    let target_paths = extract_write_target_paths_for_project(payload, project_root)?;
     if target_paths.is_empty() {
         return Ok(None);
     }
@@ -1586,6 +1603,28 @@ pub fn extract_write_target_paths(payload: &HookPayload) -> Vec<String> {
     }
 
     out
+}
+
+/// Extract write targets including provable PowerShell command targets
+/// (resolved against the payload working directory) for snapshot/finalization.
+pub fn extract_write_target_paths_for_project(
+    payload: &HookPayload,
+    project_root: &Path,
+) -> Result<Vec<String>> {
+    let mut out = extract_write_target_paths(payload);
+    if payload.is_powershell_tool() {
+        if let Some(command) = payload.extract_command() {
+            let cwd = payload_working_dir(payload, project_root);
+            let targets = crate::bash_guard::powershell_write_targets(&command, &cwd)?;
+            let mut seen: HashSet<String> = out.iter().cloned().collect();
+            for target in targets {
+                if seen.insert(target.clone()) {
+                    out.push(target);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Extract file paths from Codex `apply_patch` or unified diff text

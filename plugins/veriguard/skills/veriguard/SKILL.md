@@ -61,6 +61,8 @@ is disabled entirely. `veriguard audit-intent --manual` runs an on-demand review
 when automatic review is disabled or a re-entry flag is set. `veriguard post-tool --skip-lint` skips only the ML linter while
 still finalizing single-shot grants and the baseline.
 
+On Windows, Claude Code's `PowerShell` tool events (`tool_name: "PowerShell"`, `tool_input.command`, matcher `Bash|PowerShell`) are guarded with the same fail-closed contract as Bash: only simple provably read-only PowerShell commands (for example `Get-Content`, `Get-ChildItem`, `Select-String`, `Test-Path`, `Where-Object`, read-only `git` subcommands) are treated as read-only; write cmdlets/redirections are resolved to paths (wildcards/comma arrays rejected, `Rename-Item` destination and tracked `Set-Location`/`Push-Location` cwd changes handled), dangerous `git` and configured `blocked_commands` are shared with Bash, and dynamic/unparseable/call-operator/subexpression/method-call/Invoke-Expression input fails closed. PowerShell write targets enter the normal pre-edit snapshot and single-shot grant finalization flow.
+
 ## Blocked-write workflow
 
 A block has one of two shapes:

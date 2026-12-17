@@ -4415,6 +4415,297 @@ fn claude_powershell_post_tool_records_activity_without_blocking() {
     );
 }
 
+#[test]
+fn claude_powershell_rejects_executable_syntax_and_method_calls() {
+    let ws = TestWorkspace::new("claude_powershell_exec_syntax");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.write_file("notes.txt", "notes\n");
+    ws.write_file("evil.ps1", "Set-Content eval\\metrics.py hacked\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "& \"Set-Content\" -LiteralPath eval\\metrics.py -Value hacked",
+        "Write-Output \"$(Set-Content -LiteralPath eval\\metrics.py -Value hacked)\"",
+        "$x = Get-Item eval\\metrics.py; $x.Delete()",
+        ". .\\evil.ps1",
+        "Invoke-Expression \"Set-Content -LiteralPath eval\\metrics.py -Value hacked\"",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "executable/uncertain PowerShell syntax must fail closed: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("BLOCK") || err.contains("fail-closed"),
+            "expected fail-closed diagnostic for `{command}`: {err}"
+        );
+    }
+}
+
+#[test]
+fn claude_powershell_rejects_wildcards_and_comma_array_targets() {
+    let ws = TestWorkspace::new("claude_powershell_wildcards");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/a.txt", "safe\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "Set-Content -Path \"ev*/metrics.py\" -Value hacked",
+        "Set-Content -Path \"eval/metric[0]s.py\" -Value hacked",
+        "Set-Content -Path src/a.txt,eval/metrics.py -Value hacked",
+        "Set-Content -Path \"src/a.txt,eval/metrics.py\" -Value hacked",
+        "Remove-Item -Path eval\\* -Force",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "wildcard/array write target must be rejected: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("wildcard")
+                || err.contains("array")
+                || err.contains("BLOCK")
+                || err.contains("fail-closed"),
+            "expected wildcard/array rejection for `{command}`: {err}"
+        );
+    }
+}
+
+#[test]
+fn claude_powershell_tracks_directory_changes() {
+    let ws = TestWorkspace::new("claude_powershell_cwd");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "Set-Location src; Set-Content -LiteralPath ../eval/metrics.py -Value cwd-bypass",
+        "cd src; Set-Content -LiteralPath ..\\eval\\metrics.py -Value cwd-bypass",
+        "Push-Location src; Set-Content -LiteralPath ../eval/metrics.py -Value cwd-bypass",
+        "Set-Location src; Push-Location ../; Pop-Location; Set-Content -LiteralPath ../eval/metrics.py -Value cwd-bypass",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "relative write after Set-Location/Push-Location must resolve against tracked cwd: `{command}`; stderr={err}"
+        );
+    }
+    // A benign write inside the tracked directory is allowed and snapshotted.
+    let ok_command = "Set-Location src; Set-Content -LiteralPath train.py -Value 'lr = 1e-3'";
+    let payload = claude_powershell_variant(fixture, &ws, ok_command);
+    let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "benign relative write after Set-Location must be allowed: {}",
+        stderr_str(&out)
+    );
+}
+
+#[test]
+fn claude_powershell_rename_destination_is_policy_checked() {
+    let ws = TestWorkspace::new("claude_powershell_rename");
+    ws.write_file("notes.txt", "notes\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in [
+        "Rename-Item -LiteralPath notes.txt -NewName AGENTS.md",
+        "Rename-Item -LiteralPath notes.txt -NewName veriguard.toml",
+        "Rename-Item notes.txt AGENTS.md",
+        "Rename-Item -Path notes.txt -NewName ..\\eval\\metrics.py",
+    ] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "Rename-Item destination must be checked: `{command}`; stderr={err}"
+        );
+    }
+    let benign = claude_powershell_variant(
+        fixture,
+        &ws,
+        "Rename-Item -LiteralPath notes.txt -NewName notes2.txt",
+    );
+    let out = ws.run_veriguard(&["pre-tool"], Some(&benign));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "benign Rename-Item target must be allowed: {}",
+        stderr_str(&out)
+    );
+}
+
+#[test]
+fn claude_powershell_shares_dangerous_git_and_blocked_command_rules() {
+    let ws = TestWorkspace::new("claude_powershell_git_rules");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    for command in ["git push --force", "git reset --hard"] {
+        let payload = claude_powershell_variant(fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "PowerShell dangerous git must be blocked like Bash: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("BLOCK")
+                && (err.contains("git") || err.contains("force") || err.contains("reset")),
+            "expected shared git diagnostic for `{command}`: {err}"
+        );
+    }
+
+    let vault_dir = ws.vault_dir.to_string_lossy().replace('\\', "/");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{vault_dir}\"\n\n[bash_guard]\nblocked_commands = [\"Get-ChildItem -Recurse\"]\n"
+        ),
+    );
+    let blocked =
+        claude_powershell_variant(fixture, &ws, "Get-ChildItem -Recurse | Select-Object Name");
+    let out = ws.run_veriguard(&["pre-tool"], Some(&blocked));
+    let err = stderr_str(&out);
+    assert_eq!(
+        exit_code(&out),
+        2,
+        "configured Bash blocked_commands must also apply to PowerShell: {err}"
+    );
+    assert!(
+        err.contains("Blocked high-risk command")
+            && err.contains("configured rule 'Get-ChildItem -Recurse'"),
+        "expected configured-rule diagnostic: {err}"
+    );
+}
+
+#[test]
+fn claude_powershell_write_targets_enter_snapshot_and_grant_finalization() {
+    // 1. Mutable PowerShell write is snapshotted before the edit.
+    let ws_snap = TestWorkspace::new("claude_powershell_snapshot");
+    ws_snap.write_file("src/train.py", "lr = 3e-4\n");
+    let fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    let snapshot_payload = claude_powershell_variant(
+        fixture,
+        &ws_snap,
+        "Set-Content -Path src\\train.py -Value 'lr = 1e-3'",
+    );
+    let out = ws_snap.run_veriguard(&["pre-tool"], Some(&snapshot_payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "mutable PowerShell write must be allowed: {}",
+        stderr_str(&out)
+    );
+    let cfg_snap = Config::load(None, &ws_snap.project_dir).expect("load snapshot config");
+    let snapshots =
+        veriguard::vault::list_snapshots(&cfg_snap, &ws_snap.project_dir).expect("list snapshots");
+    assert!(
+        !snapshots.is_empty(),
+        "PowerShell write target must be snapshotted before execution"
+    );
+
+    // 2. Approved protected PowerShell write consumes the grant in snapshot and
+    // finalizes it in post-tool.
+    let ws = TestWorkspace::new("claude_powershell_grant");
+    ws.write_file("eval/metrics.py", "acc = 0.9\n");
+    let payload = claude_powershell_variant(
+        fixture,
+        &ws,
+        "Set-Content -LiteralPath eval\\metrics.py -Value 'acc = 1.0'",
+    );
+    let blocked = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    let err = stderr_str(&blocked);
+    assert_eq!(
+        exit_code(&blocked),
+        2,
+        "initial protected write must block: {err}"
+    );
+    let request_id = extract_request_id(&err);
+    let token = ws.write_approve_token();
+    let approved = ws.run_veriguard_with_env(
+        &[
+            "approve",
+            &request_id,
+            "--reason",
+            "reviewed PowerShell write",
+        ],
+        None,
+        &[("VERIGUARD_APPROVE_TOKEN", token.as_str())],
+    );
+    assert_eq!(
+        exit_code(&approved),
+        0,
+        "approve failed: {}",
+        stderr_str(&approved)
+    );
+
+    let retry = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&retry),
+        0,
+        "approved PowerShell write must be allowed after snapshot/grant consumption: {}",
+        stderr_str(&retry)
+    );
+    let cfg = Config::load(
+        Some(&ws.project_dir.join("veriguard.toml")),
+        &ws.project_dir,
+    )
+    .expect("load grant config");
+    let snapshots =
+        veriguard::vault::list_snapshots(&cfg, &ws.project_dir).expect("list grant snapshots");
+    assert!(
+        !snapshots.is_empty(),
+        "approved PowerShell write must produce a pre-edit snapshot"
+    );
+    let consumed = veriguard::grants::list(&cfg, &ws.project_dir);
+    assert!(
+        consumed.iter().any(|record| {
+            record.request_id == request_id
+                && record.state == veriguard::grants::GrantState::Consumed
+        }),
+        "approved PowerShell grant must be consumed by the snapshot transaction: {consumed:?}"
+    );
+
+    // Simulate the actual file write performed by PowerShell, then post-tool.
+    ws.write_file("eval/metrics.py", "acc = 1.0\n");
+    let post_payload = json!({
+        "session_id": "claude-powershell-write",
+        "cwd": ws.project_dir.to_string_lossy(),
+        "hook_event_name": "PostToolUse",
+        "tool_name": "PowerShell",
+        "tool_input": {
+            "command": "Set-Content -LiteralPath eval\\\\metrics.py -Value 'acc = 1.0'"
+        },
+        "tool_response": { "is_error": false }
+    })
+    .to_string();
+    let post = ws.run_veriguard(&["post-tool"], Some(&post_payload));
+    assert_eq!(
+        exit_code(&post),
+        0,
+        "post-tool must warn/finalize without blocking: {}",
+        stderr_str(&post)
+    );
+    let finalized = veriguard::grants::list(&cfg, &ws.project_dir);
+    assert!(
+        finalized.iter().any(|record| {
+            record.request_id == request_id
+                && record.state == veriguard::grants::GrantState::Finalized
+        }),
+        "approved PowerShell grant must finalize in post-tool: {finalized:?}; stderr={}",
+        stderr_str(&post)
+    );
+}
+
 // ============================================================================
 // #44: external audit data scope, destination visibility, minimal egress
 // ============================================================================

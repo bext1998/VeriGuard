@@ -187,6 +187,16 @@ block_inline_interpreters_on_immutable = true
 # `mkfs.ext4`). A token ending in `/` matches an absolute-path prefix, so
 # `rm -rf /` still covers `rm -rf /home/x`. Quoted text such as a commit message
 # (`git commit -m "why chmod 777 is bad"`) is one token and is not blocked.
+# PowerShell tool events (Claude Code on Windows: tool_name PowerShell with
+# tool_input.command, matcher Bash|PowerShell) use the same fail-closed rules:
+# only simple provably read-only cmdlets/aliases are allowed as read-only;
+# write cmdlets/redirections are resolved to paths and checked here (including
+# Rename-Item destinations, tracked Set-Location/Push-Location cwd changes, and
+# snapshot/grant finalization). Wildcard/array write targets are rejected;
+# call operators (&/.), string subexpressions ($(...)), instance method calls,
+# dynamic targets, unparseable input, .NET method calls, and Invoke-Expression
+# fail closed. Dangerous Git operations and blocked_commands below apply to both
+# Bash and PowerShell; unknown commands are treated as possible write activity.
 # Unresolvable shell expansions in path-mutating commands fail closed regardless
 # of this list.
 blocked_commands = [
