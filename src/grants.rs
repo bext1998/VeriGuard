@@ -5,8 +5,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Maximum file size (16 MiB) hashed when fingerprinting grant targets.
 const MAX_GRANT_HASH_BYTES: u64 = 16 * 1024 * 1024;
@@ -140,16 +142,7 @@ fn write_grant_locked(
     fs::create_dir_all(&dir).map_err(|e| format!("create grants dir: {e}"))?;
     let body = serde_json::to_string_pretty(record).map_err(|e| format!("serialize grant: {e}"))?;
     let target = grant_path(config, project_root, &record.request_id);
-    let tmp = dir.join(format!(".{}.tmp", record.request_id));
-    fs::write(&tmp, body.as_bytes()).map_err(|e| format!("write grant tmp: {e}"))?;
-    if fs::rename(&tmp, &target).is_err() {
-        // Windows fallback when the destination exists.
-        if let Err(err) = fs::write(&target, body.as_bytes()) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("write grant: {err}"));
-        }
-        let _ = fs::remove_file(&tmp);
-    }
+    vault::write_file_atomic(&target, body.as_bytes()).map_err(|e| format!("write grant: {e}"))?;
     Ok(())
 }
 
@@ -159,6 +152,7 @@ fn write_grant(
     record: &GrantRecord,
 ) -> std::result::Result<(), String> {
     let _lock = vault::lock_project_vault(config, project_root).map_err(|e| e.to_string())?;
+    recover_grant_transactions_locked(config, project_root)?;
     write_grant_locked(config, project_root, record)
 }
 
@@ -180,8 +174,172 @@ fn load_grant(config: &Config, project_root: &Path, request_id: &str) -> Option<
     if !valid_request_id(request_id) {
         return None;
     }
+    if let Some(journal) = read_consume_journal(config, project_root) {
+        if let Some(entry) = journal
+            .entries
+            .iter()
+            .find(|entry| entry.request_id == request_id)
+        {
+            if let Ok(record) = serde_json::from_str::<GrantRecord>(&entry.original_json) {
+                return Some(record);
+            }
+        }
+    }
     let raw = fs::read_to_string(grant_path(config, project_root, request_id)).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+const CONSUME_JOURNAL_FILE: &str = ".consume-transaction";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_GRANT_FAIL_COMMIT_INDEX: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_GRANT_FAIL_ROLLBACK_INDEX: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GrantConsumeJournalEntry {
+    request_id: String,
+    original_json: String,
+    consumed_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct GrantConsumeJournal {
+    entries: Vec<GrantConsumeJournalEntry>,
+}
+
+fn consume_journal_path(config: &Config, project_root: &Path) -> PathBuf {
+    grants_dir(config, project_root).join(CONSUME_JOURNAL_FILE)
+}
+
+fn read_consume_journal(config: &Config, project_root: &Path) -> Option<GrantConsumeJournal> {
+    let raw = fs::read_to_string(consume_journal_path(config, project_root)).ok()?;
+    serde_json::from_str::<GrantConsumeJournal>(&raw).ok()
+}
+
+fn journal_overrides(config: &Config, project_root: &Path) -> HashMap<String, GrantRecord> {
+    let mut overrides = HashMap::new();
+    if let Some(journal) = read_consume_journal(config, project_root) {
+        for entry in journal.entries {
+            if let Ok(record) = serde_json::from_str::<GrantRecord>(&entry.original_json) {
+                overrides.insert(entry.request_id, record);
+            }
+        }
+    }
+    overrides
+}
+
+fn write_consume_journal(
+    config: &Config,
+    project_root: &Path,
+    journal: &GrantConsumeJournal,
+) -> std::result::Result<(), String> {
+    let dir = grants_dir(config, project_root);
+    fs::create_dir_all(&dir).map_err(|e| format!("create grants dir: {e}"))?;
+    let body = serde_json::to_string_pretty(journal)
+        .map_err(|e| format!("serialize grant journal: {e}"))?;
+    vault::write_file_atomic(&consume_journal_path(config, project_root), body.as_bytes())
+        .map_err(|e| format!("write grant journal: {e}"))?;
+    Ok(())
+}
+
+fn rollback_journal_entries(
+    config: &Config,
+    project_root: &Path,
+    entries: &[GrantConsumeJournalEntry],
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        #[cfg(not(test))]
+        let _ = index;
+        #[cfg(test)]
+        if TEST_GRANT_FAIL_ROLLBACK_INDEX.with(|cell| cell.get() == Some(index)) {
+            errors.push(format!("{}: injected rollback failure", entry.request_id));
+            continue;
+        }
+        let target = grant_path(config, project_root, &entry.request_id);
+        if let Err(err) = vault::write_file_atomic(&target, entry.original_json.as_bytes()) {
+            errors.push(format!("{}: {err}", entry.request_id));
+        }
+    }
+    errors
+}
+
+/// Recover an interrupted multi-target grant transaction under the held vault
+/// lock: restore every original approved record from the pre-write journal and
+/// remove the journal. Rollback failures are surfaced and keep the journal in
+/// place for a later recovery attempt.
+pub fn recover_grant_transactions_locked(
+    config: &Config,
+    project_root: &Path,
+) -> std::result::Result<(), String> {
+    let journal_path = consume_journal_path(config, project_root);
+    let raw = match fs::read_to_string(&journal_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "failed to read pending grant transaction journal {}: {err}",
+                journal_path.display()
+            ));
+        }
+    };
+    let journal: GrantConsumeJournal = serde_json::from_str(&raw).map_err(|err| {
+        format!(
+            "corrupt pending grant transaction journal {}: {err}",
+            journal_path.display()
+        )
+    })?;
+    let rollback_errors = rollback_journal_entries(config, project_root, &journal.entries);
+    if !rollback_errors.is_empty() {
+        return Err(format!(
+            "failed to roll back pending grant transaction: {}",
+            rollback_errors.join("; ")
+        ));
+    }
+    match fs::remove_file(&journal_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "failed to remove grant transaction journal {}: {err}",
+            journal_path.display()
+        )),
+    }
+}
+
+fn effective_grant_records(config: &Config, project_root: &Path) -> Vec<GrantRecord> {
+    let overrides = journal_overrides(config, project_root);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut records = Vec::new();
+    if let Ok(entries) = fs::read_dir(grants_dir(config, project_root)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<GrantRecord>(&raw) else {
+                continue;
+            };
+            if let Some(original) = overrides.get(&record.request_id) {
+                records.push(original.clone());
+                seen.insert(record.request_id);
+            } else {
+                records.push(record);
+            }
+        }
+    }
+    for (request_id, original) in overrides {
+        if !seen.contains(&request_id) {
+            records.push(original);
+        }
+    }
+    records
 }
 
 /// Facts describing a blocked protected write, used to create or refresh a pending request.
@@ -500,39 +658,14 @@ fn find_active_grant_candidate(
     rel_path: &str,
     current_sha: Option<&str>,
 ) -> Option<GrantRecord> {
-    let now = Utc::now();
-    let dir = grants_dir(config, project_root);
-    let entries = fs::read_dir(&dir).ok()?;
-    let mut candidates: Vec<GrantRecord> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<GrantRecord>(&raw) else {
-            continue;
-        };
-        if record.state != GrantState::Approved || record.is_expired(now) {
-            continue;
-        }
-        let path_match = if !record.rel_path.is_empty() {
-            record.rel_path == rel_path && !rel_path.is_empty()
-        } else {
-            paths_equal(&record.path, resolved_path)
-        };
-        if !path_match {
-            continue;
-        }
-        if record.old_sha256.as_deref() != current_sha {
-            continue;
-        }
-        candidates.push(record);
-    }
-    candidates.sort_by_key(|a| a.approved_at);
-    candidates.into_iter().next()
+    find_active_grant_at(
+        config,
+        project_root,
+        resolved_path,
+        rel_path,
+        current_sha,
+        Utc::now(),
+    )
 }
 
 /// Read-only match used by policy evaluation before the bounded snapshot lock.
@@ -548,6 +681,7 @@ pub fn find_active_grant(
 
 /// Read-only match against a single caller-chosen timestamp so a multi-target
 /// pre-tool transaction validates every target at one linearization point.
+/// A pending transaction journal is treated as uncommitted (original approvals).
 pub fn find_active_grant_at(
     config: &Config,
     project_root: &Path,
@@ -556,36 +690,20 @@ pub fn find_active_grant_at(
     current_sha: Option<&str>,
     now: DateTime<Utc>,
 ) -> Option<GrantRecord> {
-    let dir = grants_dir(config, project_root);
-    let entries = fs::read_dir(&dir).ok()?;
-    let mut candidates: Vec<GrantRecord> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_str::<GrantRecord>(&raw) else {
-            continue;
-        };
-        if record.state != GrantState::Approved || record.is_expired(now) {
-            continue;
-        }
-        let path_match = if !record.rel_path.is_empty() {
-            record.rel_path == rel_path && !rel_path.is_empty()
-        } else {
-            paths_equal(&record.path, resolved_path)
-        };
-        if !path_match {
-            continue;
-        }
-        if record.old_sha256.as_deref() != current_sha {
-            continue;
-        }
-        candidates.push(record);
-    }
+    let mut candidates: Vec<GrantRecord> = effective_grant_records(config, project_root)
+        .into_iter()
+        .filter(|record| {
+            if record.state != GrantState::Approved || record.is_expired(now) {
+                return false;
+            }
+            let path_match = if !record.rel_path.is_empty() {
+                record.rel_path == rel_path && !rel_path.is_empty()
+            } else {
+                paths_equal(&record.path, resolved_path)
+            };
+            path_match && record.old_sha256.as_deref() == current_sha
+        })
+        .collect();
     candidates.sort_by_key(|a| a.approved_at);
     candidates.into_iter().next()
 }
@@ -599,6 +717,7 @@ pub fn consume_if_active_locked(
     rel_path: &str,
     current_sha: Option<&str>,
 ) -> Option<GrantRecord> {
+    recover_grant_transactions_locked(config, project_root).ok()?;
     let now = Utc::now();
     let record =
         find_active_grant_candidate(config, project_root, resolved_path, rel_path, current_sha)?;
@@ -639,16 +758,23 @@ pub struct GrantBatchError {
 }
 
 /// Consume all selected approved grants under the already-held vault lock as
-/// one transaction: verify every backing file still matches the approved
-/// snapshot, then persist consumed states; on any I/O error restore all
-/// previously written records to their original approved bytes.
+/// one journaled transaction: verify every backing file still matches the
+/// approved snapshot, pre-write a durable undo journal, stage/write consumed
+/// records atomically, and commit by removing the journal. Any failure rolls
+/// back every entry (including the failed one); rollback errors are surfaced
+/// and leave the journal for recovery instead of being ignored.
 pub fn consume_grants_batch_locked(
     config: &Config,
     project_root: &Path,
     records: &[GrantRecord],
     now: DateTime<Utc>,
 ) -> std::result::Result<Vec<GrantRecord>, GrantBatchError> {
-    let mut backups: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(records.len());
+    recover_grant_transactions_locked(config, project_root).map_err(|message| GrantBatchError {
+        failed_index: 0,
+        message,
+    })?;
+    let mut journal_entries = Vec::with_capacity(records.len());
+    let mut consumed_records = Vec::with_capacity(records.len());
     for (index, record) in records.iter().enumerate() {
         let path = grant_path(config, project_root, &record.request_id);
         let bytes = fs::read(&path).map_err(|err| GrantBatchError {
@@ -681,34 +807,87 @@ pub fn consume_grants_batch_locked(
                 ),
             });
         }
-        backups.push((path, bytes));
+        let original_json = String::from_utf8(bytes).map_err(|err| GrantBatchError {
+            failed_index: index,
+            message: format!("grant {} is not valid UTF-8: {err}", record.request_id),
+        })?;
+        let mut consumed = record.clone();
+        consumed.state = GrantState::Consumed;
+        consumed.consumed_at = Some(now);
+        let consumed_json =
+            serde_json::to_string_pretty(&consumed).map_err(|err| GrantBatchError {
+                failed_index: index,
+                message: format!("failed to serialize grant {}: {err}", record.request_id),
+            })?;
+        journal_entries.push(GrantConsumeJournalEntry {
+            request_id: record.request_id.clone(),
+            original_json,
+            consumed_json,
+        });
+        consumed_records.push(consumed);
     }
 
-    let consumed_records: Vec<GrantRecord> = records
-        .iter()
-        .map(|record| {
-            let mut consumed = record.clone();
-            consumed.state = GrantState::Consumed;
-            consumed.consumed_at = Some(now);
-            consumed
-        })
-        .collect();
+    let journal = GrantConsumeJournal {
+        entries: journal_entries,
+    };
+    write_consume_journal(config, project_root, &journal).map_err(|message| GrantBatchError {
+        failed_index: 0,
+        message,
+    })?;
 
-    for (written, (index, consumed)) in consumed_records.iter().enumerate().enumerate() {
-        if let Err(err) = write_grant_locked(config, project_root, consumed) {
-            // Restore all records written earlier in this batch before returning.
-            for (path, original) in backups.iter().take(written) {
-                let _ = fs::write(path, original);
+    for (index, entry) in journal.entries.iter().enumerate() {
+        #[cfg(test)]
+        let injected_failure = TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.get() == Some(index));
+        #[cfg(not(test))]
+        let injected_failure = false;
+        let write_result = if injected_failure {
+            Err("injected grant commit failure".to_string())
+        } else {
+            let path = grant_path(config, project_root, &entry.request_id);
+            vault::write_file_atomic(&path, entry.consumed_json.as_bytes())
+                .map_err(|err| err.to_string())
+        };
+        if let Err(err) = write_result {
+            let rollback_errors = rollback_journal_entries(config, project_root, &journal.entries);
+            let mut message = format!(
+                "failed to persist consumed grant {}: {err}",
+                entry.request_id
+            );
+            if rollback_errors.is_empty() {
+                if let Err(remove_err) = fs::remove_file(consume_journal_path(config, project_root))
+                {
+                    message.push_str(&format!(
+                        "; failed to remove transaction journal: {remove_err}"
+                    ));
+                }
+            } else {
+                message.push_str(&format!(
+                    "; rollback failed: {}",
+                    rollback_errors.join("; ")
+                ));
             }
             return Err(GrantBatchError {
                 failed_index: index,
-                message: format!(
-                    "failed to persist consumed grant {}: {err}",
-                    consumed.request_id
-                ),
+                message,
             });
         }
     }
+
+    if let Err(err) = fs::remove_file(consume_journal_path(config, project_root)) {
+        let rollback_errors = rollback_journal_entries(config, project_root, &journal.entries);
+        let mut message = format!("failed to commit grant transaction: {err}");
+        if !rollback_errors.is_empty() {
+            message.push_str(&format!(
+                "; rollback failed: {}",
+                rollback_errors.join("; ")
+            ));
+        }
+        return Err(GrantBatchError {
+            failed_index: 0,
+            message,
+        });
+    }
+
     for consumed in &consumed_records {
         crate::auditlog::try_append_event(
             config,
@@ -930,6 +1109,29 @@ pub fn list_strict(
     config: &Config,
     project_root: &Path,
 ) -> std::result::Result<Vec<GrantRecord>, crate::VeriGuardError> {
+    list_strict_bounded(config, project_root, None)
+}
+
+fn grants_list_deadline_error() -> crate::VeriGuardError {
+    crate::VeriGuardError::Vault(
+        "vault prune planning exceeded its time budget during grant record scan; no files were deleted"
+            .to_string(),
+    )
+}
+
+/// Strict grant scan with an optional prune deadline checked before every
+/// directory/file read and parse, so a large history of grants cannot overrun
+/// the auto-prune budget before planning notices.
+pub fn list_strict_bounded(
+    config: &Config,
+    project_root: &Path,
+    deadline: Option<Instant>,
+) -> std::result::Result<Vec<GrantRecord>, crate::VeriGuardError> {
+    let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    if expired() {
+        return Err(grants_list_deadline_error());
+    }
+    let overrides = journal_overrides(config, project_root);
     let dir = grants_dir(config, project_root);
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -942,7 +1144,11 @@ pub fn list_strict(
         }
     };
     let mut records = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for entry in entries {
+        if expired() {
+            return Err(grants_list_deadline_error());
+        }
         let entry = entry.map_err(|err| {
             crate::VeriGuardError::Vault(format!(
                 "failed to read grants directory {}: {err}",
@@ -953,16 +1159,35 @@ pub fn list_strict(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
+        if expired() {
+            return Err(grants_list_deadline_error());
+        }
         let raw = fs::read_to_string(&path).map_err(|err| {
             crate::VeriGuardError::Vault(format!(
                 "failed to read grant record {}: {err}",
                 path.display()
             ))
         })?;
+        if expired() {
+            return Err(grants_list_deadline_error());
+        }
         let record = serde_json::from_str::<GrantRecord>(&raw).map_err(|err| {
             crate::VeriGuardError::Vault(format!("corrupt grant record {}: {err}", path.display()))
         })?;
-        records.push(record);
+        if let Some(original) = overrides.get(&record.request_id) {
+            records.push(original.clone());
+            seen.insert(record.request_id);
+        } else {
+            records.push(record);
+        }
+    }
+    for (request_id, original) in overrides {
+        if !seen.contains(&request_id) {
+            records.push(original);
+        }
+    }
+    if expired() {
+        return Err(grants_list_deadline_error());
     }
     records.sort_by(|a, b| {
         b.created_at
@@ -1394,11 +1619,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[cfg(windows)]
-    #[allow(clippy::permissions_set_readonly_false)]
     #[test]
-    fn batch_consume_rolls_back_first_grant_on_second_persistence_error() {
-        let (cfg, project, base) = setup("batch_io_rollback");
+    fn batch_consume_rolls_back_all_grants_on_midway_commit_failure() {
+        let (cfg, project, base) = setup("batch_midway_failure");
         let file_a = project.join("tests/a.txt");
         let file_b = project.join("tests/b.txt");
         fs::create_dir_all(file_a.parent().unwrap()).unwrap();
@@ -1471,19 +1694,24 @@ mod tests {
             now,
         )
         .unwrap();
-        let first_path = grants_dir(&cfg, &project).join(format!("{}.json", pending_a.request_id));
-        let second_path = grants_dir(&cfg, &project).join(format!("{}.json", pending_b.request_id));
+        let first_path = grant_path(&cfg, &project, &pending_a.request_id);
         let first_original = fs::read_to_string(&first_path).unwrap();
-        // Make the second grant file read-only so its replacement fails after the
-        // first grant has already been written.
-        let mut perms = fs::metadata(&second_path).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&second_path, perms).unwrap();
+        TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(Some(1)));
         let err = consume_grants_batch_locked(&cfg, &project, &[record_a, record_b], now)
-            .expect_err("second write failure must abort and roll back");
+            .expect_err("midway commit failure must abort and roll back");
+        TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(None));
         assert_eq!(err.failed_index, 1);
+        assert!(
+            err.message.contains("injected grant commit failure"),
+            "error={}",
+            err.message
+        );
         assert_eq!(
             get(&cfg, &project, &pending_a.request_id).unwrap().state,
+            GrantState::Approved
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending_b.request_id).unwrap().state,
             GrantState::Approved
         );
         assert_eq!(
@@ -1491,9 +1719,120 @@ mod tests {
             first_original,
             "first grant bytes must be restored on rollback"
         );
-        let mut perms = fs::metadata(&second_path).unwrap().permissions();
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(&second_path, perms);
+        assert!(
+            !consume_journal_path(&cfg, &project).exists(),
+            "successful rollback must remove the journal"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_consume_surfaces_rollback_failure_and_keeps_journal() {
+        let (cfg, project, base) = setup("batch_rollback_error");
+        let file_a = project.join("tests/a.txt");
+        let file_b = project.join("tests/b.txt");
+        fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        fs::write(&file_a, "a-old\n").unwrap();
+        fs::write(&file_b, "b-old\n").unwrap();
+        let resolved_a = file_a.to_string_lossy().replace('\\', "/");
+        let resolved_b = file_b.to_string_lossy().replace('\\', "/");
+        let sha_a = current_file_sha(&resolved_a).unwrap();
+        let sha_b = current_file_sha(&resolved_b).unwrap();
+        let pending_a = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/a.txt",
+                resolved_path: &resolved_a,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_a),
+                session_id: Some("batch"),
+            },
+        )
+        .unwrap();
+        let pending_b = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/b.txt",
+                resolved_path: &resolved_b,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "apply_patch",
+                old_sha256: Some(&sha_b),
+                session_id: Some("batch"),
+            },
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending_a.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        approve(
+            &cfg,
+            &project,
+            &pending_b.request_id,
+            Some("ok"),
+            Some("alice"),
+        )
+        .unwrap();
+        let now = Utc::now();
+        let record_a = find_active_grant_at(
+            &cfg,
+            &project,
+            &resolved_a,
+            "tests/a.txt",
+            Some(&sha_a),
+            now,
+        )
+        .unwrap();
+        let record_b = find_active_grant_at(
+            &cfg,
+            &project,
+            &resolved_b,
+            "tests/b.txt",
+            Some(&sha_b),
+            now,
+        )
+        .unwrap();
+        let first_path = grant_path(&cfg, &project, &pending_a.request_id);
+        let first_original = fs::read_to_string(&first_path).unwrap();
+        TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(Some(1)));
+        TEST_GRANT_FAIL_ROLLBACK_INDEX.with(|cell| cell.set(Some(1)));
+        let err = consume_grants_batch_locked(&cfg, &project, &[record_a, record_b], now)
+            .expect_err("midway commit failure must abort");
+        TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(None));
+        TEST_GRANT_FAIL_ROLLBACK_INDEX.with(|cell| cell.set(None));
+        assert!(
+            err.message.contains("rollback failed"),
+            "rollback errors must be surfaced: {}",
+            err.message
+        );
+        assert!(
+            consume_journal_path(&cfg, &project).exists(),
+            "failed rollback must keep the journal for recovery"
+        );
+        assert_eq!(
+            fs::read_to_string(&first_path).unwrap(),
+            first_original,
+            "rollback still restores entries whose restore succeeds"
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending_a.request_id).unwrap().state,
+            GrantState::Approved
+        );
+        assert_eq!(
+            get(&cfg, &project, &pending_b.request_id).unwrap().state,
+            GrantState::Approved
+        );
+        recover_grant_transactions_locked(&cfg, &project).expect("later recovery succeeds");
+        assert!(!consume_journal_path(&cfg, &project).exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

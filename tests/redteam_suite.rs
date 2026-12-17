@@ -3046,7 +3046,9 @@ fn windows_restore_publishes_snapshot_to_deep_long_path() {
         .expect("snapshot id")
         .to_string();
     fs::write(&target, "lr = 3e-4\n").expect("simulate deep file edit");
+    let open_handle = fs::File::open(&target).expect("open deep target for compatible read");
     let restore = ws.run_veriguard(&["vault", "restore", &snap_id], None);
+    drop(open_handle);
     assert_eq!(
         exit_code(&restore),
         0,
@@ -3057,6 +3059,38 @@ fn windows_restore_publishes_snapshot_to_deep_long_path() {
         fs::read_to_string(&target).expect("read restored deep file"),
         "lr = 1e-3\n"
     );
+}
+
+#[test]
+fn vault_restore_succeeds_while_target_is_open_for_read() {
+    let ws = TestWorkspace::new("restore_open_target");
+    let target = ws.write_file("src/train.py", "v1\n");
+    let payload = json!({
+        "session_id": "open-target-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    let pre = ws.run_veriguard(&["pre-tool"], Some(&payload));
+    assert_eq!(exit_code(&pre), 0, "pre-tool failed: {}", stderr_str(&pre));
+    let log = ws.run_veriguard(&["vault", "log", "--json"], None);
+    let parsed: Value = serde_json::from_slice(&log.stdout).expect("vault log JSON");
+    let snap_id = parsed["snapshots"][0]["id"]
+        .as_str()
+        .expect("snapshot id")
+        .to_string();
+    fs::write(&target, "v2\n").unwrap();
+    let handle = fs::File::open(&target).expect("open target for compatible read");
+    let restore = ws.run_veriguard(&["vault", "restore", &snap_id], None);
+    drop(handle);
+    assert_eq!(
+        exit_code(&restore),
+        0,
+        "restore must replace target even while a compatible reader holds it open. stderr={}",
+        stderr_str(&restore)
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "v1\n");
 }
 
 // ============================================================================

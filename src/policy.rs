@@ -2961,8 +2961,6 @@ mod tests {
         drop(lock);
         let _ = fs::remove_dir_all(&root);
     }
-    #[cfg(windows)]
-    #[allow(clippy::permissions_set_readonly_false)]
     #[test]
     fn deferred_grant_io_failure_blocks_without_partial_consumption() {
         let root = unique_test_dir("deferred_io_fail");
@@ -3020,16 +3018,13 @@ mod tests {
             Some("alice"),
         )
         .unwrap();
-        let grants_dir = crate::vault::project_vault_dir(&cfg, &root).join("grants");
-        let second_path = grants_dir.join(format!("{}.json", pending_b.request_id));
-        let mut perms = fs::metadata(&second_path).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&second_path, perms).unwrap();
 
         let patch = "*** Begin Patch\n*** Update File: tests/a.txt\n@@\n-old\n+new\n*** Update File: tests/b.txt\n@@\n-old\n+new\n*** End Patch\n";
         let payload = make_payload("apply_patch", json!({ "command": patch }));
         let lock = crate::vault::lock_project_vault(&cfg, &root).unwrap();
+        crate::grants::TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(Some(1)));
         let result = consume_deferred_grants_locked(&cfg, &root, &payload).unwrap();
+        crate::grants::TEST_GRANT_FAIL_COMMIT_INDEX.with(|cell| cell.set(None));
         assert!(
             result.is_some(),
             "grant persistence failure must return a policy block reason, not an error"
@@ -3048,9 +3043,6 @@ mod tests {
             grants::GrantState::Approved
         );
         drop(lock);
-        let mut perms = fs::metadata(&second_path).unwrap().permissions();
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(&second_path, perms);
         let _ = fs::remove_dir_all(&root);
     }
 }

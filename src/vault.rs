@@ -535,45 +535,31 @@ fn windows_long_path(path: &Path) -> std::io::Result<PathBuf> {
 
 #[cfg(windows)]
 fn replace_file_atomic(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(
-            lp_existing_file_name: *const u16,
-            lp_new_file_name: *const u16,
-            dw_flags: u32,
-        ) -> i32;
-    }
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
     let tmp_long = windows_long_path(tmp)?;
     let path_long = windows_long_path(path)?;
-    let existing: Vec<u16> = tmp_long
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let new_name: Vec<u16> = path_long
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: both paths are valid NUL-terminated UTF-16 buffers that outlive
-    // the call; MoveFileExW atomically replaces the destination when present.
-    let result = unsafe {
-        MoveFileExW(
-            existing.as_ptr(),
-            new_name.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if result == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+    match fs::rename(&tmp_long, &path_long) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // Windows rename cannot replace an existing target directly; remove
+            // the existing file and retry, matching the previous compatible
+            // fallback (works when another process holds a shared read handle).
+            if path_long.exists() {
+                match fs::remove_file(&path_long) {
+                    Ok(()) => fs::rename(&tmp_long, &path_long),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        fs::rename(&tmp_long, &path_long)
+                    }
+                    Err(remove_err) => Err(std::io::Error::new(
+                        rename_err.kind(),
+                        format!(
+                            "rename failed: {rename_err}; remove existing target failed: {remove_err}"
+                        ),
+                    )),
+                }
+            } else {
+                Err(rename_err)
+            }
+        }
     }
 }
 
@@ -598,7 +584,7 @@ fn unique_temp_path(path: &Path) -> Result<PathBuf> {
 /// never observe a partially written snapshot/baseline/restored file, and
 /// concurrent writers of the same target never share or delete each other's
 /// temporary file.
-fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1209,7 +1195,8 @@ fn build_prune_plan_at(
         check_prune_deadline(deadline, "baseline validation")?;
         validate_sha256(&entry.sha256, "baseline entry")?;
     }
-    let grants = crate::grants::list_strict(config, project_root)?;
+    check_prune_deadline(deadline, "grant scan")?;
+    let grants = crate::grants::list_strict_bounded(config, project_root, deadline)?;
     for record in &grants {
         check_prune_deadline(deadline, "grant validation")?;
         if let Some(hash) = &record.old_sha256 {
@@ -3453,6 +3440,27 @@ mod tests {
             format!("{err}").contains("time budget"),
             "expected time-budget error, got {err:?}"
         );
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&vault_base);
+    }
+
+    #[test]
+    fn atomic_liveness_publish_succeeds_while_target_is_open_for_read() {
+        let project = make_temp_dir("live_open_target_proj");
+        let vault_base = make_temp_dir("live_open_target_vault");
+        let mut cfg = Config::default();
+        cfg.general.vault_dir = vault_base.to_string_lossy().to_string();
+        record_session_live_state(&cfg, &project, Some("open-session"), true).unwrap();
+        let live_path = session_live_marker_path(&cfg, &project, Some("open-session"));
+        let handle = fs::File::open(&live_path).expect("open live state for reading");
+        assert!(
+            clear_session_live(&cfg, &project, Some("open-session")),
+            "publishing a new liveness state must tolerate an open read handle"
+        );
+        drop(handle);
+        assert!(!is_session_live(&cfg, &project, Some("open-session")));
+        let content = fs::read_to_string(&live_path).unwrap();
+        assert!(content.contains("closed"), "content={content:?}");
         let _ = fs::remove_dir_all(&project);
         let _ = fs::remove_dir_all(&vault_base);
     }
