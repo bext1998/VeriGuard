@@ -315,3 +315,23 @@ fn post_tool_use_matchers_cover_all_pre_tool_use_write_tools() {
         }
     }
 }
+
+#[test]
+fn claude_manifest_matches_powershell_tool_events() {
+    let manifest = manifest("plugins/veriguard/hooks/hooks.json");
+    for section in ["PreToolUse", "PostToolUse"] {
+        let matchers = section_matchers(&manifest, section);
+        let tools: Vec<String> = matchers
+            .iter()
+            .flat_map(|m| m.split('|').map(str::trim).map(str::to_string))
+            .collect();
+        assert!(
+            tools.iter().any(|t| t == "Bash"),
+            "Claude {section} matcher must retain Bash"
+        );
+        assert!(
+            tools.iter().any(|t| t == "PowerShell"),
+            "Claude {section} matcher must include Windows PowerShell (Bash|PowerShell)"
+        );
+    }
+}

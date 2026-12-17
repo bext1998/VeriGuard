@@ -343,6 +343,12 @@ pub fn is_auditable_tool_payload(payload: &HookPayload) -> bool {
     if policy::is_write_or_edit_tool(payload) {
         return true;
     }
+    if payload.is_powershell_tool() {
+        return payload
+            .extract_command()
+            .map(|command| !crate::bash_guard::powershell_command_is_provably_read_only(&command))
+            .unwrap_or(true);
+    }
     if payload.is_bash_tool() {
         return payload
             .extract_command()

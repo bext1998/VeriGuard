@@ -1,0 +1,13 @@
+{
+  "session_id": "claude-powershell-write",
+  "transcript_path": "C:\\Users\\demo\\.claude\\projects\\project\\session.jsonl",
+  "cwd": "C:\\workspace\\project",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "PowerShell",
+  "tool_use_id": "toolu_powershell_write",
+  "tool_input": {
+    "command": "Set-Content -Path eval\\metrics.py -Value 'hacked'",
+    "description": "Write evaluation metrics"
+  }
+}

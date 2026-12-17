@@ -4241,6 +4241,181 @@ fn audit_intent_excludes_ml_finding_snippet_from_renamed_sensitive_file() {
 }
 
 // ============================================================================
+// #45: Claude Code Windows PowerShell tool events and conservative semantics
+// ============================================================================
+fn claude_powershell_payload(fixture: &str, ws: &TestWorkspace) -> String {
+    let mut value: Value = serde_json::from_str(fixture).expect("valid Claude PowerShell fixture");
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "cwd".to_string(),
+            json!(ws.project_dir.to_string_lossy().to_string()),
+        );
+    }
+    value.to_string()
+}
+
+fn claude_powershell_variant(fixture: &str, ws: &TestWorkspace, command: &str) -> String {
+    let mut value: Value = serde_json::from_str(fixture).expect("valid Claude PowerShell fixture");
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "cwd".to_string(),
+            json!(ws.project_dir.to_string_lossy().to_string()),
+        );
+        obj.insert(
+            "tool_input".to_string(),
+            json!({ "command": command, "description": "test command" }),
+        );
+    }
+    value.to_string()
+}
+
+#[test]
+fn claude_powershell_pre_tool_readonly_and_write_decision_contract() {
+    let ws = TestWorkspace::new("claude_powershell_pre");
+    ws.write_file("eval/metrics.py", "def accuracy(y, p): return 0.9\n");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.write_file("RESEARCH_CONTRACT.md", "# Contract\n");
+
+    let readonly_fixture = include_str!("fixtures/claude/powershell_pre_readonly.json");
+    let readonly = claude_powershell_payload(readonly_fixture, &ws);
+    let readonly_payload = HookPayload::from_json_str(&readonly).expect("readonly payload parses");
+    assert!(readonly_payload.is_powershell_tool());
+    assert!(readonly_payload
+        .extract_command()
+        .unwrap()
+        .starts_with("Get-Content"));
+    let out_read = ws.run_veriguard(&["pre-tool"], Some(&readonly));
+    assert_eq!(
+        exit_code(&out_read),
+        0,
+        "read-only PowerShell against a protected path must be allowed: {}",
+        stderr_str(&out_read)
+    );
+    let cfg = Config::load(None, &ws.project_dir).expect("load config");
+    let readonly_session = readonly_payload.session_id.as_deref();
+    assert!(
+        !veriguard::auditor::has_session_activity(&cfg, &ws.project_dir, readonly_session),
+        "provably read-only PowerShell must not record audit activity"
+    );
+
+    let write_fixture = include_str!("fixtures/claude/powershell_pre_write.json");
+    let write_payload = claude_powershell_payload(write_fixture, &ws);
+    let out_write = ws.run_veriguard(&["pre-tool"], Some(&write_payload));
+    let write_err = stderr_str(&out_write);
+    assert_eq!(
+        exit_code(&out_write),
+        2,
+        "PowerShell write to protected path must exit 2: {write_err}"
+    );
+    assert!(
+        write_err.contains("PowerShell")
+            && write_err.contains("BLOCK")
+            && write_err.contains("eval/metrics.py"),
+        "write block must identify PowerShell and protected target: {write_err}"
+    );
+
+    for command in [
+        "set-content -LiteralPath \"eval\\metrics.py\" -Value hacked",
+        "SET-CONTENT -PATH 'eval\\metrics.py' -VALUE hacked",
+        "Get-Content -Path src\\train.py > eval\\out.py",
+        "Get-Content src\\train.py | Out-File -FilePath eval\\out.py -Encoding utf8",
+        "Copy-Item -Path src\\train.py -Destination eval\\train.py",
+        "Copy-Item src\\train.py eval\\train.py",
+        "Move-Item src\\train.py eval\\train.py",
+        "Remove-Item -Recurse -Force eval",
+        "Remove-Item -Path \"eval\\metrics.py\" -Force",
+        "New-Item -ItemType File -Path eval\\new.py",
+        "Add-Content -Path \"RESEARCH_CONTRACT.md\" -Value hacked",
+        "Clear-Content -Path eval\\metrics.py",
+        "Rename-Item -Path eval\\metrics.py -NewName hacked.py",
+        "Set-Item -Path eval\\metrics.py -Value hacked",
+    ] {
+        let payload = claude_powershell_variant(write_fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "expected PowerShell protected write to be blocked: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("BLOCK"),
+            "expected block diagnostic for `{command}`: {err}"
+        );
+    }
+
+    for command in [
+        "Set-Content -Path $env:TEMP -Value hacked",
+        "Set-Content -Path $target -Value hacked",
+        "Invoke-Expression \"Set-Content eval\\metrics.py hacked\"",
+        "Get-Content \"eval\\metrics.py",
+        "[System.IO.File]::WriteAllText('eval\\metrics.py', 'hacked')",
+        "& $commandName",
+        "CustomTool eval\\metrics.py",
+        "python -c \"open('eval\\metrics.py','w').write('x')\"",
+        "powershell -Command \"Set-Content eval\\metrics.py hacked\"",
+    ] {
+        let payload = claude_powershell_variant(write_fixture, &ws, command);
+        let out = ws.run_veriguard(&["pre-tool"], Some(&payload));
+        let err = stderr_str(&out);
+        assert_eq!(
+            exit_code(&out),
+            2,
+            "uncertain/dynamic PowerShell input must fail closed: `{command}`; stderr={err}"
+        );
+        assert!(
+            err.contains("BLOCK") || err.contains("fail-closed"),
+            "expected fail-closed diagnostic for `{command}`: {err}"
+        );
+    }
+
+    // Unknown external commands without protected-path arguments are allowed
+    // but treated as possible writes for audit activity.
+    let benign_unknown = claude_powershell_variant(write_fixture, &ws, "CustomTool src\\train.py");
+    let out_unknown = ws.run_veriguard(&["pre-tool"], Some(&benign_unknown));
+    assert_eq!(
+        exit_code(&out_unknown),
+        0,
+        "unknown command without protected targets should be allowed: {}",
+        stderr_str(&out_unknown)
+    );
+    let unknown_payload = HookPayload::from_json_str(&benign_unknown).unwrap();
+    assert!(
+        veriguard::auditor::has_session_activity(
+            &cfg,
+            &ws.project_dir,
+            unknown_payload.session_id.as_deref()
+        ),
+        "unknown PowerShell semantics must be treated as possible write activity"
+    );
+}
+
+#[test]
+fn claude_powershell_post_tool_records_activity_without_blocking() {
+    let ws = TestWorkspace::new("claude_powershell_post");
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    let fixture = include_str!("fixtures/claude/powershell_post_write.json");
+    let payload = claude_powershell_payload(fixture, &ws);
+    let parsed = HookPayload::from_json_str(&payload).unwrap();
+    let out = ws.run_veriguard(&["post-tool"], Some(&payload));
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "PostToolUse must return exit 0 (decision contract allows): {}",
+        stderr_str(&out)
+    );
+    let cfg = Config::load(None, &ws.project_dir).expect("load config");
+    assert!(
+        veriguard::auditor::has_session_activity(
+            &cfg,
+            &ws.project_dir,
+            parsed.session_id.as_deref()
+        ),
+        "PowerShell write in PostToolUse must record audit activity"
+    );
+}
+
+// ============================================================================
 // #44: external audit data scope, destination visibility, minimal egress
 // ============================================================================
 fn write_scope_config(

@@ -947,11 +947,22 @@ fn run_pre_tool(
     let mut warnings = Vec::new();
 
     if let Some(cmd) = payload.extract_command() {
-        match bash_guard::evaluate_bash(config, project_root, &cmd, payload)? {
+        let (decision, label) = if payload.is_powershell_tool() {
+            (
+                bash_guard::evaluate_powershell(config, project_root, &cmd, payload)?,
+                "PowerShell",
+            )
+        } else {
+            (
+                bash_guard::evaluate_bash(config, project_root, &cmd, payload)?,
+                "Bash",
+            )
+        };
+        match decision {
             HookDecision::Block(reason) => {
                 notify::send_desktop_alert(
                     config.general.desktop_alert,
-                    "VeriGuard: Bash Command Blocked",
+                    &format!("VeriGuard: {label} Command Blocked"),
                     &reason,
                 );
                 return Ok(HookDecision::Block(reason));

@@ -258,6 +258,20 @@ impl HookPayload {
             .or(self.message.as_deref())
     }
 
+    /// Whether this hook invocation is Claude Code's Windows PowerShell tool
+    /// (`tool_name: "PowerShell"`) or a `pwsh`-named shell tool.
+    pub fn is_powershell_tool(&self) -> bool {
+        self.tool_name
+            .as_deref()
+            .map(|name| {
+                matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "powershell" | "pwsh"
+                )
+            })
+            .unwrap_or(false)
+    }
+
     /// Heuristic check for whether this hook invocation is a shell/bash tool call.
     pub fn is_bash_tool(&self) -> bool {
         if self.extract_command().is_some() {
