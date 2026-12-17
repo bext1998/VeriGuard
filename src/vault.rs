@@ -164,14 +164,10 @@ pub fn project_vault_dir(config: &Config, project_root: &Path) -> PathBuf {
     config.resolved_vault_dir().join(project_hash(project_root))
 }
 
-/// Whether the project vault contains any persisted per-project activity
-/// marker (`.live` or `.activity`) under `<vault>/<project-hash>/audit`.
-/// Existing installations write these markers on `session-init` and auditable
-/// tool activity; their presence means the project was previously activated
-/// even if `veriguard.toml` has since gone missing.
-pub fn project_has_activity_markers(config: &Config, project_root: &Path) -> Result<bool> {
-    let audit_dir = project_vault_dir(config, project_root).join("audit");
-    let entries = match fs::read_dir(&audit_dir) {
+/// Whether an audit directory contains persisted per-project activity markers
+/// (`.live` or `.activity`) written by `session-init`/tool activity.
+fn audit_dir_has_activity_markers(audit_dir: &Path) -> Result<bool> {
+    let entries = match fs::read_dir(audit_dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
@@ -195,6 +191,77 @@ pub fn project_has_activity_markers(config: &Config, project_root: &Path) -> Res
         }
     }
     Ok(false)
+}
+
+/// Whether the project vault contains any persisted per-project activity
+/// marker for `project_root`.
+pub fn project_has_activity_markers(config: &Config, project_root: &Path) -> Result<bool> {
+    let audit_dir = project_vault_dir(config, project_root).join("audit");
+    audit_dir_has_activity_markers(&audit_dir)
+}
+
+/// Find a previously initialized project root among `start_dir` and its
+/// ancestors using existing per-project activity markers and
+/// `vault::project_hash`. This also works when a hook is invoked from a
+/// subdirectory after `veriguard.toml` disappeared: the original project root
+/// is matched by its hash under the default vault root or under any immediate
+/// vault directory stored inside that project root (no vault directory name is
+/// guessed). Custom vaults outside the project cannot be located once the
+/// config is gone; that remains a documented limitation.
+pub fn find_previously_initialized_project(start_dir: &Path) -> Result<Option<PathBuf>> {
+    const MAX_SCAN_ENTRIES: usize = 1024;
+    let default_vault_root = Config::default().resolved_vault_dir();
+    let mut scanned_entries = 0usize;
+    for ancestor in start_dir.ancestors() {
+        let hash = project_hash(ancestor);
+        let default_audit = default_vault_root.join(&hash).join("audit");
+        if default_audit.exists() && audit_dir_has_activity_markers(&default_audit)? {
+            return Ok(Some(ancestor.to_path_buf()));
+        }
+        // A project-local vault can live in any directory directly inside the
+        // project root; identify it by the project's hash directory rather than
+        // by guessing the vault directory name.
+        let direct_audit = ancestor.join(&hash).join("audit");
+        if direct_audit.exists() && audit_dir_has_activity_markers(&direct_audit)? {
+            return Ok(Some(ancestor.to_path_buf()));
+        }
+        let entries = match fs::read_dir(ancestor) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(VeriGuardError::Vault(format!(
+                    "failed to inspect {} for project activity markers: {err}",
+                    ancestor.display()
+                )));
+            }
+        };
+        for entry in entries {
+            if scanned_entries >= MAX_SCAN_ENTRIES {
+                break;
+            }
+            scanned_entries += 1;
+            let entry = entry.map_err(|err| {
+                VeriGuardError::Vault(format!(
+                    "failed to inspect {} for project activity markers: {err}",
+                    ancestor.display()
+                ))
+            })?;
+            let file_type = entry.file_type().map_err(|err| {
+                VeriGuardError::Vault(format!(
+                    "failed to inspect {} for project activity markers: {err}",
+                    entry.path().display()
+                ))
+            })?;
+            if !file_type.is_dir() || file_type.is_symlink() {
+                continue;
+            }
+            let candidate_audit = entry.path().join(&hash).join("audit");
+            if candidate_audit.exists() && audit_dir_has_activity_markers(&candidate_audit)? {
+                return Ok(Some(ancestor.to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Session liveness marker path: `<vault>/<project-hash>/audit/<session>.live`.

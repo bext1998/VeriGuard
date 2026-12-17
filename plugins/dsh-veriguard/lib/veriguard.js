@@ -3,7 +3,9 @@
  * bounded subprocess invocation. Everything here is independent of Cordis so
  * the behavior can be tested outside the Harness.
  */
-import { existsSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 
 /** Tools that cannot modify project files; their pre-tool check is skipped. */
@@ -197,6 +199,82 @@ export function extractPowerShellWriteTargets(command, baseDir) {
     add(match[1] ?? match[2] ?? match[3])
   }
   return targets
+}
+
+
+/**
+ * Mirror of the Rust `vault::project_hash` identifier for read-only activity
+ * marker checks (the JS bridge cannot call the binary when deciding whether a
+ * missing-config hook is a never-enabled project). Parity on the active OS is
+ * covered by the integration suite, which compares this value with the real
+ * binary's session-init vault directory.
+ * @param {string} projectRoot - project root path.
+ * @returns {string} lower-case SHA-256 hex identifier.
+ */
+export function projectHash(projectRoot) {
+  let canonical
+  try {
+    canonical = realpathSync.native === undefined
+      ? realpathSync(projectRoot)
+      : realpathSync.native(projectRoot)
+  } catch {
+    canonical = resolve(projectRoot)
+  }
+  let text = String(canonical)
+  if (text.startsWith('\\\\?\\UNC\\')) text = `\\\\${text.slice(8)}`
+  else if (text.startsWith('\\\\?\\')) text = text.slice(4)
+  let normalized = text.replaceAll('\\', '/')
+  if (process.platform === 'win32') normalized = normalized.toLowerCase()
+  normalized = normalized.replace(/\/+$/u, '')
+  return createHash('sha256').update(normalized, 'utf8').digest('hex')
+}
+
+/** Whether an audit directory contains persisted `.live`/`.activity` markers. */
+function auditHasActivityMarkers(auditDir) {
+  if (!existsSync(auditDir)) return false
+  try {
+    return readdirSync(auditDir).some(name => name.endsWith('.live') || name.endsWith('.activity'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Find a previously initialized project root among `startDir` and its ancestors
+ * using existing per-project activity markers matched by projectHash. Checks
+ * the default vault root and any vault directory directly inside each project
+ * root (without guessing a vault directory name). Custom vaults outside the
+ * project cannot be located after config loss (documented limitation).
+ * @param {string} startDir - session/project directory to search upward from.
+ * @returns {string | null} original project root, or null when never initialized.
+ */
+export function findPreviouslyInitializedProject(startDir) {
+  if (typeof startDir !== 'string' || startDir.trim() === '') return null
+  const MAX_SCAN_ENTRIES = 1024
+  const defaultVaultRoot = join(homedir(), '.local', 'share', 'veriguard', 'vault')
+  let scannedEntries = 0
+  let current = resolve(startDir)
+  for (let depth = 0; depth < 64; depth += 1) {
+    const hash = projectHash(current)
+    if (auditHasActivityMarkers(join(defaultVaultRoot, hash, 'audit'))) return current
+    if (auditHasActivityMarkers(join(current, hash, 'audit'))) return current
+    let entries = []
+    try {
+      entries = readdirSync(current, { withFileTypes: true })
+    } catch {
+      entries = []
+    }
+    for (const entry of entries) {
+      if (scannedEntries >= MAX_SCAN_ENTRIES) break
+      scannedEntries += 1
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+      if (auditHasActivityMarkers(join(current, entry.name, hash, 'audit'))) return current
+    }
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return null
 }
 
 /**

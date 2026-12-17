@@ -19,6 +19,7 @@ import {
   buildHookPayload,
   effectiveAuditTimeout,
   extractPowerShellWriteTargets,
+  findPreviouslyInitializedProject,
   findProjectRoot,
   globalProtectionEnabled,
   isLikelyMutatingTool,
@@ -177,10 +178,12 @@ export function apply(ctx, rawConfig) {
     if (project !== null) return { ...project, cwd }
     const fileName = config.projectConfigFile ?? 'veriguard.toml'
     const pinned = typeof config.projectRoot === 'string' && config.projectRoot.trim() !== ''
-    const root = pinned ? resolve(config.projectRoot) : resolve(cwd)
+    const searchRoot = pinned ? resolve(config.projectRoot) : resolve(cwd)
+    const previouslyInitializedRoot = findPreviouslyInitializedProject(searchRoot)
+    if (previouslyInitializedRoot === null) return null
     return {
-      root,
-      configFile: join(root, fileName),
+      root: previouslyInitializedRoot,
+      configFile: join(previouslyInitializedRoot, fileName),
       cwd,
       probeMissingConfig: true,
     }

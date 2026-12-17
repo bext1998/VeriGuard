@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { createProject, createSubprocessDouble, VERIGUARD_BIN } from './fixtures.mjs'
-import { runVeriguard } from '../lib/veriguard.js'
+import { projectHash, runVeriguard } from '../lib/veriguard.js'
 
 /** @type {{ root: string, vault: string, cleanup(): void }} */
 let project
@@ -85,6 +85,10 @@ test('session-init captures a baseline snapshot', async () => {
   assert.equal(result.error, undefined)
   assert.equal(result.exitCode, 0, result.stderr)
   assert.ok(snapshotCount() >= 1, 'session-init should write a snapshot')
+  assert.ok(
+    readdirSync(project.vault).includes(projectHash(project.root)),
+    'JS projectHash must match the Rust vault::project_hash directory',
+  )
 })
 
 test('pre-tool blocks a direct edit to an immutable path', async () => {

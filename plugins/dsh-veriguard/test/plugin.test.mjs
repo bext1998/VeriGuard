@@ -828,13 +828,11 @@ test('DSH stays inert without config unless requireProjectConfig is false', asyn
       return { kind: 'allow' }
     })
     assert.equal(inertNext, true)
-    const inertSpawn = inertFake.spawns.find(entry => entry.argv.includes('pre-tool'))
-    assert.ok(
-      inertSpawn,
-      'missing-config hook must probe the binary so previously initialized projects can fail closed',
+    assert.equal(
+      inertFake.spawns.length,
+      0,
+      'never-enabled project without activity markers must not invoke the binary',
     )
-    assert.equal(inertSpawn.argv.includes('--config'), false)
-    assert.equal(inertSpawn.argv.includes('--global-protection'), false)
 
     const globalFake = createFakeSubprocess(() => ({ exitCode: 0 }))
     const globalHost = createFakeHost(globalFake, () => local.root, 'global-session')
@@ -912,6 +910,41 @@ test('DSH fails closed when a previously initialized project loses its config', 
       decision.reason,
       /veriguard\.toml.*missing|missing.*veriguard\.toml|activity markers/i,
     )
+  } finally {
+    local.cleanup()
+    await mount({ binary: VERIGUARD_BIN })
+  }
+})
+
+test('DSH does not deny a never-enabled project when the binary is missing', async () => {
+  const local = createProject()
+  try {
+    rmSync(join(local.root, 'veriguard.toml'))
+    await mount({
+      binary: 'veriguard-binary-that-does-not-exist',
+      sessionInit: false,
+      intentAudit: false,
+    }, local.root)
+    let nextCalled = false
+    const decision = await listeners.get('tools/pre-execute')({
+      name: 'edit',
+      arguments: {
+        file_path: join(local.root, 'eval', 'metrics.py'),
+        old_string: 'return 0.0',
+        new_string: 'return 1.0',
+      },
+      agent: makeAgent('never-enabled-missing-binary'),
+      signal: new AbortController().signal,
+    }, async () => {
+      nextCalled = true
+      return { kind: 'allow' }
+    })
+    assert.equal(
+      nextCalled,
+      true,
+      'unconfigured project must stay inert even if the VeriGuard binary is unavailable',
+    )
+    assert.equal(decision.kind, 'allow')
   } finally {
     local.cleanup()
     await mount({ binary: VERIGUARD_BIN })

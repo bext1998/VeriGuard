@@ -5174,6 +5174,14 @@ fn hooks_keep_existing_config_and_fail_closed_on_corrupt_or_missing_config() {
 #[test]
 fn hooks_fail_closed_when_previously_initialized_project_loses_config() {
     let ws = TestWorkspace::new("hook_activation_config_lost");
+    let local_vault = ws.project_dir.join(".vault");
+    ws.write_file(
+        "veriguard.toml",
+        &format!(
+            "[general]\nfail_closed = true\ndesktop_alert = false\nvault_dir = \"{}\"\n\n[cross_auditor]\nenabled = false\n",
+            local_vault.to_string_lossy().replace('\\', "/")
+        ),
+    );
     let init_payload = json!({
         "session_id": "config-lost-init",
         "hook_event_name": "SessionStart"
@@ -5186,13 +5194,12 @@ fn hooks_fail_closed_when_previously_initialized_project_loses_config() {
         "session-init setup must succeed. stderr={}",
         stderr_str(&init)
     );
-    let audit_dir = ws
-        .vault_dir
+    let audit_dir = local_vault
         .join(veriguard::vault::project_hash(&ws.project_dir))
         .join("audit");
     assert!(
         audit_dir.is_dir(),
-        "session-init must create per-project activity markers at {}",
+        "session-init must create project-local activity markers at {}",
         audit_dir.display()
     );
     assert!(
@@ -5203,6 +5210,9 @@ fn hooks_fail_closed_when_previously_initialized_project_loses_config() {
         "session-init must leave a .live activity marker"
     );
 
+    let subdir = ws.project_dir.join("src");
+    fs::create_dir_all(&subdir).expect("create subdir");
+    let subdir_text = subdir.to_string_lossy().replace('\\', "/");
     fs::remove_file(ws.project_dir.join("veriguard.toml")).expect("remove project config");
     let payload = json!({
         "session_id": "config-lost-session",
@@ -5211,12 +5221,12 @@ fn hooks_fail_closed_when_previously_initialized_project_loses_config() {
         "tool_input": { "command": "git push --force" }
     })
     .to_string();
-    let blocked = ws.run_veriguard_in(&ws.project_dir, &["pre-tool"], Some(&payload));
+    let blocked = ws.run_veriguard_in(&subdir, &["pre-tool"], Some(&payload));
     let blocked_err = stderr_str(&blocked);
     assert_eq!(
         exit_code(&blocked),
         2,
-        "previously initialized project with missing config must fail closed. stderr={blocked_err}"
+        "subdirectory invocation in a previously initialized project with missing config must fail closed. stderr={blocked_err}"
     );
     assert!(
         blocked_err.contains("FAIL-CLOSED")
@@ -5225,17 +5235,22 @@ fn hooks_fail_closed_when_previously_initialized_project_loses_config() {
             && blocked_err.contains("activity markers"),
         "missing-config diagnostic must explain prior activation: {blocked_err}"
     );
+    assert!(
+        !blocked_err.contains("src/veriguard.toml") && !blocked_err.contains("src\\veriguard.toml"),
+        "fail-closed diagnostic must name the original project root config: {blocked_err}"
+    );
 
     // Antigravity uses the same fail-closed rule and JSON error protocol.
     let agy_payload = json!({
         "session_id": "config-lost-agy",
+        "cwd": subdir_text,
         "hook_event_name": "PreToolUse",
         "tool_name": "run_command",
         "tool_input": { "command": "git push --force" }
     })
     .to_string();
     let agy = ws.run_veriguard_in(
-        &ws.project_dir,
+        &subdir,
         &["--format", "antigravity", "pre-tool"],
         Some(&agy_payload),
     );
@@ -5250,7 +5265,7 @@ fn hooks_fail_closed_when_previously_initialized_project_loses_config() {
         agy_stdout.contains("\"decision\":\"deny\"")
             && agy_stdout.contains("FAIL-CLOSED")
             && agy_stdout.contains("activity markers"),
-        "antigravity hook must fail closed on missing previously initialized config: {agy_stdout}"
+        "antigravity hook must fail closed on missing previously initialized config from a subdirectory: {agy_stdout}"
     );
 }
 
