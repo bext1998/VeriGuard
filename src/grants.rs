@@ -224,8 +224,13 @@ fn journal_overrides(config: &Config, project_root: &Path) -> HashMap<String, Gr
     let mut overrides = HashMap::new();
     if let Some(journal) = read_consume_journal(config, project_root) {
         for entry in journal.entries {
+            if !valid_request_id(&entry.request_id) {
+                continue;
+            }
             if let Ok(record) = serde_json::from_str::<GrantRecord>(&entry.original_json) {
-                overrides.insert(entry.request_id, record);
+                if record.request_id == entry.request_id {
+                    overrides.insert(entry.request_id, record);
+                }
             }
         }
     }
@@ -278,6 +283,12 @@ fn validated_journal_entries(
                 entry.request_id
             ))
         })?;
+        if record.request_id != entry.request_id {
+            return Err(crate::VeriGuardError::Vault(format!(
+                "corrupt pending grant transaction journal: outer request id '{}' does not match embedded grant record request id '{}'",
+                entry.request_id, record.request_id
+            )));
+        }
         validated.push((entry, record));
     }
     Ok(Some(validated))
@@ -2120,6 +2131,90 @@ mod tests {
             "journal must remain after failed recovery"
         );
         assert!(list_strict_bounded(&cfg, &project, None).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn recovery_rejects_mismatched_embedded_request_id_without_write_or_journal_delete() {
+        let (cfg, project, base) = setup("recover_mismatched_id");
+        let file = project.join("tests/golden.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "acc = 0.9\n").unwrap();
+        let resolved = file.to_string_lossy().replace('\\', "/");
+        let sha = current_file_sha(&resolved).unwrap();
+        let pending = record_pending(
+            &cfg,
+            &project,
+            &PendingRequest {
+                rel_path: "tests/golden.json",
+                resolved_path: &resolved,
+                rule: "tests/**",
+                tier: "locked",
+                tool: "Edit",
+                old_sha256: Some(&sha),
+                session_id: Some("recover-mismatch"),
+            },
+        )
+        .unwrap();
+        let approved = approve(
+            &cfg,
+            &project,
+            &pending.request_id,
+            Some("official"),
+            Some("alice"),
+        )
+        .unwrap();
+        let official_path = grant_path(&cfg, &project, &pending.request_id);
+        let official_bytes = fs::read(&official_path).unwrap();
+
+        // Embed a valid grant record belonging to another request id.
+        let mut other = approved.clone();
+        other.request_id = "fedcba9876543210".to_string();
+        other.reason = Some("other-grant".to_string());
+        let journal = GrantConsumeJournal {
+            entries: vec![GrantConsumeJournalEntry {
+                request_id: pending.request_id.clone(),
+                original_json: serde_json::to_string_pretty(&other).unwrap(),
+                consumed_json: "{}".to_string(),
+            }],
+        };
+        write_consume_journal(&cfg, &project, &journal).unwrap();
+        let journal_path = consume_journal_path(&cfg, &project);
+        let journal_bytes = fs::read(&journal_path).unwrap();
+
+        let err = recover_grant_transactions_locked(&cfg, &project)
+            .expect_err("mismatched embedded request id must abort recovery");
+        assert!(
+            err.contains("does not match"),
+            "expected request-id mismatch error, got {err}"
+        );
+        assert_eq!(
+            fs::read(&official_path).unwrap(),
+            official_bytes,
+            "mismatched recovery must not overwrite the official grant"
+        );
+        assert_eq!(
+            fs::read(&journal_path).unwrap(),
+            journal_bytes,
+            "mismatched recovery must keep the journal untouched"
+        );
+        let approve_err = approve(
+            &cfg,
+            &project,
+            &pending.request_id,
+            Some("again"),
+            Some("alice"),
+        )
+        .expect_err("approve-triggered recovery must fail on mismatched embedded id");
+        assert!(
+            approve_err.to_string().contains("does not match"),
+            "error={approve_err}"
+        );
+        assert_eq!(fs::read(&official_path).unwrap(), official_bytes);
+        assert!(journal_path.exists());
+        assert!(
+            list_strict_bounded(&cfg, &project, None).is_err(),
+            "strict scan must reject a mismatched journal entry"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

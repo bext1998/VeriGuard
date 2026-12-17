@@ -200,8 +200,8 @@ and honor `fail_closed`, snapshot+liveness+single-shot-grant validation/consumpt
 happen in one lock (multi-file edits validate every target at one timestamp and consume
 all grants as one journaled transaction with atomic file replacement that preserves the
 old target on failure, full rollback including the failed entry, surfaced rollback
-errors, and crash-recovery journal that validates embedded originals before touching
-files; strict prune scans abort on an unreadable/corrupt journal or missing grant
+errors, and crash-recovery journal that validates embedded originals and matching
+request IDs before touching files; strict prune scans abort on an unreadable/corrupt journal or missing grant
 reference; re-approval reloads state under the lock; a lost
 grant is a structured policy block with exit 2 even when `fail_closed=false`; a lock
 timeout leaves approvals unconsumed/retryable; policy evaluation takes no vault lock),
