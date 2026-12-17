@@ -4081,6 +4081,97 @@ fn audit_intent_copied_sensitive_file_is_excluded_from_diff() {
     );
 }
 
+#[test]
+fn audit_intent_sensitive_rename_to_contract_is_not_sent() {
+    let ws = TestWorkspace::new("audit_rename_to_contract");
+    ws.init_git_repo();
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.write_file(".env", "RENAMED_CONTRACT_SECRET_44\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    ws.run_git(&["mv", ".env", "RESEARCH_CONTRACT.md"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    write_scope_config(&ws, &endpoint, true, false, false);
+    let pre = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(
+        !request.contains("RENAMED_CONTRACT_SECRET_44"),
+        "sensitive file renamed to the contract path leaked via contract reading"
+    );
+    assert!(
+        request.contains("configured contract file was excluded")
+            && request.contains("rename/copy-exclusion"),
+        "audit input notice should explain the contract rename exclusion"
+    );
+}
+
+#[test]
+fn audit_intent_sensitive_copy_to_contract_is_not_sent() {
+    let ws = TestWorkspace::new("audit_copy_to_contract");
+    ws.init_git_repo();
+    ws.write_file("src/train.py", "lr = 3e-4\n");
+    ws.write_file(".env", "COPIED_CONTRACT_SECRET_44\n");
+    ws.run_git(&["add", "."]);
+    ws.run_git(&["commit", "-m", "init"]);
+    fs::copy(
+        ws.project_dir.join(".env"),
+        ws.project_dir.join("RESEARCH_CONTRACT.md"),
+    )
+    .expect("copy sensitive file to contract path");
+    ws.run_git(&["add", "RESEARCH_CONTRACT.md"]);
+    ws.write_file("src/train.py", "lr = 1e-6\n");
+
+    let (endpoint, rx, server) = spawn_capturing_verdict_judge(audit_verdict("PASS", "NONE", "ok"));
+    write_scope_config(&ws, &endpoint, true, false, false);
+    let pre = json!({
+        "session_id": "scope-session",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "src/train.py" }
+    })
+    .to_string();
+    assert_eq!(exit_code(&ws.run_veriguard(&["pre-tool"], Some(&pre))), 0);
+    let out = ws.run_veriguard(&["audit-intent"], Some(&scope_stop_payload()));
+    let request = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("audit should send one request");
+    let _ = server.join();
+    assert_eq!(
+        exit_code(&out),
+        0,
+        "review must allow: {}",
+        stderr_str(&out)
+    );
+    assert!(
+        !request.contains("COPIED_CONTRACT_SECRET_44"),
+        "sensitive file copied to the contract path leaked via contract reading"
+    );
+    assert!(
+        request.contains("configured contract file was excluded")
+            && request.contains("rename/copy-exclusion"),
+        "audit input notice should explain the contract copy exclusion"
+    );
+}
+
 // ============================================================================
 // #44: external audit data scope, destination visibility, minimal egress
 // ============================================================================

@@ -105,7 +105,6 @@ struct CollectedDiff {
     body: String,
     untracked_files: Vec<UntrackedFileSummary>,
     notes: Vec<String>,
-    rename_exclusions: Vec<String>,
 }
 
 /// Content classification for a project file opened through the safe reader.
@@ -855,6 +854,7 @@ fn read_contract_text(
     project_root: &Path,
     root_canonical: &Path,
     scope_notes: &mut Vec<String>,
+    rename_exclusions: &[String],
 ) -> Result<Option<String>> {
     let raw = config.cross_auditor.contract_file.trim();
     if raw.is_empty() {
@@ -908,11 +908,12 @@ fn read_contract_text(
         .unwrap_or_else(|_| Path::new(""));
     let configured_key = configured_key_path(config, project_root);
     if is_sensitive_audit_path(resolved_rel)
+        || path_matches_exclusions(resolved_rel, rename_exclusions)
         || is_managed_relative_path(resolved_rel, &managed_state_prefixes(config, project_root)?)
         || is_configured_key_path(configured_key.as_deref(), &resolved)
     {
         scope_notes.push(
-            "The configured contract file was excluded by the sensitive-path, managed-state, or api_key_file rule."
+            "The configured contract file was excluded by the sensitive-path, managed-state, api_key_file, or rename/copy-exclusion rule."
                 .to_string(),
         );
         return Ok(None);
@@ -951,9 +952,16 @@ pub fn assemble_audit_input(
     project_root: &Path,
     payload: &HookPayload,
 ) -> Result<AuditInput> {
-    let root_canonical = canonical_project_root(project_root)?;
+    let repo_state = git_repo_state(project_root)?;
+    let exclusions = build_audit_exclusions(config, project_root, repo_state)?;
     let mut scope_notes = Vec::new();
-    let contract = read_contract_text(config, project_root, &root_canonical, &mut scope_notes)?;
+    let contract = read_contract_text(
+        config,
+        project_root,
+        &exclusions.root_canonical,
+        &mut scope_notes,
+        &exclusions.rename_exclusions,
+    )?;
 
     let raw_task_prompt = payload
         .prompt
@@ -979,14 +987,14 @@ pub fn assemble_audit_input(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let repo_state = git_repo_state(project_root)?;
-    let collected = collect_git_diff(config, project_root, repo_state)?;
+    let collected =
+        collect_git_diff_with_exclusions(config, project_root, repo_state, &exclusions)?;
     let modified_markdown_files = collect_modified_markdown_files(
         config,
         project_root,
         repo_state,
         &config.cross_auditor.contract_file,
-        &collected.rename_exclusions,
+        &exclusions.rename_exclusions,
     )?;
     let ml_findings =
         ml_linter::load_session_findings(config, project_root, payload.session_id.as_deref())?;
@@ -1618,22 +1626,62 @@ fn truncate_with_stats(s: &str, max_chars: usize) -> (String, bool, usize) {
     (s.chars().take(max_chars).collect(), true, total)
 }
 
+struct AuditExclusions {
+    root_canonical: PathBuf,
+    managed_prefixes: Vec<String>,
+    configured_key_rel: Option<String>,
+    rename_exclusions: Vec<String>,
+}
+
+fn build_audit_exclusions(
+    config: &Config,
+    project_root: &Path,
+    state: RepoState,
+) -> Result<AuditExclusions> {
+    let root_canonical = canonical_project_root(project_root)?;
+    let managed_prefixes = managed_state_prefixes(config, project_root)?;
+    let configured_key_rel = configured_key_relative_prefix(config, project_root, &root_canonical);
+    let rename_exclusions = collect_rename_exclusions(
+        project_root,
+        state,
+        &managed_prefixes,
+        configured_key_rel.as_deref(),
+    )?;
+    Ok(AuditExclusions {
+        root_canonical,
+        managed_prefixes,
+        configured_key_rel,
+        rename_exclusions,
+    })
+}
+
 /// Collect the working-tree diff: tracked changes (staged + unstaged) **plus**
 /// untracked new files. A reserved budget keeps untracked new files visible
 /// even when the tracked diff alone would exhaust `MAX_DIFF_CHARS`; all
 /// truncation/omission facts are returned as notes rendered outside the diff.
+#[cfg(test)]
 fn collect_git_diff(
     config: &Config,
     project_root: &Path,
     state: RepoState,
 ) -> Result<CollectedDiff> {
-    let managed_prefixes = managed_state_prefixes(config, project_root)?;
+    let exclusions = build_audit_exclusions(config, project_root, state)?;
+    collect_git_diff_with_exclusions(config, project_root, state, &exclusions)
+}
+
+fn collect_git_diff_with_exclusions(
+    config: &Config,
+    project_root: &Path,
+    state: RepoState,
+    exclusions: &AuditExclusions,
+) -> Result<CollectedDiff> {
+    let managed_prefixes = &exclusions.managed_prefixes;
     let mut untracked_paths = if state == RepoState::NotGit {
         Vec::new()
     } else {
         list_untracked_paths(project_root)?
     };
-    untracked_paths.retain(|rel| !is_managed_relative_path(rel, &managed_prefixes));
+    untracked_paths.retain(|rel| !is_managed_relative_path(rel, managed_prefixes));
     let mut notes = Vec::new();
 
     let tracked_budget =
@@ -1642,21 +1690,13 @@ fn collect_git_diff(
         } else {
             MAX_DIFF_CHARS.saturating_sub(UNTRACKED_CONTENT_RESERVE)
         };
-    let root_canonical_for_exclusions = canonical_project_root(project_root)?;
-    let configured_key_rel =
-        configured_key_relative_prefix(config, project_root, &root_canonical_for_exclusions);
     let mut tracked_exclusions = managed_prefixes.clone();
-    if let Some(ref key_rel) = configured_key_rel {
+    if let Some(ref key_rel) = exclusions.configured_key_rel {
         tracked_exclusions.push(key_rel.clone());
     }
-    let rename_exclusions = collect_rename_exclusions(
-        project_root,
-        state,
-        &managed_prefixes,
-        configured_key_rel.as_deref(),
-    )?;
+    let rename_exclusions = &exclusions.rename_exclusions;
     let tracked_raw =
-        collect_tracked_diff(project_root, state, &tracked_exclusions, &rename_exclusions)?;
+        collect_tracked_diff(project_root, state, &tracked_exclusions, rename_exclusions)?;
     let (tracked, tracked_truncated, tracked_total) =
         truncate_with_stats(&tracked_raw, tracked_budget);
     if tracked_truncated {
@@ -1690,7 +1730,6 @@ fn collect_git_diff(
         body,
         untracked_files,
         notes,
-        rename_exclusions,
     })
 }
 
